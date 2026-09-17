@@ -957,7 +957,7 @@ export const zhCNCoreMessages: Messages = {
   'pf.wizard.type.title': '选择端口转发类型：',
   'pf.wizard.localConfig.title': '设置本地端口与绑定地址：',
   'pf.wizard.localConfig.desc': '该端口会在本地（当前设备）打开，并接收流量。',
-  'pf.wizard.localConfig.localPort': '本地端口 *',
+  'pf.wizard.localConfig.localPort': '绑定端口 *',
   'pf.wizard.bindAddress': '绑定地址',
   'pf.wizard.remoteHost.title': '选择远端主机：',
   'pf.wizard.remoteHost.desc': '选择要打开端口的远端主机。该端口的流量将转发到目标地址。',
