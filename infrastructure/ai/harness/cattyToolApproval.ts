@@ -2,6 +2,7 @@ import type { ToolApprovalConfiguration } from 'ai';
 import type { AIPermissionMode } from '../types';
 import { requestApproval as defaultRequestApproval } from '../shared/approvalGate';
 import { resolveCapabilityId } from './permissionGrants';
+import { isMcpClientToolName } from './mcpClientTools';
 import cattyToolSpecs from './generated/cattyToolSpecs.json';
 
 type CattyToolPolicySpec = {
@@ -36,6 +37,28 @@ export function buildCattyToolApproval(input: {
   const { permissionMode, chatSessionId, requestApproval = defaultRequestApproval } = input;
 
   return async ({ toolCall }) => {
+    if (isMcpClientToolName(toolCall.toolName)) {
+      if (permissionMode === 'observer') {
+        return { type: 'denied' as const, reason: 'Observer mode blocks external MCP tools.' };
+      }
+      if (permissionMode !== 'confirm') {
+        return undefined;
+      }
+      const args = (toolCall.input ?? {}) as Record<string, unknown>;
+      const approved = await requestApproval(
+        toolCall.toolCallId,
+        toolCall.toolName,
+        args,
+        chatSessionId,
+        undefined,
+        'mcp.client',
+      );
+      if (approved) {
+        return { type: 'approved' as const };
+      }
+      return { type: 'denied' as const, reason: 'User denied tool execution.' };
+    }
+
     const spec = policyByToolName.get(toolCall.toolName);
     if (!spec?.policy.write) {
       return undefined;

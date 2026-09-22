@@ -1,5 +1,68 @@
 import type { CodebuddyAdvancedOptions } from '../../infrastructure/ai/types';
 
+type McpClientServerStatus = 'idle' | 'connected' | 'error';
+
+type McpClientServerPublic = {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+  skipTLSVerify: boolean;
+  status: McpClientServerStatus;
+  error?: string | null;
+  toolCount?: number;
+};
+
+type McpClientStateResult = {
+  ok: boolean;
+  filePath?: string;
+  document?: { mcpServers: Record<string, unknown> };
+  servers?: McpClientServerPublic[];
+  skipped?: Array<{ name: string; reason: string }>;
+  errors?: string[];
+  error?: string;
+};
+
+type McpClientUpsertInput = {
+  name: string;
+  url: string;
+  headers?: Record<string, string>;
+  skipTLSVerify?: boolean;
+  previousName?: string;
+};
+
+type McpClientTestResult = {
+  ok: boolean;
+  name?: string;
+  url?: string;
+  status?: McpClientServerStatus;
+  error?: string;
+  toolCount?: number;
+  tools?: Array<{
+    serverName: string;
+    toolName: string;
+    description: string;
+    inputSchema?: Record<string, unknown>;
+  }>;
+};
+
+type McpClientListToolsResult = {
+  ok: boolean;
+  tools?: Array<{
+    serverName: string;
+    toolName: string;
+    description: string;
+    inputSchema?: Record<string, unknown>;
+  }>;
+  statuses?: Array<{
+    name: string;
+    url: string;
+    status: McpClientServerStatus;
+    error?: string | null;
+    toolCount?: number;
+  }>;
+  error?: string;
+};
+
 declare global {
   interface NetcattyBridge {
     // AI / external agents
@@ -140,6 +203,14 @@ declare global {
     onVaultAgentRequest?(cb: (payload: { requestId: string; op: string; params: Record<string, unknown> }) => void): () => void;
     respondVaultAgent?(requestId: string, result: Record<string, unknown>): Promise<{ ok: boolean; error?: string }>;
     aiMcpSetToolIntegrationMode?(mode: 'mcp' | 'skills'): Promise<{ ok: boolean; error?: string }>;
+    aiMcpClientGet?(): Promise<McpClientStateResult>;
+    aiMcpClientOpenFile?(): Promise<McpClientStateResult>;
+    aiMcpClientUpsert?(server: McpClientUpsertInput): Promise<McpClientStateResult>;
+    aiMcpClientRemove?(name: string): Promise<McpClientStateResult>;
+    aiMcpClientImport?(text: string): Promise<McpClientStateResult>;
+    aiMcpClientTest?(name: string): Promise<McpClientTestResult>;
+    aiMcpClientListTools?(): Promise<McpClientListToolsResult>;
+    aiMcpClientCallTool?(serverName: string, toolName: string, args?: Record<string, unknown>): Promise<{ ok: boolean; result?: unknown; error?: string }>;
     aiUserSkillsGetStatus?(): Promise<{
       ok: boolean;
       directoryPath?: string;

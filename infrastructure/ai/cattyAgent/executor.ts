@@ -43,6 +43,21 @@ export interface NetcattyBridge {
     params: Record<string, unknown>,
     chatSessionId?: string,
   ): Promise<unknown>;
+  aiMcpClientListTools?(): Promise<{
+    ok: boolean;
+    tools?: Array<{
+      serverName: string;
+      toolName: string;
+      description: string;
+      inputSchema?: unknown;
+    }>;
+    error?: string;
+  }>;
+  aiMcpClientCallTool?(
+    serverName: string,
+    toolName: string,
+    args?: Record<string, unknown>,
+  ): Promise<{ ok: boolean; result?: unknown; error?: string }>;
 }
 
 // Workspace context provided to the executor

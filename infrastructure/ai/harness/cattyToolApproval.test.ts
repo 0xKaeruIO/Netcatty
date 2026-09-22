@@ -77,6 +77,44 @@ describe('buildCattyToolApproval', () => {
     assert.deepEqual(result, { type: 'approved' });
   });
 
+  it('denies external MCP tools in observer mode', async () => {
+    const approval = buildCattyToolApproval({ permissionMode: 'observer', chatSessionId: 'chat-1' });
+    const result = await approval({
+      toolCall: {
+        toolCallId: 'call-mcp-1',
+        toolName: 'mcp_astro_docs__search_docs',
+        input: { query: 'routing' },
+      },
+    } as Parameters<typeof approval>[0]);
+    assert.deepEqual(result, {
+      type: 'denied',
+      reason: 'Observer mode blocks external MCP tools.',
+    });
+  });
+
+  it('requires confirmation for external MCP tools', async () => {
+    let requested = false;
+    const approval = buildCattyToolApproval({
+      permissionMode: 'confirm',
+      chatSessionId: 'chat-1',
+      requestApproval: async (_id, toolName, _args, _chat, _session, capabilityId) => {
+        requested = true;
+        assert.equal(toolName, 'mcp_astro_docs__search_docs');
+        assert.equal(capabilityId, 'mcp.client');
+        return true;
+      },
+    });
+    const result = await approval({
+      toolCall: {
+        toolCallId: 'call-mcp-2',
+        toolName: 'mcp_astro_docs__search_docs',
+        input: { query: 'routing' },
+      },
+    } as Parameters<typeof approval>[0]);
+    assert.equal(requested, true);
+    assert.deepEqual(result, { type: 'approved' });
+  });
+
   it('returns denied when confirm-mode approval is rejected', async () => {
     const approval = buildCattyToolApproval({
       permissionMode: 'confirm',

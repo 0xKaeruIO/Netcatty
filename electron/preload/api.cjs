@@ -1866,6 +1866,30 @@ function createPreloadApi(ctx) {
   aiMcpSyncPermissionGrants: async (grants) => {
     return ipcRenderer.invoke("netcatty:ai:mcp:sync-permission-grants", { grants });
   },
+  aiMcpClientGet: async () => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:get");
+  },
+  aiMcpClientOpenFile: async () => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:open");
+  },
+  aiMcpClientUpsert: async (server) => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:upsert", { server });
+  },
+  aiMcpClientRemove: async (name) => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:remove", { name });
+  },
+  aiMcpClientImport: async (text) => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:import", { text });
+  },
+  aiMcpClientTest: async (name) => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:test", { name });
+  },
+  aiMcpClientListTools: async () => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:list-tools");
+  },
+  aiMcpClientCallTool: async (serverName, toolName, args) => {
+    return ipcRenderer.invoke("netcatty:ai:mcp-client:call-tool", { serverName, toolName, args });
+  },
   aiUserSkillsGetStatus: async () => {
     return ipcRenderer.invoke("netcatty:ai:user-skills:status");
   },

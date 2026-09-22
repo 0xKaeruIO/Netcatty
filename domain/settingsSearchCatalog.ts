@@ -686,6 +686,14 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     descriptionKey: "ai.toolAccess.description",
   },
   {
+    id: "ai-mcp-client",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.mcpClient.title",
+    descriptionKey: "ai.mcpClient.description",
+    keywords: ["mcp", "mcp.json", "http"],
+  },
+  {
     id: "ai-external-mcp",
     tab: "ai",
     aiSubTab: "tools",

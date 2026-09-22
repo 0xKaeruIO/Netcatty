@@ -22,6 +22,7 @@ import {
 } from '../../cattyReasoning';
 import { createModelFromConfig } from '../../sdk/providers';
 import { createCattyToolsFromCatalog } from '../capabilityTools';
+import { createMcpClientTools } from '../mcpClientTools';
 import { createInitialCattyRuntimeContext } from '../cattyRuntimeContext';
 import { prepareStepContext, extractLatestUserGoal } from '../contextManager';
 import {
@@ -157,7 +158,7 @@ async function runCattyTurn(input: CattyTurnInput, ctx: TurnDriverContext): Prom
     workspaceId: context.scopeType === 'workspace' ? context.scopeTargetId : undefined,
     workspaceName: context.scopeType === 'workspace' ? context.scopeLabel : undefined,
   }));
-  const toolsBundle = createCattyToolsFromCatalog(
+  const catalogBundle = createCattyToolsFromCatalog(
     netcattyBridge,
     getExecutorContext,
     context.commandBlocklist,
@@ -167,6 +168,14 @@ async function runCattyTurn(input: CattyTurnInput, ctx: TurnDriverContext): Prom
     ctx.toolOutputStore,
     ctx.toolResultDedup,
   );
+  const mcpBundle = await createMcpClientTools(netcattyBridge, {
+    chatSessionId: sessionId,
+    toolOutputStore: ctx.toolOutputStore,
+  });
+  const toolsBundle = {
+    tools: { ...catalogBundle.tools, ...mcpBundle.tools },
+    toolsContext: { ...catalogBundle.toolsContext, ...mcpBundle.toolsContext },
+  };
   const { tools } = toolsBundle;
 
   const systemPrompt = buildSystemPrompt({
@@ -176,6 +185,7 @@ async function runCattyTurn(input: CattyTurnInput, ctx: TurnDriverContext): Prom
     permissionMode: context.globalPermissionMode,
     webSearchEnabled: isWebSearchReady(context.webSearchConfig),
     userSkillsContext,
+    mcpClientServers: mcpBundle.serverNames,
   });
 
   if (!context.activeProvider) {

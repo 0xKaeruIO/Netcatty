@@ -122,6 +122,7 @@ export type { CompactCattyMessagesInput, CompactCattyMessagesResult } from './ca
 
 export { createCattyToolsFromCatalog } from './capabilityTools';
 export type { CattyToolsBundle } from './capabilityTools';
+export { createMcpClientTools, isMcpClientToolName } from './mcpClientTools';
 
 export {
   createInitialCattyRuntimeContext,

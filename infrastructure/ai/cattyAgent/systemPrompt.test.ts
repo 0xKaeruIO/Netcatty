@@ -29,6 +29,18 @@ test('system prompt prefers explicit script wait APIs', () => {
   assert.doesNotMatch(prompt, /sendLine`,\s*`waitFor`,\s*dialogs/);
 });
 
+test('system prompt lists configured HTTP MCP servers', () => {
+  const prompt = buildSystemPrompt({
+    scopeType: 'terminal',
+    hosts: [],
+    permissionMode: 'confirm',
+    mcpClientServers: ['Astro docs'],
+  });
+  assert.match(prompt, /External MCP Servers/);
+  assert.match(prompt, /Astro docs/);
+  assert.match(prompt, /mcp_/);
+});
+
 test('system prompt does not tell Catty to call host_open', () => {
   const prompt = buildSystemPrompt({
     scopeType: 'workspace',

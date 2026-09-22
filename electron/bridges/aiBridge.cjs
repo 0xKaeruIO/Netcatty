@@ -25,6 +25,7 @@ const {
   toPublicUserSkillsStatus,
 } = require("./ai/userSkills.cjs");
 const { registerProviderHandlers } = require("./aiBridge/providerHandlers.cjs"), { registerCattyExecHandlers } = require("./aiBridge/cattyExecHandlers.cjs"), { createAgentCliHelpers } = require("./aiBridge/agentCliHelpers.cjs");
+const { registerMcpClientHandlers } = require("./aiBridge/mcpClientHandlers.cjs");
 const { createVaultAgentBridge } = require("./aiBridge/vaultAgentBridge.cjs");
 const { registerAgentDiscoveryHandlers } = require("./aiBridge/agentDiscoveryHandlers.cjs"), { registerAgentProcessHandlers } = require("./aiBridge/agentProcessHandlers.cjs"), { registerSdkStreamHandlers } = require("./aiBridge/sdk/sdkStreamHandlers.cjs");
 const { probeClaudeAuth, probeCopilotAuth, probeCodexAuth, probeCodebuddyAuth, probeCursorCliAuth, probeGrokAuth } = require("./aiBridge/agentAuthProbes.cjs");
@@ -979,6 +980,7 @@ function registerHandlers(ipcMain) {
   registeredVaultAgentBridge.registerHandlers(ipcMain);
 
   registerProviderHandlers(context);
+  registerMcpClientHandlers(context);
   registerCattyExecHandlers(context);
   registerAgentDiscoveryHandlers(context);
   registerAgentProcessHandlers(context);
@@ -1021,6 +1023,11 @@ function cleanup() {
     externalMcpController?.cleanup?.();
   } catch {
     // Ignore external MCP cleanup failures during shutdown.
+  }
+  try {
+    registeredContext?.mcpClientHost?.closeAll?.();
+  } catch {
+    // Ignore HTTP MCP client cleanup failures during shutdown.
   }
   if (typeof mcpServerBridge.setExternalMcpHooks === "function") {
     mcpServerBridge.setExternalMcpHooks(null);

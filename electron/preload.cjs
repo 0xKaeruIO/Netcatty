@@ -97,6 +97,61 @@ const _mcpFlushTimers = new Map(); // sessionId -> delayed-flush timer
 const _mcpDroppingWrappedLine = new Set(); // sessionIds with a split marker echo line in progress
 const MAX_MCP_BUFFERED_LINE_CHARS = 64 * 1024;
 
+// #region agent log
+let _agentLogCount = 0;
+let _agentDropLogs = 0;
+let _mcpFlushReason = "timer";
+function _agentMarkerSnippet(value) {
+  const text = String(value || "");
+  const idx = text.indexOf("__NCMCP_");
+  const printable = (s) => s.replace(/[^\x20-\x7e]/g, (ch) => (ch === "\n" ? "\\n" : ch === "\r" ? "\\r" : "?"));
+  const stripped = text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+  return {
+    len: text.length,
+    hasMarker: idx !== -1,
+    markerAfterAnsiStrip: stripped.includes("__NCMCP_"),
+    nl: text.split("\n").length - 1,
+    cr: text.split("\r").length - 1,
+    around: printable((idx === -1 ? text : text.slice(Math.max(0, idx - 12), idx + 28)).slice(0, 48)),
+  };
+}
+function _agentDebugLog(hypothesisId, location, message, data) {
+  if (_agentLogCount >= 48) return;
+  _agentLogCount += 1;
+  const payload = {
+    sessionId: "9f1bf2",
+    runId: "pre-fix",
+    hypothesisId,
+    location,
+    message,
+    data,
+    timestamp: Date.now(),
+  };
+  try {
+    const http = require("http");
+    const body = JSON.stringify(payload);
+    const req = http.request({
+      hostname: "127.0.0.1",
+      port: 7523,
+      path: "/ingest/d8639129-6210-48e6-8df4-66adb4e1b7d4",
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Content-Length": Buffer.byteLength(body),
+        "X-Debug-Session-Id": "9f1bf2",
+      },
+    }, (res) => { res.resume(); });
+    req.on("error", () => {});
+    req.setTimeout(500, () => req.destroy());
+    req.write(body);
+    req.end();
+    req.unref?.();
+    return;
+  } catch {}
+  fetch("http://127.0.0.1:7523/ingest/d8639129-6210-48e6-8df4-66adb4e1b7d4", { method: "POST", headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "9f1bf2" }, body: JSON.stringify(payload) }).catch(() => {});
+}
+// #endregion
+
 function clearMcpSessionState(sessionId) {
   if (!sessionId) return;
   const pendingTimer = _mcpFlushTimers.get(sessionId);
@@ -142,6 +197,16 @@ function filterMcpChunk(sessionId, chunk, meta) {
 
   // Fast path: nothing suspicious in the combined data
   if (!_mcpDroppingWrappedLine.has(sessionId) && !data.includes("__NCMCP_") && !_endsWithMarkerPrefix(data)) {
+    // #region agent log
+    if (data.includes("\x1b") && (data.includes("__NC") || data.includes("NCMCP"))) {
+      const stripped = data.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
+      if (stripped.includes("__NCMCP_")) {
+        _agentDebugLog("F", "preload.cjs:filterMcpChunk", "marker split by ANSI on fast path", {
+          snippet: _agentMarkerSnippet(data),
+        });
+      }
+    }
+    // #endregion
     const deliveryMeta = held ? stateMeta : sameChunkMeta;
     return {
       data,
@@ -177,6 +242,15 @@ function filterMcpChunk(sessionId, chunk, meta) {
         if (tail.length <= MAX_MCP_BUFFERED_LINE_CHARS) {
           _mcpLineBufs.set(sessionId, tail);
           if (tailMeta) _mcpLineMetas.set(sessionId, tailMeta);
+          // #region agent log
+          if (tail.includes("__NCMCP_") || tail.includes("NCMCP") || tail.includes("__NC")) {
+            _agentDebugLog("E", "preload.cjs:filterMcpChunk", "buffered incomplete tail", {
+              droppedAny,
+              endsWithPrefix: _endsWithMarkerPrefix(tail),
+              snippet: _agentMarkerSnippet(tail),
+            });
+          }
+          // #endregion
         } else {
           // A malformed/wrapped marker line can otherwise grow forever while
           // high-rate output keeps postponing the delayed flush. Its visible
@@ -194,6 +268,15 @@ function filterMcpChunk(sessionId, chunk, meta) {
     }
     const line = data.slice(pos, nlIdx + 1); // includes the \n
     if (droppedAny || line.includes("__NCMCP_")) {
+      // #region agent log
+      if (_agentDropLogs < 8 && line.includes("__NCMCP_")) {
+        _agentDropLogs += 1;
+        _agentDebugLog("D", "preload.cjs:filterMcpChunk", "dropped complete marker line", {
+          droppedAnyBefore: droppedAny,
+          snippet: _agentMarkerSnippet(line),
+        });
+      }
+      // #endregion
       droppedAny = false;
       _mcpDroppingWrappedLine.delete(sessionId);
     } else {
@@ -203,6 +286,13 @@ function filterMcpChunk(sessionId, chunk, meta) {
   }
 
   const deliveryMeta = !held && result === chunk ? sameChunkMeta : stateMeta;
+  // #region agent log
+  if (result.includes("__NCMCP_") || (result.includes("\x1b") && result.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").includes("__NCMCP_"))) {
+    _agentDebugLog("D", "preload.cjs:filterMcpChunk", "filter returned marker text", {
+      snippet: _agentMarkerSnippet(result),
+    });
+  }
+  // #endregion
   return {
     data: result,
     meta: heldIngressAlreadyAcknowledged
@@ -228,21 +318,45 @@ function consumeBufferedMcpIngress(sessionId) {
  * Deliver data to session listeners.  Used both by the normal data path
  * and by the delayed-flush timer.
  */
-const _deliverToListeners = createTerminalDataDispatcher({
+const _deliverToListenersRaw = createTerminalDataDispatcher({
   dataListeners,
   displayDataListeners,
   terminalDataBacklog,
   shouldDropSession: (sessionId) => closedTerminalDataSessions.has(sessionId),
 });
 
+function _deliverToListeners(sessionId, data, meta) {
+  // #region agent log
+  if (typeof data === "string" && (data.includes("__NCMCP_") || data.includes("NCMCP"))) {
+    _agentDebugLog("D", "preload.cjs:_deliverToListeners", "marker reached terminal listeners", {
+      snippet: _agentMarkerSnippet(data),
+    });
+  }
+  // #endregion
+  return _deliverToListenersRaw(sessionId, data, meta);
+}
+
 function flushMcpBufferedOutput(sessionId) {
     const timer = _mcpFlushTimers.get(sessionId);
     if (timer) clearTimeout(timer);
+    const reason = _mcpFlushReason;
+    _mcpFlushReason = "timer";
     const held = _mcpLineBufs.get(sessionId);
     const heldMeta = _mcpLineMetas.get(sessionId);
+    const droppingWrapped = _mcpDroppingWrappedLine.has(sessionId);
     _mcpLineBufs.delete(sessionId);
     _mcpLineMetas.delete(sessionId);
     _mcpFlushTimers.delete(sessionId);
+    // #region agent log
+    if (held && (held.includes("__NCMCP_") || held.includes("NCMCP") || held.includes("__NC"))) {
+      _agentDebugLog(reason === "drain" ? "B" : "A", "preload.cjs:flushMcpBufferedOutput", "flush released buffered tail", {
+        reason,
+        droppingWrapped,
+        delivered: !droppingWrapped,
+        snippet: _agentMarkerSnippet(held),
+      });
+    }
+    // #endregion
     if (_mcpDroppingWrappedLine.has(sessionId)) {
       _mcpDroppingWrappedLine.delete(sessionId);
       if (heldMeta) _mcpPendingMetas.set(sessionId, mergeTerminalDataMeta(_mcpPendingMetas.get(sessionId), heldMeta));
@@ -273,6 +387,13 @@ function deliverTerminalData(sessionId, data, options = {}) {
     return;
   }
   if (options.syntheticEcho) {
+    // #region agent log
+    if (String(data).includes("__NCMCP_") || String(data).includes("NCMCP")) {
+      _agentDebugLog("C", "preload.cjs:deliverTerminalData", "synthetic echo bypassed filter", {
+        snippet: _agentMarkerSnippet(data),
+      });
+    }
+    // #endregion
     _deliverToListeners(sessionId, data, options.meta);
     return;
   }
@@ -318,6 +439,9 @@ const terminalOutputPorts = createTerminalOutputPortRegistry({
   },
   closedTerminalDataSessions,
   onDrain(sessionId, requestId) {
+    // #region agent log
+    _mcpFlushReason = "drain";
+    // #endregion
     flushMcpBufferedOutput(sessionId);
     for (const listener of terminalOutputDrainListeners.get(sessionId) || []) {
       try { listener({ sessionId, requestId }); } catch (err) { console.error("Terminal drain callback failed", err); }

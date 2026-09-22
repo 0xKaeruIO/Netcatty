@@ -113,6 +113,43 @@ export interface UserSkillStatusItem {
   warnings: string[];
 }
 
+export interface McpClientServerPublic {
+  name: string;
+  url: string;
+  headers: Record<string, string>;
+  skipTLSVerify: boolean;
+  status: 'idle' | 'connected' | 'error';
+  error?: string | null;
+  toolCount?: number;
+}
+
+export interface McpClientStateResult {
+  ok: boolean;
+  filePath?: string;
+  document?: { mcpServers: Record<string, unknown> };
+  servers?: McpClientServerPublic[];
+  skipped?: Array<{ name: string; reason: string }>;
+  errors?: string[];
+  error?: string;
+}
+
+export interface McpClientUpsertInput {
+  name: string;
+  url: string;
+  headers?: Record<string, string>;
+  skipTLSVerify?: boolean;
+  previousName?: string;
+}
+
+export interface McpClientTestResult {
+  ok: boolean;
+  name?: string;
+  url?: string;
+  status?: 'idle' | 'connected' | 'error';
+  error?: string;
+  toolCount?: number;
+}
+
 export interface UserSkillsStatusResult {
   ok: boolean;
   directoryPath?: string;
@@ -160,6 +197,12 @@ export interface NetcattyAiBridge {
   aiResolveCli?: (params: { command: string; customPath?: string; refreshShellEnv?: boolean; apiKeyPresent?: boolean }) => Promise<AgentPathInfo>;
   aiSdkAgentListModels?: (sdkBackend: string, cwd?: string, providerId?: string, chatSessionId?: string, agentEnv?: Record<string, string>, agentCommand?: string, codexRuntime?: 'sdk' | 'app-server') => Promise<{ ok: boolean; models?: Array<{ id: string; name: string; description?: string; thinkingLevels?: string[]; defaultThinkingLevel?: string }>; currentModelId?: string | null; error?: string }>;
   codexAppServerGetStatus?: (agentCommand?: string, agentEnv?: Record<string, string>) => Promise<{ ok: boolean; available: boolean; error?: string }>;
+  aiMcpClientGet?: () => Promise<McpClientStateResult>;
+  aiMcpClientOpenFile?: () => Promise<McpClientStateResult>;
+  aiMcpClientUpsert?: (server: McpClientUpsertInput) => Promise<McpClientStateResult>;
+  aiMcpClientRemove?: (name: string) => Promise<McpClientStateResult>;
+  aiMcpClientImport?: (text: string) => Promise<McpClientStateResult>;
+  aiMcpClientTest?: (name: string) => Promise<McpClientTestResult>;
   aiUserSkillsGetStatus?: () => Promise<UserSkillsStatusResult>;
   aiUserSkillsOpenFolder?: () => Promise<UserSkillsStatusResult>;
   aiSkillsCliGetInvocation?: () => Promise<{

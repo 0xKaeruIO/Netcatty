@@ -980,7 +980,7 @@ export const zhCNVaultMessages: Messages = {
   'pf.tooltip.hostAddress': '地址',
   'pf.tooltip.noHost': '未配置中转主机',
   'pf.tooltip.localDesc': '本地端口转发：通过 SSH 隧道访问远程服务',
-  'pf.tooltip.remoteDesc': '远程端口转发：将本地服务暴露给远程主机',
+  'pf.tooltip.remoteDesc': '远程端口转发：将本地服务暴露在远程主机并开放端口',
   'pf.tooltip.dynamicDesc': '动态 SOCKS 代理：通过 SSH 隧道转发流量',
   'pf.deleteActive.title': '删除正在运行的端口转发？',
   'pf.deleteActive.desc': '端口转发规则 "{label}" 当前正在运行。删除前将先关闭转发连接。',
