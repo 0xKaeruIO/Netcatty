@@ -62,6 +62,34 @@ test("listTools connects and maps HTTP MCP tools", async () => {
   assert.equal(fake.calls[0].headers.Authorization, "Bearer x");
 });
 
+test("skipTLSVerify loads undici instead of node:undici", async () => {
+  const calls = [];
+  const host = createMcpClientHost({
+    loadSdk: async () => ({
+      Client: class {
+        async connect() {}
+        async listTools() { return { tools: [{ name: "search", description: "Search" }] }; }
+        async close() {}
+      },
+      StreamableHTTPClientTransport: class {
+        constructor(_url, options) {
+          calls.push(options);
+        }
+        async close() {}
+      },
+    }),
+  });
+  const listed = await host.listTools([{
+    name: "internal",
+    url: "https://mcp.internal.example/mcp",
+    headers: {},
+    skipTLSVerify: true,
+  }]);
+  assert.equal(listed.statuses[0].status, "connected");
+  assert.equal(typeof calls[0].fetch, "function");
+  assert.doesNotMatch(String(calls[0].fetch), /node:undici/);
+});
+
 test("failed server does not block other servers", async () => {
   const host = createMcpClientHost({
     loadSdk: async () => {

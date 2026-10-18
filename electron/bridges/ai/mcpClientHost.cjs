@@ -9,7 +9,9 @@ function fingerprintServer(server) {
 }
 
 function createInsecureFetch() {
-  const { Agent, fetch } = require("node:undici");
+  // Electron does not expose node:undici. The installed undici package is the
+  // same dispatcher the organization-center TLS helper uses.
+  const { Agent, fetch } = require("undici");
   const agent = new Agent({ connect: { rejectUnauthorized: false } });
   return (url, init) => fetch(url, { ...init, dispatcher: agent });
 }
