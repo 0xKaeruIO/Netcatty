@@ -2,7 +2,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   applyOrgCenterCatalog,
   normalizeOrgCenterHostAuth,
+  normalizeOrgCenterPermission,
   normalizeOrgCenterUrl,
+  orgCenterCanWrite,
+  orgCenterHostSnapshotFromHost,
+  orgCenterRemoteHostId,
   removeOrgCenterGroupConfigs,
   removeOrgCenterGroups,
   removeOrgCenterHosts,
@@ -13,7 +17,7 @@ import {
 import type { GroupConfig, Host, SSHKey } from "../../domain/models";
 import { STORAGE_KEY_ORG_CENTERS } from "../../infrastructure/config/storageKeys";
 import { localStorageAdapter, LOCAL_STORAGE_ADAPTER_CHANGED_EVENT } from "../../infrastructure/persistence/localStorageAdapter";
-import { fetchOrgCenterCatalog } from "../../infrastructure/services/orgCenterClient";
+import { createOrgCenterHost, fetchOrgCenterCatalog, updateOrgCenterHost } from "../../infrastructure/services/orgCenterClient";
 
 const randomId = (): string => {
   if (typeof crypto !== "undefined" && crypto.randomUUID) return crypto.randomUUID();
@@ -121,6 +125,7 @@ export function useOrgCenterState({
         ...connection,
         name: catalog.center?.name || connection.name,
         remoteCenterId: catalog.center?.id,
+        permission: normalizeOrgCenterPermission(catalog.permission ?? connection.permission),
         lastSyncedAt: Date.now(),
         lastError: undefined,
       };
@@ -162,6 +167,46 @@ export function useOrgCenterState({
       throw err;
     }
   }, [persist, syncConnection]);
+
+  const pushHost = useCallback(async (
+    connectionId: string,
+    host: Host,
+  ): Promise<OrgCenterConnection> => {
+    const connection = readConnections().find((item) => item.id === connectionId);
+    if (!connection) {
+      throw new Error("This organization center is not added.");
+    }
+    if (!orgCenterCanWrite(connection.permission)) {
+      throw new Error("This organization center API key is read-only.");
+    }
+    const payload = orgCenterHostSnapshotFromHost(host, keysRef.current, connection);
+    const remoteHostId = orgCenterRemoteHostId(host, connection);
+    if (remoteHostId) {
+      await updateOrgCenterHost(
+        connection.url,
+        connection.apiKey,
+        remoteHostId,
+        payload,
+        connection.skipTlsVerify,
+      );
+    } else {
+      await createOrgCenterHost(
+        connection.url,
+        connection.apiKey,
+        payload,
+        connection.skipTlsVerify,
+      );
+    }
+    // Pull the freshly created node back so the client keeps a single copy
+    // under the center's catalog instead of a divergent local host.
+    try {
+      return await syncConnection(connection);
+    } catch {
+      // The host exists on the center even if this refresh failed; the next
+      // manual or automatic sync will pick it up and clear lastError.
+      return connection;
+    }
+  }, [syncConnection]);
 
   const setSkipTlsVerify = useCallback((id: string, skipTlsVerify: boolean) => {
     persist(readConnections().map((item) => (
@@ -208,6 +253,7 @@ export function useOrgCenterState({
     addConnection,
     removeConnection,
     syncConnection,
+    pushHost,
     setSkipTlsVerify,
   };
 }

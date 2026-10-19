@@ -8,8 +8,16 @@ import {
   isOrgCenterGroup,
   isOrgCenterRootGroup,
   orgCenterGroupMoveBlockReason,
+  orgCenterConnectionForHost,
+  orgCenterForGroup,
+  orgCenterHostSnapshotFromHost,
+  canCreateHostInOrgCenterGroup,
+  orgCenterHostInputFromHost,
   orgCenterHostMoveBlockReason,
+  orgCenterCanWrite,
+  orgCenterRemoteHostId,
   orgCenterRootGroup,
+  normalizeOrgCenterPermission,
   orgHostId,
   removeOrgCenterGroupConfigs,
   removeOrgCenterGroups,
@@ -18,8 +26,7 @@ import {
   type OrgCatalog,
   type OrgCenterConnection,
 } from "./orgCenter.ts";
-import type { Host } from "./models.ts";
-
+import type { Host, SSHKey } from "./models.ts";
 const center: OrgCenterConnection = {
   id: "center-1",
   url: "http://ops.example.com:4780",
@@ -583,4 +590,185 @@ test("catalog startup rules overwrite previous local startup settings on the sam
   assert.equal(result.hosts[0].startupCommand, undefined);
   assert.equal(result.hosts[0].startupCommandRunMode, "rules");
   assert.deepEqual(result.hosts[0].startupCommandRules, [{ expect: "password:", send: "from-center" }]);
+});
+
+test("center permission defaults to read-only unless explicitly readwrite", () => {
+  assert.equal(normalizeOrgCenterPermission(undefined), "read");
+  assert.equal(normalizeOrgCenterPermission("read"), "read");
+  assert.equal(normalizeOrgCenterPermission("readwrite"), "readwrite");
+  assert.equal(normalizeOrgCenterPermission("rw"), "readwrite");
+  assert.equal(orgCenterCanWrite("read"), false);
+  assert.equal(orgCenterCanWrite("readwrite"), true);
+});
+
+test("local hosts convert to center payload with relative groups and stored secrets", () => {
+  const key: SSHKey = {
+    id: "key-1",
+    label: "deploy",
+    type: "ED25519",
+    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAA\n",
+    passphrase: "secret",
+    source: "imported",
+    category: "key",
+    created: 1,
+  };
+  const host: Host = {
+    id: "host-1",
+    label: " edge-1 ",
+    hostname: " 10.0.3.7 ",
+    port: 2222,
+    username: " ops ",
+    group: "Ops/production/edge",
+    tags: ["prod"],
+    os: "linux",
+    protocol: "ssh",
+    deviceType: "network",
+    notes: "  edge node  ",
+    password: "s3cret",
+    savePassword: true,
+    identityFileId: "key-1",
+    startupCommand: " uptime ",
+    startupCommandRunMode: "rules",
+    startupCommandRules: [{ expect: "login:", send: "ops" }],
+  };
+
+  const input = orgCenterHostInputFromHost(host, [key], { name: "Ops" });
+  assert.equal(input.label, "edge-1");
+  assert.equal(input.hostname, "10.0.3.7");
+  assert.equal(input.port, 2222);
+  assert.equal(input.username, "ops");
+  assert.equal(input.group, "production/edge");
+  assert.equal(input.password, "s3cret");
+  assert.equal(input.privateKey, key.privateKey.trim());
+  assert.equal(input.passphrase, "secret");
+  assert.equal(input.startupCommand, "uptime");
+  assert.deepEqual(input.startupCommandRules, [{ expect: "login:", send: "ops" }]);
+  assert.equal(input.deviceType, "network");
+});
+
+test("unsaved passwords are not pushed to the center", () => {
+  const host: Host = {
+    id: "host-2",
+    label: "web",
+    hostname: "10.0.3.9",
+    port: 22,
+    username: "root",
+    tags: [],
+    os: "linux",
+    password: "draft-only",
+    savePassword: false,
+  };
+  const input = orgCenterHostInputFromHost(host, [], { name: "Ops" });
+  assert.equal(input.password, undefined);
+  assert.equal(input.group, "");
+});
+
+test("host snapshot keeps client-only fields for lossless center storage", () => {
+  const host: Host = {
+    id: "org:remote-center:host-1",
+    label: "edge",
+    hostname: "10.0.3.7",
+    port: 22,
+    username: "ops",
+    group: "Ops/production/edge",
+    tags: ["prod"],
+    os: "linux",
+    protocol: "ssh",
+    orgCenterId: "center-1",
+    identityFileId: "key-1",
+    proxyConfig: { type: "socks5", host: "127.0.0.1", port: 1080 } as never,
+    iconMode: "custom",
+    theme: "flexoki-dark",
+    savePassword: true,
+  };
+  const snapshot = orgCenterHostSnapshotFromHost(host, [], { name: "Ops" });
+  assert.equal(snapshot.id, undefined);
+  assert.equal(snapshot.orgCenterId, undefined);
+  assert.equal(snapshot.savePassword, undefined);
+  assert.equal(snapshot.group, "production/edge");
+  assert.equal(snapshot.iconMode, "custom");
+  assert.equal(snapshot.theme, "flexoki-dark");
+  assert.deepEqual(snapshot.proxyConfig, { type: "socks5", host: "127.0.0.1", port: 1080 });
+  assert.equal(snapshot.identityFileId, "key-1");
+});
+
+test("catalog hosts resolve their center-side id and owning connection", () => {
+  const host = { id: "org:remote-center:host-1", orgCenterId: "center-1" };
+  const connection: OrgCenterConnection = {
+    id: "center-1",
+    url: "http://ops.example.com:4780",
+    apiKey: "ncc_abc",
+    name: "Ops",
+    remoteCenterId: "remote-center",
+  };
+  assert.equal(orgCenterRemoteHostId(host, connection), "host-1");
+  assert.equal(orgCenterRemoteHostId({ id: "local", orgCenterId: "" }, connection), null);
+  assert.equal(orgCenterConnectionForHost(host, [connection]), connection);
+});
+
+test("read-write center folders accept new hosts, read-only folders do not", () => {
+  const writable: OrgCenterConnection = { ...center, permission: "readwrite", remoteCenterId: "remote" };
+  const readOnly: OrgCenterConnection = {
+    id: "center-2",
+    url: "http://ro.example.com:4780",
+    apiKey: "ncc_ro",
+    name: "RO",
+    permission: "read",
+  };
+  assert.equal(orgCenterForGroup("Ops/production/web", [writable]), writable);
+  assert.equal(orgCenterForGroup("Servers/web", [writable]), undefined);
+  assert.equal(canCreateHostInOrgCenterGroup("Ops/production", [writable]), true);
+  assert.equal(canCreateHostInOrgCenterGroup("RO/production", [readOnly]), false);
+  assert.equal(canCreateHostInOrgCenterGroup("Servers/web", [writable]), false);
+});
+
+test("catalog extras populate jump chain, proxy, and environment variables", () => {
+  const host = hostFromCatalog(center, {
+    id: "h-extra",
+    label: "edge",
+    hostname: "10.0.3.7",
+    port: 22,
+    username: "ops",
+    group: "prod",
+    tags: [],
+    os: "linux",
+    protocol: "ssh",
+    notes: "",
+    updatedAt: 1,
+    hostChain: { hostIds: ["org:remote:jump-1", "org:remote:jump-2"] },
+    proxyConfig: { type: "socks5", host: "127.0.0.1", port: 1080, username: "u", password: "p" },
+    environmentVariables: [{ name: "APP_ENV", value: "prod" }],
+  } as never);
+  assert.deepEqual(host.hostChain, { hostIds: ["org:remote:jump-1", "org:remote:jump-2"] });
+  assert.deepEqual(host.proxyConfig, {
+    type: "socks5",
+    host: "127.0.0.1",
+    port: 1080,
+    command: undefined,
+    username: "u",
+    password: "p",
+  });
+  assert.deepEqual(host.environmentVariables, [{ name: "APP_ENV", value: "prod" }]);
+});
+
+test("null catalog extras clear existing client values", () => {
+  const host = hostFromCatalog(center, {
+    id: "h-clear",
+    label: "edge",
+    hostname: "10.0.3.7",
+    port: 22,
+    username: "ops",
+    group: "prod",
+    tags: [],
+    os: "linux",
+    protocol: "ssh",
+    notes: "",
+    updatedAt: 1,
+    hostChain: null,
+    proxyConfig: null,
+    environmentVariables: [],
+  } as never);
+  assert.equal(host.hostChain, undefined);
+  assert.equal(host.proxyConfig, undefined);
+  assert.equal(host.environmentVariables, undefined);
 });

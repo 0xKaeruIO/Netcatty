@@ -285,6 +285,7 @@ interface HostTreeViewProps {
   onCopyCredentials: (host: Host) => void;
   onCopyHostname?: (host: Host) => void;
   onNewGroup: (parentPath?: string) => void;
+  onNewHost?: (groupPath: string) => void;
   onRenameGroup: (groupPath: string) => void;
   onEditGroup: (groupPath: string) => void;
   onDeleteGroup: (groupPath: string) => void;
@@ -325,6 +326,7 @@ interface TreeNodeProps {
   onCopyCredentials: (host: Host) => void;
   onCopyHostname?: (host: Host) => void;
   onNewGroup: (parentPath?: string) => void;
+  onNewHost?: (groupPath: string) => void;
   onRenameGroup: (groupPath: string) => void;
   onEditGroup: (groupPath: string) => void;
   onDeleteGroup: (groupPath: string) => void;
@@ -371,6 +373,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
   onCopyCredentials,
   onCopyHostname,
   onNewGroup,
+  onNewHost,
   onRenameGroup,
   onEditGroup,
   onDeleteGroup,
@@ -558,6 +561,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
           <HostTreeGroupContextMenuContent
             groupPath={node.path}
             isManaged={isManaged}
+            onNewHost={onNewHost}
             onNewGroup={onNewGroup}
             onRenameGroup={onRenameGroup}
             onDeleteGroup={onDeleteGroup}
@@ -581,6 +585,7 @@ const TreeNode: React.FC<TreeNodeProps> = ({
               onDeleteHost={onDeleteHost}
               onCopyCredentials={onCopyCredentials}
               onCopyHostname={onCopyHostname}
+              onNewHost={onNewHost}
               onNewGroup={onNewGroup}
               onRenameGroup={onRenameGroup}
               onEditGroup={onEditGroup}
@@ -891,6 +896,7 @@ const HostTreeViewInner: React.FC<HostTreeViewProps> = ({
   onCopyCredentials,
   onCopyHostname,
   onNewGroup,
+  onNewHost,
   onRenameGroup,
   onEditGroup,
   onDeleteGroup,
@@ -1199,6 +1205,7 @@ const HostTreeViewInner: React.FC<HostTreeViewProps> = ({
                 onDeleteHost={onDeleteHost}
                 onCopyCredentials={onCopyCredentials}
                 onCopyHostname={onCopyHostname}
+                onNewHost={onNewHost}
                 onNewGroup={onNewGroup}
                 onRenameGroup={onRenameGroup}
                 onEditGroup={onEditGroup}
@@ -1290,6 +1297,7 @@ function hostTreeViewAreEqual(prev: HostTreeViewProps, next: HostTreeViewProps):
     && prev.onCopyCredentials === next.onCopyCredentials
     && prev.onCopyHostname === next.onCopyHostname
     && prev.onNewGroup === next.onNewGroup
+    && prev.onNewHost === next.onNewHost
     && prev.onRenameGroup === next.onRenameGroup
     && prev.onEditGroup === next.onEditGroup
     && prev.onDeleteGroup === next.onDeleteGroup

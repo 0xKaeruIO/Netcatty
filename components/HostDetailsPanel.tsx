@@ -7,9 +7,11 @@ import {
   Plus,
   Settings2,
   Tag,
+  Upload,
   X,
 } from "lucide-react";
 import React, { useEffect, useMemo, useState, useCallback, useRef } from "react";
+import { formatOrgCenterError } from "../application/i18n/formatOrgCenterError";
 import { useI18n } from "../application/i18n/I18nProvider";
 import { useOrgCenterConnections } from "../application/state/useOrgCenterConnections";
 import { useApplicationBackend, type SshAgentStatus } from "../application/state/useApplicationBackend";
@@ -21,6 +23,9 @@ import {
 import {
   isAnyOrgCenterHost,
   isOrgCenterGroup,
+  orgCenterCanWrite,
+  orgCenterConnectionForHost,
+  orgCenterForGroup,
   orgCenterHostMoveBlockReason,
 } from "../domain/orgCenter";
 import {
@@ -107,6 +112,8 @@ interface HostDetailsPanelProps {
   terminalThemeId: string;
   terminalFontSize: number;
   onSave: (host: Host) => void;
+  /** Creates the host on a read-write organization center instead of saving locally. */
+  onPushToOrgCenter?: (host: Host, connectionId: string) => Promise<void>;
   onCancel: () => void;
   onCreateGroup?: (groupPath: string) => void; // Callback to create a new group
   onCreateTag?: (tag: string) => void; // Callback to create a new tag
@@ -135,6 +142,7 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   terminalThemeId,
   terminalFontSize,
   onSave,
+  onPushToOrgCenter,
   onCancel,
   onCreateGroup,
   onCreateTag,
@@ -152,6 +160,26 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
 }) => {
   const { t } = useI18n();
   const orgCenterConnections = useOrgCenterConnections();
+  const writableOrgCenters = useMemo(
+    () => orgCenterConnections.filter((connection) => orgCenterCanWrite(connection.permission)),
+    [orgCenterConnections],
+  );
+  const owningOrgCenter = useMemo(
+    () => (initialData && isAnyOrgCenterHost(initialData)
+      ? orgCenterConnectionForHost(initialData, orgCenterConnections)
+      : undefined),
+    [initialData, orgCenterConnections],
+  );
+  const editableOrgCenter = owningOrgCenter && orgCenterCanWrite(owningOrgCenter.permission)
+    ? owningOrgCenter
+    : undefined;
+  const defaultOrgCenter = useMemo(
+    () => (defaultGroup ? orgCenterForGroup(defaultGroup, orgCenterConnections) : undefined),
+    [defaultGroup, orgCenterConnections],
+  );
+  const defaultWritableOrgCenter = defaultOrgCenter && orgCenterCanWrite(defaultOrgCenter.permission)
+    ? defaultOrgCenter
+    : undefined;
   const asideResizeProps = {
     resizable,
     persistWidthStorageKey,
@@ -178,7 +206,11 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
         charset: groupDefaults?.charset ? undefined : "UTF-8",
         distroMode: "auto",
         createdAt: Date.now(),
-        group: isOrgCenterGroup(defaultGroup, orgCenterConnections) ? undefined : defaultGroup || undefined,
+        group: defaultWritableOrgCenter
+          ? defaultGroup || undefined
+          : isOrgCenterGroup(defaultGroup, orgCenterConnections)
+            ? undefined
+            : defaultGroup || undefined,
       } as Host),
   );
 
@@ -201,6 +233,20 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
 
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupParent, setNewGroupParent] = useState("");
+  const [pushTarget, setPushTarget] = useState("");
+  const [pushing, setPushing] = useState(false);
+
+  useEffect(() => {
+    if (editableOrgCenter) {
+      setPushTarget(editableOrgCenter.id);
+      return;
+    }
+    if (!initialData && defaultWritableOrgCenter) {
+      setPushTarget(defaultWritableOrgCenter.id);
+      return;
+    }
+    setPushTarget("");
+  }, [editableOrgCenter, defaultWritableOrgCenter, initialData]);
 
   const [sshAgentStatus, setSshAgentStatus] = useState<SshAgentStatus | null>(null);
   const [sshForwardingAgentStatus, setSshForwardingAgentStatus] = useState<SshAgentStatus | null>(null);
@@ -500,6 +546,43 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   const canSaveHost = pluginProtocolActive
     ? pluginConnectionValid && Boolean(sanitizePluginConnection(form.pluginConnection, form.protocol))
     : hasHostname;
+  const canPushToOrgCenter = Boolean(onPushToOrgCenter)
+    && !pluginProtocolActive
+    && form.protocol !== "serial"
+    && (initialData
+      ? Boolean(editableOrgCenter)
+      : writableOrgCenters.length > 0);
+  const pushableOrgCenters = editableOrgCenter
+    ? [editableOrgCenter]
+    : defaultWritableOrgCenter
+      ? [defaultWritableOrgCenter]
+      : writableOrgCenters;
+
+  const handlePushToOrgCenter = async () => {
+    if (!onPushToOrgCenter || !pushTarget || !canSaveHost || pushing) return;
+    const hostname = form.hostname.trim();
+    if (!hostname) return;
+    const draft: Host = {
+      ...form,
+      label: form.label?.trim() || hostname,
+      hostname,
+      group: groupInputValue.trim() || form.group,
+      password: form.savePassword === false ? undefined : form.password,
+    };
+    setPushing(true);
+    try {
+      await onPushToOrgCenter(draft, pushTarget);
+      toast.success(t("settings.orgCenter.pushed", { name: draft.label }));
+      onCancel();
+    } catch (err) {
+      toast.error(
+        formatOrgCenterError(err instanceof Error ? err.message : "", t),
+        t("settings.orgCenter.error.generic"),
+      );
+    } finally {
+      setPushing(false);
+    }
+  };
 
   const handleSubmit = () => {
     const hostname = form.hostname.trim()
@@ -750,7 +833,12 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
   const catalogOrgHost = isAnyOrgCenterHost(initialData || form);
   const groupOptions: ComboboxOption[] = useMemo(() => {
     return groups
-      .filter((g) => catalogOrgHost || !isOrgCenterGroup(g, orgCenterConnections))
+      .filter((g) => {
+        if (catalogOrgHost) return true;
+        if (!isOrgCenterGroup(g, orgCenterConnections)) return true;
+        const center = orgCenterForGroup(g, orgCenterConnections);
+        return Boolean(center && orgCenterCanWrite(center.permission));
+      })
       .map((g) => ({
         value: g,
         label: g.includes("/") ? g.split("/").pop()! : g,
@@ -1032,8 +1120,8 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
           variant="ghost"
           size="icon"
           className="h-8 w-8"
-          onClick={handleSubmit}
-          disabled={!canSaveHost}
+          onClick={pushTarget ? () => void handlePushToOrgCenter() : handleSubmit}
+          disabled={!canSaveHost || pushing}
           aria-label={t("hostDetails.saveAria")}
         >
           <Check size={16} />
@@ -1073,8 +1161,12 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
               onValueChange={(val) => {
                 if (catalogOrgHost) return;
                 if (isOrgCenterGroup(val, orgCenterConnections)) {
-                  toast.error(t("vault.orgCenter.cannotAddHost"));
-                  return;
+                  const center = orgCenterForGroup(val, orgCenterConnections);
+                  if (!center || !orgCenterCanWrite(center.permission)) {
+                    toast.error(t("vault.orgCenter.cannotAddHost"));
+                    return;
+                  }
+                  setPushTarget(center.id);
                 }
                 update("group", val);
                 setGroupInputValue(val);
@@ -1345,12 +1437,55 @@ const HostDetailsPanel: React.FC<HostDetailsPanelPropsWithResize> = ({
         )}
       </AsidePanelContent>
       <AsidePanelFooter>
+        {canPushToOrgCenter ? (
+          <div className="mb-2 space-y-1.5">
+            <label className="flex items-center gap-1.5 text-xs font-medium text-muted-foreground" htmlFor="host-push-org-center">
+              <Upload size={12} />
+              {t(initialData ? "settings.orgCenter.pushExistingLabel" : "settings.orgCenter.pushLabel")}
+            </label>
+            {initialData ? (
+              <p className="rounded-md border border-border/70 bg-secondary/40 px-2 py-2 text-xs">
+                {t("settings.orgCenter.pushExistingTarget", { name: editableOrgCenter?.name ?? "" })}
+              </p>
+            ) : (
+              <select
+                id="host-push-org-center"
+                className="h-9 w-full rounded-md border border-border bg-background px-2 text-sm"
+                value={pushTarget}
+                disabled={pushing}
+                onChange={(event) => setPushTarget(event.target.value)}
+              >
+                {defaultWritableOrgCenter ? null : (
+                  <option value="">{t("settings.orgCenter.pushNone")}</option>
+                )}
+                {pushableOrgCenters.map((connection) => (
+                  <option key={connection.id} value={connection.id}>
+                    {connection.name}
+                  </option>
+                ))}
+              </select>
+            )}
+            {pushTarget ? (
+              <p className="text-[11px] text-muted-foreground">
+                {t(initialData
+                  ? "settings.orgCenter.pushExistingHint"
+                  : "settings.orgCenter.pushHint")}
+              </p>
+            ) : null}
+          </div>
+        ) : null}
         <Button
           className="w-full h-10"
-          onClick={handleSubmit}
-          disabled={!canSaveHost}
+          onClick={pushTarget ? () => void handlePushToOrgCenter() : handleSubmit}
+          disabled={!canSaveHost || pushing}
         >
-          {t("common.save")}
+          {pushing
+            ? t("settings.orgCenter.pushing")
+            : pushTarget
+              ? t(initialData
+                ? "settings.orgCenter.pushSaveExisting"
+                : "settings.orgCenter.pushSave")
+              : t("common.save")}
         </Button>
       </AsidePanelFooter>
     </AsidePanel>

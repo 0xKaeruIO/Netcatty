@@ -57,7 +57,9 @@ declare global {
     orgCenterFetchCatalog?(url: string, apiKey: string, skipTlsVerify?: boolean): Promise<{
       version: 1;
       center: { id: string; name: string };
+      permission?: 'read' | 'readwrite';
       generatedAt: number;
+      groups?: string[];
       hosts: Array<{
         id: string;
         label: string;
@@ -73,9 +75,14 @@ declare global {
         password?: string;
         privateKey?: string;
         passphrase?: string;
+        startupCommand?: string;
+        startupCommandRunMode?: string;
+        startupCommandRules?: Array<{ expect: string; send: string }>;
         updatedAt: number;
       }>;
     }>;
+    orgCenterCreateHost?(url: string, apiKey: string, host: Record<string, unknown>, skipTlsVerify?: boolean): Promise<{ host: { id: string; label?: string } }>;
+    orgCenterUpdateHost?(url: string, apiKey: string, hostId: string, host: Record<string, unknown>, skipTlsVerify?: boolean): Promise<{ host: { id: string; label?: string } }>;
     orgCenterShareStart?(payload: {
       sessionId: string;
       url: string;

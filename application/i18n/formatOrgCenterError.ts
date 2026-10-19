@@ -36,6 +36,14 @@ function resolveOrgCenterErrorKey(message: string): string | null {
 
   const lower = unwrapped.toLowerCase();
   if (
+    lower.includes("read-only")
+    || lower.includes("readonly")
+    || lower.includes("只读")
+    || lower.includes("唯讀")
+  ) {
+    return "settings.orgCenter.error.readOnly";
+  }
+  if (
     lower.includes("timed out")
     || lower.includes("etimedout")
     || lower.includes("und_err_connect_timeout")

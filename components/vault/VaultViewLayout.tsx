@@ -14,7 +14,9 @@ import { VaultHostListSection } from "./VaultHostListSection";
 import { VaultOrgCenterSyncMenu } from "./VaultOrgCenterSyncMenu";
 import { VaultJoinShareMenu } from "./VaultJoinShareMenu";
 import { VaultImportProgressPanel } from "./ImportVaultDialog";
-import { isOrgCenterGroup } from "../../domain/orgCenter";
+import { canCreateHostInOrgCenterGroup, isOrgCenterGroup } from "../../domain/orgCenter";
+import type { Host } from "../../domain/models";
+import { useOrgCenterState } from "../../application/state/useOrgCenterState";
 import { useOrgCenterConnections } from "../../application/state/useOrgCenterConnections";
 import {
   VaultHeaderSearch,
@@ -386,6 +388,33 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
   } = ctx;
   const { importProgress, onCommitPluginImporterData, resetImportProgress } =
     ctx;
+  const { pushHost: pushHostToOrgCenter } = useOrgCenterState({
+    hosts,
+    keys,
+    customGroups,
+    groupConfigs,
+    updateHosts: onUpdateHosts,
+    updateKeys: onUpdateKeys,
+    updateCustomGroups: onUpdateCustomGroups,
+    updateGroupConfigs: onUpdateGroupConfigs,
+    autoSync: false,
+  });
+  const handlePushHostToOrgCenter = useCallback(
+    async (host: Host, connectionId: string) => {
+      await pushHostToOrgCenter(connectionId, host);
+    },
+    [pushHostToOrgCenter],
+  );
+  const handleNewHostInOrgCenterGroup = useCallback(
+    (groupPath: string) => {
+      if (!canCreateHostInOrgCenterGroup(groupPath, orgCenterConnections)) {
+        toast.error(t("vault.orgCenter.cannotAddHost"));
+        return;
+      }
+      handleNewHost(groupPath);
+    },
+    [handleNewHost, orgCenterConnections, t],
+  );
   const pendingDeleteGroupPaths =
     bulkDeleteGroupPaths.length > 0
       ? bulkDeleteGroupPaths
@@ -1207,6 +1236,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 moveGroup,
                 moveHostToGroup,
                 onDeleteHost,
+                onNewHost: handleNewHostInOrgCenterGroup,
                 Pin,
                 pinnedHosts,
                 pinnedRecentIds,
@@ -1474,9 +1504,14 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 defaultGroup={
                   editingHost
                     ? undefined
-                    : (isOrgCenterGroup(newHostGroupPath || selectedGroupPath, orgCenterConnections)
-                      ? undefined
-                      : newHostGroupPath || selectedGroupPath)
+                    : (() => {
+                        const candidate = newHostGroupPath || selectedGroupPath;
+                        if (!candidate) return undefined;
+                        if (!isOrgCenterGroup(candidate, orgCenterConnections)) return candidate;
+                        return canCreateHostInOrgCenterGroup(candidate, orgCenterConnections)
+                          ? candidate
+                          : undefined;
+                      })()
                 }
                 terminalThemeId={terminalThemeId}
                 terminalFontSize={terminalFontSize}
@@ -1500,6 +1535,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                   setEditingHost(null);
                   setNewHostGroupPath(null);
                 }}
+                onPushToOrgCenter={handlePushHostToOrgCenter}
                 onCancel={() => {
                   setIsHostPanelOpen(false);
                   setEditingHost(null);

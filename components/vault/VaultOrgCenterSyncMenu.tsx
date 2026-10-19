@@ -3,6 +3,7 @@ import { RefreshCw, Settings } from "lucide-react";
 import { formatOrgCenterError } from "../../application/i18n/formatOrgCenterError";
 import { useI18n } from "../../application/i18n/I18nProvider";
 import { useOrgCenterState } from "../../application/state/useOrgCenterState";
+import { orgCenterCanWrite } from "../../domain/orgCenter";
 import type { Host, SSHKey } from "../../domain/models";
 import { cn } from "../../lib/utils";
 import { Button } from "../ui/button";
@@ -114,6 +115,11 @@ export function VaultOrgCenterSyncMenu({
                 <span className="min-w-0 flex-1 text-left">
                   <span className="block truncate">
                     {t("vault.hosts.orgCenterSyncFrom", { name: connection.name })}
+                  </span>
+                  <span className="block truncate text-[11px] font-normal text-muted-foreground">
+                    {t(orgCenterCanWrite(connection.permission)
+                      ? "settings.orgCenter.permission.readWrite"
+                      : "settings.orgCenter.permission.readOnly")}
                   </span>
                   {connection.lastError ? (
                     <span className="block truncate text-[11px] font-normal text-destructive/80">

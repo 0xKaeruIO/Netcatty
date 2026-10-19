@@ -1702,6 +1702,8 @@ function createPreloadApi(ctx) {
   getAutoUpdate: () => ipcRenderer.invoke("netcatty:update:getAutoUpdate"),
   orgCenterHealth: (url, skipTlsVerify) => ipcRenderer.invoke("netcatty:orgCenter:health", { url, skipTlsVerify }),
   orgCenterFetchCatalog: (url, apiKey, skipTlsVerify) => ipcRenderer.invoke("netcatty:orgCenter:fetchCatalog", { url, apiKey, skipTlsVerify }),
+  orgCenterCreateHost: (url, apiKey, host, skipTlsVerify) => ipcRenderer.invoke("netcatty:orgCenter:createHost", { url, apiKey, host, skipTlsVerify }),
+  orgCenterUpdateHost: (url, apiKey, hostId, host, skipTlsVerify) => ipcRenderer.invoke("netcatty:orgCenter:updateHost", { url, apiKey, hostId, host, skipTlsVerify }),
   orgCenterShareStart: (payload) => ipcRenderer.invoke("netcatty:orgCenterShare:start", payload),
   orgCenterShareStop: (sessionId) => ipcRenderer.invoke("netcatty:orgCenterShare:stop", { sessionId }),
   orgCenterShareJoin: (payload) => ipcRenderer.invoke("netcatty:orgCenterShare:join", payload),

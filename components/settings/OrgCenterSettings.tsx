@@ -4,6 +4,8 @@ import { formatOrgCenterError } from "../../application/i18n/formatOrgCenterErro
 import { useI18n } from "../../application/i18n/I18nProvider";
 import { useOrgCenterState } from "../../application/state/useOrgCenterState";
 import { useVaultState } from "../../application/state/useVaultState";
+import { orgCenterCanWrite } from "../../domain/orgCenter";
+import { cn } from "../../lib/utils";
 import { toast } from "../ui/toast";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
@@ -135,6 +137,7 @@ export function OrgCenterSettings() {
             <div className="space-y-2">
               {connections.map((connection) => {
                 const busy = syncingId === connection.id;
+                const writable = orgCenterCanWrite(connection.permission);
                 return (
                   <div
                     key={connection.id}
@@ -142,7 +145,20 @@ export function OrgCenterSettings() {
                   >
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
-                        <p className="text-sm font-medium truncate">{connection.name}</p>
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <p className="text-sm font-medium truncate">{connection.name}</p>
+                          <span
+                            className={cn(
+                              "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium leading-none",
+                              writable
+                                ? "bg-primary/10 text-primary"
+                                : "bg-secondary text-muted-foreground",
+                            )}
+                            title={t("settings.orgCenter.permissionHint")}
+                          >
+                            {t(writable ? "settings.orgCenter.permission.readWrite" : "settings.orgCenter.permission.readOnly")}
+                          </span>
+                        </div>
                         <p className="text-xs text-muted-foreground font-mono truncate">{connection.url}</p>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0">

@@ -40,3 +40,76 @@ test("org center HTTPS fetch skips certificate verification only when requested"
     globalThis.fetch = originalFetch;
   }
 });
+
+test("org center updateHost PUTs the host id and snapshot", async () => {
+  const seen = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, init });
+    return {
+      ok: true,
+      json: async () => ({ host: { id: "h1", label: "edge-1" } }),
+    };
+  };
+  try {
+    const ipcMain = {
+      handle(channel, fn) {
+        this[channel] = fn;
+      },
+    };
+    registerHandlers(ipcMain);
+    const result = await ipcMain["netcatty:orgCenter:updateHost"]({}, {
+      url: "https://center.local",
+      apiKey: "ncc_test",
+      hostId: "h1",
+      host: { label: "edge-1", iconMode: "custom" },
+    });
+    assert.equal(result.host.id, "h1");
+    assert.equal(seen[0].url, "https://center.local/api/v1/hosts/h1");
+    assert.equal(seen[0].init.method, "PUT");
+    assert.equal(seen[0].init.headers.Authorization, "Bearer ncc_test");
+    assert.deepEqual(JSON.parse(seen[0].init.body), {
+      label: "edge-1",
+      iconMode: "custom",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("org center createHost posts JSON with the bearer key", async () => {
+  const seen = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    seen.push({ url, init });
+    return {
+      ok: true,
+      json: async () => ({ host: { id: "h1", label: "edge-1" } }),
+    };
+  };
+  try {
+    const ipcMain = {
+      handle(channel, fn) {
+        this[channel] = fn;
+      },
+    };
+    registerHandlers(ipcMain);
+    const result = await ipcMain["netcatty:orgCenter:createHost"]({}, {
+      url: "https://center.local/",
+      apiKey: "ncc_test",
+      host: { label: "edge-1", hostname: "10.0.3.7", group: "production/edge" },
+    });
+    assert.equal(result.host.id, "h1");
+    assert.equal(seen[0].url, "https://center.local/api/v1/hosts");
+    assert.equal(seen[0].init.method, "POST");
+    assert.equal(seen[0].init.headers.Authorization, "Bearer ncc_test");
+    assert.equal(seen[0].init.headers["Content-Type"], "application/json");
+    assert.deepEqual(JSON.parse(seen[0].init.body), {
+      label: "edge-1",
+      hostname: "10.0.3.7",
+      group: "production/edge",
+    });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

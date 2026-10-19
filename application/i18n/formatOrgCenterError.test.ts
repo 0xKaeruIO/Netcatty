@@ -62,6 +62,17 @@ test("technical fetch and network failures become user-facing copy", () => {
   );
 });
 
+test("read-only center rejections map to the permission error", () => {
+  assert.equal(
+    formatOrgCenterError("此密钥为只读，不能修改机器列表", t),
+    "t:settings.orgCenter.error.readOnly",
+  );
+  assert.equal(
+    formatOrgCenterError("This API key is read-only.", t),
+    "t:settings.orgCenter.error.readOnly",
+  );
+});
+
 test("http status and share-room errors map without leaking ipc prefixes", () => {
   assert.equal(formatOrgCenterError("HTTP 401", t), "t:settings.orgCenter.error.apiKey");
   assert.equal(formatOrgCenterError("HTTP 502", t), "t:settings.orgCenter.error.generic");

@@ -1,12 +1,17 @@
 import { sanitizeHost } from "./host";
 import type { GroupConfig, Host, SSHKey } from "./models";
 
+/** API key permission issued by the organization center. */
+export type OrgCenterPermission = "read" | "readwrite";
+
 export interface OrgCenterConnection {
   id: string;
   url: string;
   apiKey: string;
   name: string;
   remoteCenterId?: string;
+  /** Permission reported by the center for this API key. */
+  permission?: OrgCenterPermission;
   lastSyncedAt?: number;
   lastError?: string;
   skipTlsVerify?: boolean;
@@ -36,10 +41,139 @@ export interface OrgCatalogHost {
 export interface OrgCatalog {
   version: 1;
   center: { id: string; name: string };
+  /** Present on new centers; older servers omit it and are treated as read-only. */
+  permission?: OrgCenterPermission;
   generatedAt: number;
   groups?: string[];
   hosts: OrgCatalogHost[];
 }
+
+/** Host payload accepted by `POST /api/v1/hosts` on the organization center. */
+export interface OrgCenterHostInput {
+  label: string;
+  hostname: string;
+  port: number;
+  username: string;
+  group: string;
+  tags: string[];
+  os: "linux" | "windows" | "macos";
+  protocol: "ssh" | "telnet";
+  deviceType?: "general" | "network";
+  notes?: string;
+  password?: string;
+  privateKey?: string;
+  passphrase?: string;
+  startupCommand?: string;
+  startupCommandRunMode?: Host["startupCommandRunMode"];
+  startupCommandRules?: Host["startupCommandRules"];
+}
+
+export const normalizeOrgCenterPermission = (value: unknown): OrgCenterPermission => {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  return normalized === "readwrite" || normalized === "read-write" || normalized === "rw" || normalized === "write"
+    ? "readwrite"
+    : "read";
+};
+
+export const orgCenterCanWrite = (permission: unknown): boolean =>
+  normalizeOrgCenterPermission(permission) === "readwrite";
+
+const catalogRelativeGroup = (group: string | undefined, centerName: string): string => {
+  const normalized = String(group ?? "").trim().replace(/^\/+|\/+$/g, "");
+  const root = String(centerName ?? "").trim();
+  if (!normalized || !root) return normalized;
+  if (normalized === root) return "";
+  return normalized.startsWith(`${root}/`) ? normalized.slice(root.length + 1) : normalized;
+};
+
+/**
+ * Converts a local vault host into the payload expected by the center.
+ * Secrets are only included when the vault actually stores them.
+ */
+export const orgCenterHostInputFromHost = (
+  host: Host,
+  keys: SSHKey[],
+  center: Pick<OrgCenterConnection, "name">,
+): OrgCenterHostInput => {
+  const key = host.identityFileId
+    ? keys.find((item) => item.id === host.identityFileId)
+    : undefined;
+  const password = host.savePassword === false ? undefined : host.password?.trim();
+  const privateKey = key?.privateKey?.trim();
+  const passphrase = key?.passphrase?.trim();
+  const notes = host.notes?.trim();
+  const port = host.port && host.port > 0 ? host.port : 22;
+  const protocol = host.protocol === "telnet" ? "telnet" : "ssh";
+  const deviceType = host.deviceType === "network" ? "network" : undefined;
+  const rules = Array.isArray(host.startupCommandRules)
+    ? host.startupCommandRules
+      .filter((rule): rule is { expect: string; send: string } => Boolean(rule))
+      .map((rule) => ({ expect: String(rule.expect ?? ""), send: String(rule.send ?? "") }))
+    : undefined;
+
+  return {
+    label: host.label?.trim() || host.hostname?.trim() || "host",
+    hostname: host.hostname?.trim() ?? "",
+    port,
+    username: host.username?.trim() ?? "",
+    group: catalogRelativeGroup(host.group, orgCenterRootGroup(center)),
+    tags: Array.isArray(host.tags) ? [...host.tags] : [],
+    os: host.os === "windows" || host.os === "macos" ? host.os : "linux",
+    protocol,
+    deviceType,
+    notes: notes || undefined,
+    password: password || undefined,
+    privateKey: privateKey || undefined,
+    passphrase: passphrase || undefined,
+    startupCommand: host.startupCommand?.trim() || undefined,
+    startupCommandRunMode: host.startupCommandRunMode,
+    startupCommandRules: rules && rules.length > 0 ? rules : undefined,
+  };
+};
+
+/**
+ * Full client host snapshot sent to the center. Keeping the whole object lets
+ * the center store fields it does not model yet, without changing the client
+ * data model. Server-managed and local-only fields are stripped.
+ */
+export const orgCenterHostSnapshotFromHost = (
+  host: Host,
+  keys: SSHKey[],
+  center: Pick<OrgCenterConnection, "name">,
+): Record<string, unknown> => {
+  const input = orgCenterHostInputFromHost(host, keys, center);
+  const snapshot: Record<string, unknown> = { ...host, ...input };
+  delete snapshot.id;
+  delete snapshot.orgCenterId;
+  delete snapshot.savePassword;
+  snapshot.password = input.password;
+  snapshot.privateKey = input.privateKey;
+  snapshot.passphrase = input.passphrase;
+  return snapshot;
+};
+
+/** Extracts the center-side host id from a catalog host id (`org:<ns>:<id>`). */
+export const orgCenterRemoteHostId = (
+  host: Pick<Host, "id" | "orgCenterId">,
+  center: Pick<OrgCenterConnection, "id" | "remoteCenterId">,
+): string | null => {
+  const id = String(host.id || "");
+  for (const namespace of [center.remoteCenterId, center.id]) {
+    if (!namespace) continue;
+    const prefix = `org:${namespace}:`;
+    if (id.startsWith(prefix)) return id.slice(prefix.length);
+  }
+  return null;
+};
+
+/** Finds the connection that owns a catalog host, including legacy ids. */
+export const orgCenterConnectionForHost = (
+  host: Pick<Host, "id" | "orgCenterId">,
+  centers: OrgCenterConnection[],
+): OrgCenterConnection | undefined => (
+  centers.find((center) => center.id === host.orgCenterId)
+  ?? centers.find((center) => orgCenterRemoteHostId(host, center) !== null)
+);
 
 export const orgHostId = (centerId: string, catalogHostId: string): string =>
   `org:${centerId}:${catalogHostId}`;
@@ -90,6 +224,23 @@ export const isOrgCenterRootGroup = (
   const normalized = String(path || "").trim();
   if (!normalized) return false;
   return centers.some((center) => orgCenterRootGroup(center) === normalized);
+};
+
+/** Finds the organization center that owns a client-side group path. */
+export const orgCenterForGroup = (
+  path: string | null | undefined,
+  centers: OrgCenterConnection[],
+): OrgCenterConnection | undefined => (
+  centers.find((center) => isPathInOrgCenterGroup(path, orgCenterRootGroup(center)))
+);
+
+/** Read-write keys may create hosts directly inside center folders. */
+export const canCreateHostInOrgCenterGroup = (
+  path: string | null | undefined,
+  centers: OrgCenterConnection[],
+): boolean => {
+  const center = orgCenterForGroup(path, centers);
+  return Boolean(center && orgCenterCanWrite(center.permission));
 };
 
 export const owningOrgCenterRoot = (
@@ -277,6 +428,7 @@ export const hostFromCatalog = (
     remoteCenterId ? { center: { id: remoteCenterId, name: center.name } } : undefined,
   ));
   applyCatalogStartup(next, catalogHost);
+  applyOrgCatalogExtras(next, catalogHost);
   return sanitizeHost(normalizeOrgCenterHostAuth(next));
 };
 
@@ -334,6 +486,64 @@ const applyCatalogStartup = (host: Host, catalogHost: OrgCatalogHost): void => {
   host.startupCommand = command || undefined;
   host.startupCommandRunMode = mode === "lineDelay" ? "lineDelay" : undefined;
   host.startupCommandRules = rules.length > 0 ? rules : undefined;
+};
+
+/**
+ * Applies client-only connection features that the center now exposes in its
+ * host editor (jump chain, proxy, environment variables). Uses only existing
+ * Host fields; no client data model change.
+ */
+export const applyOrgCatalogExtras = (host: Host, catalogHost: OrgCatalogHost): void => {
+  const extra = catalogHost as unknown as Record<string, unknown>;
+
+  if ("hostChain" in extra) {
+    const chain = extra.hostChain;
+    if (chain === null) {
+      host.hostChain = undefined;
+    } else if (chain && typeof chain === "object") {
+      const ids = (chain as { hostIds?: unknown }).hostIds;
+      if (Array.isArray(ids)) {
+        const hostIds = ids
+          .filter((id): id is string => typeof id === "string" && id.trim().length > 0)
+          .map((id) => id.trim());
+        host.hostChain = hostIds.length > 0 ? { hostIds } : undefined;
+      }
+    }
+  }
+
+  if ("proxyConfig" in extra) {
+    const proxy = extra.proxyConfig;
+    if (proxy === null) {
+      host.proxyConfig = undefined;
+    } else if (proxy && typeof proxy === "object") {
+      const record = proxy as Record<string, unknown>;
+      const type = record.type;
+      if ((type === "http" || type === "socks5" || type === "command") && typeof record.host === "string") {
+        host.proxyConfig = {
+          type,
+          host: record.host,
+          port: typeof record.port === "number" ? record.port : 0,
+          command: typeof record.command === "string" ? record.command : undefined,
+          username: typeof record.username === "string" ? record.username : undefined,
+          password: typeof record.password === "string" ? record.password : undefined,
+        };
+      }
+    }
+  }
+
+  if ("environmentVariables" in extra) {
+    const vars = extra.environmentVariables;
+    if (Array.isArray(vars)) {
+      const environmentVariables = vars
+        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object")
+        .map((item) => ({
+          name: typeof item.name === "string" ? item.name.trim() : "",
+          value: typeof item.value === "string" ? item.value : "",
+        }))
+        .filter((item) => item.name.length > 0);
+      host.environmentVariables = environmentVariables.length > 0 ? environmentVariables : undefined;
+    }
+  }
 };
 
 export const applyOrgCenterCatalog = (

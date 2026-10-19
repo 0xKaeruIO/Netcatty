@@ -51,14 +51,20 @@ function extractApiKey(payload) {
   return key;
 }
 
-async function fetchJson(url, apiKey, timeoutMs = 15000, skipTlsVerify = false) {
+async function fetchJson(url, apiKey, timeoutMs = 15000, skipTlsVerify = false, request = {}) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
+    const headers = apiKey
+      ? { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
+      : { Accept: "application/json" };
+    if (request.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
     const response = await fetch(url, withOrgCenterTls({
-      headers: apiKey
-        ? { Authorization: `Bearer ${apiKey}`, Accept: "application/json" }
-        : { Accept: "application/json" },
+      method: request.method || "GET",
+      headers,
+      body: request.body === undefined ? undefined : JSON.stringify(request.body),
       signal: controller.signal,
     }, skipTlsVerify));
     const body = await response.json().catch(() => ({}));
@@ -89,6 +95,49 @@ function registerHandlers(ipcMain) {
     const body = await fetchJson(`${baseUrl}/api/v1/catalog`, apiKey, 15000, skipTls);
     if (body?.version !== 1 || !body?.center || !Array.isArray(body.hosts)) {
       throw new Error("Organization center returned an unsupported catalog.");
+    }
+    return body;
+  });
+
+  ipcMain.handle("netcatty:orgCenter:createHost", async (_event, payload) => {
+    const baseUrl = normalizeBaseUrl(payload?.url);
+    const apiKey = extractApiKey(payload);
+    const skipTls = shouldSkipTlsVerify(payload?.skipTlsVerify);
+    const host = payload?.host;
+    if (!host || typeof host !== "object" || Array.isArray(host)) {
+      throw new Error("Invalid organization center host payload.");
+    }
+    const body = await fetchJson(`${baseUrl}/api/v1/hosts`, apiKey, 15000, skipTls, {
+      method: "POST",
+      body: host,
+    });
+    if (!body?.host?.id) {
+      throw new Error("Organization center returned an unsupported host.");
+    }
+    return body;
+  });
+
+  ipcMain.handle("netcatty:orgCenter:updateHost", async (_event, payload) => {
+    const baseUrl = normalizeBaseUrl(payload?.url);
+    const apiKey = extractApiKey(payload);
+    const skipTls = shouldSkipTlsVerify(payload?.skipTlsVerify);
+    const hostId = String(payload?.hostId ?? "").trim();
+    const host = payload?.host;
+    if (!hostId) {
+      throw new Error("Invalid organization center host id.");
+    }
+    if (!host || typeof host !== "object" || Array.isArray(host)) {
+      throw new Error("Invalid organization center host payload.");
+    }
+    const body = await fetchJson(
+      `${baseUrl}/api/v1/hosts/${encodeURIComponent(hostId)}`,
+      apiKey,
+      15000,
+      skipTls,
+      { method: "PUT", body: host },
+    );
+    if (!body?.host?.id) {
+      throw new Error("Organization center returned an unsupported host.");
     }
     return body;
   });
