@@ -7,7 +7,7 @@ import { useVaultHostTreeActions } from '../../application/state/vaultHostTreeAc
 import { requestOpenDualPaneSftp } from '../../application/state/sftp/sftpDualPaneOpenStore';
 import { useSettingsChromeStore } from '../../application/state/settingsChromeStore';
 import { sanitizeHost } from '../../domain/host';
-import { isOrgCenterGroup, isOrgCenterRootGroup, canCreateHostInOrgCenterGroup } from '../../domain/orgCenter';
+import { isOrgCenterRootGroup, canCreateHostInGroup } from '../../domain/orgCenter';
 import { isPluginHostProtocol } from '../../domain/pluginConnection';
 import { canOpenDualPaneSftp } from '../../domain/sftpDualPaneOpen';
 import type { Host } from '../../types';
@@ -143,8 +143,7 @@ export const HostTreeGroupContextMenuContent: React.FC<
   const exportGroupJson = onExportGroupJson ?? treeActions?.onExportGroupJson;
   const addHost = onNewHost ?? treeActions?.onNewHost;
   const isOrgRoot = isOrgCenterRootGroup(groupPath, orgCenters);
-  const isOrgGroup = isOrgCenterGroup(groupPath, orgCenters);
-  const canAddHostHere = !isOrgGroup || canCreateHostInOrgCenterGroup(groupPath, orgCenters);
+  const canAddHostHere = canCreateHostInGroup(groupPath, orgCenters);
 
   return (
     <ContextMenuContent>

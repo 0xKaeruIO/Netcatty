@@ -11,6 +11,7 @@ import {
   orgCenterConnectionForHost,
   orgCenterForGroup,
   orgCenterHostSnapshotFromHost,
+  canCreateHostInGroup,
   canCreateHostInOrgCenterGroup,
   orgCenterHostInputFromHost,
   orgCenterHostMoveBlockReason,
@@ -720,6 +721,23 @@ test("read-write center folders accept new hosts, read-only folders do not", () 
   assert.equal(canCreateHostInOrgCenterGroup("Ops/production", [writable]), true);
   assert.equal(canCreateHostInOrgCenterGroup("RO/production", [readOnly]), false);
   assert.equal(canCreateHostInOrgCenterGroup("Servers/web", [writable]), false);
+});
+
+test("local and ungrouped paths always accept new hosts", () => {
+  const writable: OrgCenterConnection = { ...center, permission: "readwrite", remoteCenterId: "remote" };
+  const readOnly: OrgCenterConnection = {
+    id: "center-2",
+    url: "http://ro.example.com:4780",
+    apiKey: "ncc_ro",
+    name: "RO",
+    permission: "read",
+  };
+  const centers = [writable, readOnly];
+  assert.equal(canCreateHostInGroup("Servers/web", centers), true);
+  assert.equal(canCreateHostInGroup("", centers), true);
+  assert.equal(canCreateHostInGroup(undefined, centers), true);
+  assert.equal(canCreateHostInGroup("Ops/production", centers), true);
+  assert.equal(canCreateHostInGroup("RO/production", centers), false);
 });
 
 test("catalog extras populate jump chain, proxy, and environment variables", () => {

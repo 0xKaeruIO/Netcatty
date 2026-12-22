@@ -243,6 +243,12 @@ export const canCreateHostInOrgCenterGroup = (
   return Boolean(center && orgCenterCanWrite(center.permission));
 };
 
+/** Local groups always accept new hosts; org groups need a read-write key. */
+export const canCreateHostInGroup = (
+  path: string | null | undefined,
+  centers: OrgCenterConnection[],
+): boolean => !isOrgCenterGroup(path, centers) || canCreateHostInOrgCenterGroup(path, centers);
+
 export const owningOrgCenterRoot = (
   path: string | null | undefined,
   centers: Array<Pick<OrgCenterConnection, "name">>,

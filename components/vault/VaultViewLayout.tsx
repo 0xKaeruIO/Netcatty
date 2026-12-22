@@ -14,7 +14,7 @@ import { VaultHostListSection } from "./VaultHostListSection";
 import { VaultOrgCenterSyncMenu } from "./VaultOrgCenterSyncMenu";
 import { VaultJoinShareMenu } from "./VaultJoinShareMenu";
 import { VaultImportProgressPanel } from "./ImportVaultDialog";
-import { canCreateHostInOrgCenterGroup, isOrgCenterGroup } from "../../domain/orgCenter";
+import { canCreateHostInGroup } from "../../domain/orgCenter";
 import type { Host } from "../../domain/models";
 import { useOrgCenterState } from "../../application/state/useOrgCenterState";
 import { useOrgCenterConnections } from "../../application/state/useOrgCenterConnections";
@@ -407,7 +407,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
   );
   const handleNewHostInOrgCenterGroup = useCallback(
     (groupPath: string) => {
-      if (!canCreateHostInOrgCenterGroup(groupPath, orgCenterConnections)) {
+      if (!canCreateHostInGroup(groupPath, orgCenterConnections)) {
         toast.error(t("vault.orgCenter.cannotAddHost"));
         return;
       }
@@ -1507,8 +1507,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                     : (() => {
                         const candidate = newHostGroupPath || selectedGroupPath;
                         if (!candidate) return undefined;
-                        if (!isOrgCenterGroup(candidate, orgCenterConnections)) return candidate;
-                        return canCreateHostInOrgCenterGroup(candidate, orgCenterConnections)
+                        return canCreateHostInGroup(candidate, orgCenterConnections)
                           ? candidate
                           : undefined;
                       })()
