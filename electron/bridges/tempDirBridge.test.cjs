@@ -36,7 +36,11 @@ test("Netcatty temp root is a private directory owned by the current user", () =
   const stat = fs.lstatSync(tempRoot);
   assert.equal(stat.isDirectory(), true);
   assert.equal(stat.isSymbolicLink(), false);
-  assert.equal(stat.mode & 0o777, 0o700);
+  if (process.platform === "win32") {
+    fs.accessSync(tempRoot, fs.constants.R_OK | fs.constants.W_OK);
+  } else {
+    assert.equal(stat.mode & 0o777, 0o700);
+  }
   if (typeof process.getuid === "function") assert.equal(stat.uid, process.getuid());
   assert.equal(tempDirBridge.getTempDir(), tempRoot);
 });
@@ -287,6 +291,7 @@ test("tool output restore retries when the temp root is replaced during content 
     '    if (rebound || path.resolve(String(filePath)) !== path.resolve(saved.path)) return opened;',
     '    rebound = true;',
     '    const oldPath = `${first}.old`;',
+    '    if (process.platform === "win32") fs.renameSync(filePath, first + ".opened");',
     '    fs.renameSync(first, oldPath);',
     '    fs.mkdirSync(first, { recursive: true, mode: 0o700 });',
     '    const replacementKey = Buffer.alloc(32, 7);',
@@ -685,6 +690,38 @@ test("managed tool output survives short restarts and expires after thirty days"
   assert.equal(fs.existsSync(saved.manifestPath), false);
 });
 
+test("落盘输出的分页游标和尾读范围按完整字符计算", async () => {
+  const handlers = new Map();
+  tempDirBridge.registerHandlers({ handle(channel, handler) { handlers.set(channel, handler); } });
+  const write = handlers.get("netcatty:tempdir:toolOutputWrite");
+  const read = handlers.get("netcatty:tempdir:toolOutputRead");
+  const remove = handlers.get("netcatty:tempdir:toolOutputDelete");
+  const content = "a😺bc";
+  const saved = await write({}, {
+    record: {
+      schemaVersion: 1, handleId: "unicode-pagination", chatSessionId: "chat-unicode",
+      capabilityId: "terminal.execute", totalChars: content.length, storedChars: content.length,
+      sourceTruncated: false, preview: content, storedAt: Date.now(), accessedAt: Date.now(),
+    },
+    content,
+  });
+  try {
+    const limited = await read({}, { path: saved.path, request: { mode: "range", offset: 1, maxChars: 1 } });
+    assert.match(limited.error, /limit too small/);
+    assert.equal(limited.hasMore, false);
+    const range = await read({}, { path: saved.path, request: { mode: "range", offset: 2, maxChars: 2 } });
+    assert.equal(range.content, "😺");
+    assert.equal(range.nextOffset, 3);
+    const tail = await read({}, { path: saved.path, request: { mode: "tail", maxChars: 3 } });
+    assert.equal(tail.content, "bc");
+    assert.equal(tail.startOffset, 3);
+    const miss = await read({}, { path: saved.path, request: { mode: "search", query: "z".repeat(10_000), maxChars: 32 } });
+    assert.ok(miss.content.length <= 32);
+  } finally {
+    await remove({}, { path: saved.path });
+  }
+});
+
 test("persisted tool output search advances only past rendered matches", async () => {
   const handlers = new Map();
   tempDirBridge.registerHandlers({ handle(channel, handler) { handlers.set(channel, handler); } });
@@ -751,8 +788,9 @@ test("tool output temp restore rejects content tampering and deletes by chat ses
   });
 
   assert.ok(saved.manifestPath);
-  assert.equal((await fs.promises.stat(saved.path)).mode & 0o777, 0o600);
-  assert.equal((await fs.promises.stat(saved.manifestPath)).mode & 0o777, 0o600);
+  const modeMask = process.platform === "win32" ? 0o700 : 0o777;
+  assert.equal((await fs.promises.stat(saved.path)).mode & modeMask, 0o600);
+  assert.equal((await fs.promises.stat(saved.manifestPath)).mode & modeMask, 0o600);
 
   await fs.promises.writeFile(saved.path, "tampered content", { encoding: "utf16le" });
   assert.equal(await handlers.get("netcatty:tempdir:toolOutputRestore")({}, {
@@ -1038,3 +1076,208 @@ test("Linux basic_text and unknown backends are not treated as secure storage", 
   assert.equal(tempDirBridge.isSecureToolOutputStorageAvailable(storage("gnome_libsecret"), "linux"), true);
   assert.equal(tempDirBridge.isSecureToolOutputStorageAvailable(storage("basic_text"), "darwin"), true);
 });
+
+test("reapplying the same custom temp root does not rebind it", () => {
+  const fixture = fs.realpathSync(fs.mkdtempSync(tempDirBridge.getTempFilePath("pref-noop-")));
+  const userData = path.join(fixture, "prefs");
+  fs.mkdirSync(userData);
+  try {
+    tempDirBridge.configureTempDirPreference({ app: { getPath: () => userData } });
+    const managed = tempDirBridge.setCustomTempDir(path.join(fixture, "custom"));
+    const generation = tempDirBridge.getTempDirRebindGeneration();
+    assert.equal(tempDirBridge.setCustomTempDir(managed), managed);
+    assert.equal(tempDirBridge.getTempDirRebindGeneration(), generation);
+    assert.equal(tempDirBridge.applyCustomTempDir(managed), managed);
+    assert.equal(tempDirBridge.getTempDirRebindGeneration(), generation);
+  } finally {
+    tempDirBridge.configureTempDirPreference({ app: { getPath: () => fixture } });
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+test("custom temp preference validates, creates, persists, and resets roots", async () => {
+  const bridge = require("./tempDirBridge.cjs");
+  const fixture = fs.realpathSync(fs.mkdtempSync(tempDirBridge.getTempFilePath("pref-test-")));
+  const userData = path.join(fixture, "prefs");
+  fs.mkdirSync(userData);
+  try {
+    bridge.configureTempDirPreference({ app: { getPath: () => userData } });
+    assert.equal(bridge.getTempDir(), bridge.resolvePrivateTempDir());
+    const existing = path.join(fixture, "existing");
+    fs.mkdirSync(existing);
+    fs.chmodSync(existing, 0o755);
+    const sibling = path.join(existing, "keep.txt");
+    fs.writeFileSync(sibling, "keep");
+    const managed = path.join(existing, "Netcatty");
+    bridge.setCustomTempDir(existing);
+    assert.equal(bridge.getTempDir(), managed);
+    if (process.platform !== "win32") {
+      assert.equal(fs.statSync(existing).mode & 0o777, 0o755);
+      assert.equal(fs.statSync(managed).mode & 0o777, 0o700);
+    }
+    fs.writeFileSync(path.join(managed, "staged.txt"), "staged");
+    await bridge.clearTempDir();
+    assert.equal(fs.readFileSync(sibling, "utf8"), "keep");
+    assert.equal(fs.existsSync(path.join(managed, "staged.txt")), false);
+    assert.equal(fs.existsSync(path.join(managed, ".netcatty-managed-temp")), true);
+    const unsafeParent = path.join(fixture, "unsafe");
+    const unsafe = path.join(unsafeParent, "Netcatty");
+    fs.mkdirSync(unsafe, { recursive: true });
+    fs.writeFileSync(path.join(unsafe, "user.txt"), "keep");
+    fs.writeFileSync(path.join(unsafeParent, "sibling.txt"), "keep");
+    assert.throws(() => bridge.setCustomTempDir(unsafeParent), /not empty/);
+    assert.equal(bridge.getTempDir(), managed);
+    assert.equal(fs.readFileSync(path.join(unsafe, "user.txt"), "utf8"), "keep");
+    assert.equal(fs.readFileSync(path.join(unsafeParent, "sibling.txt"), "utf8"), "keep");
+    bridge.applyCustomTempDir(managed);
+    assert.equal(bridge.getTempDir(), managed);
+    assert.equal(bridge.setCustomTempDir(managed), managed);
+    assert.equal((await bridge.getTempDirInfo()).isCustom, true);
+    const created = path.join(fixture, "new", "nested");
+    bridge.setCustomTempDir(created);
+    assert.equal(bridge.getTempDir(), path.join(created, "Netcatty"));
+    assert.equal(fs.statSync(created).isDirectory(), true);
+    const file = path.join(fixture, "file");
+    fs.writeFileSync(file, "x");
+    for (const invalid of ["", "relative", file, path.join(file, "child")]) {
+      assert.throws(() => bridge.setCustomTempDir(invalid));
+      assert.equal(bridge.getTempDir(), path.join(created, "Netcatty"));
+    }
+    if (process.platform !== "win32") {
+      const link = path.join(fixture, "link");
+      fs.symlinkSync(existing, link);
+      assert.throws(() => bridge.setCustomTempDir(link));
+      assert.equal(bridge.getTempDir(), path.join(created, "Netcatty"));
+    }
+    bridge.configureTempDirPreference({ app: { getPath: () => userData } });
+    assert.equal(bridge.getTempDir(), path.join(created, "Netcatty"));
+    bridge.resetCustomTempDir();
+    assert.equal(bridge.getTempDir(), bridge.resolvePrivateTempDir());
+    assert.equal((await bridge.getTempDirInfo()).isCustom, false);
+  } finally {
+    fs.rmSync(fixture, { recursive: true, force: true });
+  }
+});
+
+
+test("managed worker workspaces are visible, survive active cleanup, and can be cleared after a crash", async t => {
+  const { spawn } = require("node:child_process");
+  const { once } = require("node:events");
+  const root = fs.realpathSync(await fs.promises.mkdtemp(path.join(require("node:os").tmpdir(), "netcatty-workspace-")));
+  const previous = tempDirBridge.getCustomTempDir();
+  const managed = tempDirBridge.applyCustomTempDir(root);
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(outside);
+  fs.writeFileSync(path.join(outside, "keep"), "outside");
+  const script = `
+    const fs = require("node:fs"), path = require("node:path");
+    const bridge = require(${JSON.stringify(require.resolve("./tempDirBridge.cjs"))});
+    bridge.applyCustomTempDir(process.argv[1]);
+    const workspace = bridge.createManagedTempDirectory("packed-download");
+    fs.mkdirSync(path.join(workspace.path, "contents"));
+    fs.writeFileSync(path.join(workspace.path, "archive"), "archive");
+    fs.writeFileSync(path.join(workspace.path, "contents", "data"), "unpacked");
+    process.send({ path: workspace.path });
+    setInterval(() => {}, 1000);
+  `;
+  const child = spawn(process.execPath, ["-e", script, managed], { stdio: ["ignore", "ignore", "pipe", "ipc"] });
+  t.after(async () => {
+    if (child.exitCode == null && child.signalCode == null) { child.kill("SIGKILL"); await once(child, "exit"); }
+    tempDirBridge.applyCustomTempDir(previous);
+    await fs.promises.rm(root, { recursive: true, force: true });
+  });
+  const [{ path: workspace }] = await once(child, "message");
+  if (process.platform !== "win32") fs.symlinkSync(outside, path.join(workspace, "outside-link"));
+  const info = await tempDirBridge.getTempDirInfo();
+  assert.equal(info.fileCount, process.platform === "win32" ? 2 : 3);
+  assert.equal(info.totalSize, 15 + (process.platform === "win32" ? 0 : fs.lstatSync(path.join(workspace, "outside-link")).size));
+  assert.deepEqual(await tempDirBridge.clearTempDir(), { deletedCount: 0, failedCount: 0 });
+  assert.equal(fs.existsSync(path.join(workspace, "archive")), true, "main-process cleanup must preserve the active worker's data");
+  child.kill("SIGKILL");
+  await once(child, "exit");
+  assert.deepEqual(await tempDirBridge.clearTempDir(), { deletedCount: 1, failedCount: 0 });
+  assert.equal(fs.existsSync(workspace), false);
+  assert.equal(fs.readFileSync(path.join(outside, "keep"), "utf8"), "outside");
+  assert.equal((await tempDirBridge.getTempDirInfo()).fileCount, 0);
+});
+
+test("failed workspace disposal releases active protection for manual cleanup in the same process", async t => {
+  const root = fs.realpathSync(await fs.promises.mkdtemp(path.join(require("node:os").tmpdir(), "netcatty-workspace-dispose-")));
+  const previous = tempDirBridge.getCustomTempDir();
+  const managed = tempDirBridge.applyCustomTempDir(root);
+  t.after(async () => { tempDirBridge.applyCustomTempDir(previous); await fs.promises.rm(root, { recursive: true, force: true }); });
+  const workspace = tempDirBridge.createManagedTempDirectory("packed-download");
+  fs.writeFileSync(path.join(workspace.path, "archive"), "archive");
+  const realRm = fs.promises.rm.bind(fs.promises);
+  const mockedRm = t.mock.method(fs.promises, "rm", async file => {
+    if (path.dirname(file) === managed) throw Object.assign(new Error("busy"), { code: "EBUSY" });
+    return realRm(file, { recursive: true, force: true });
+  });
+  await assert.rejects(workspace.dispose(), { code: "EBUSY" });
+  mockedRm.mock.restore();
+  assert.equal((await tempDirBridge.getTempDirInfo()).totalSize, 7);
+  assert.deepEqual(await tempDirBridge.clearTempDir(), { deletedCount: 1, failedCount: 0 });
+  assert.deepEqual(fs.readdirSync(managed), [".netcatty-managed-temp"]);
+});
+
+test("IPC upload staging writes chunks, cleans up on abort, and unlinks on sender destruction", async t => {
+  const { EventEmitter } = require("node:events");
+  const root = fs.realpathSync(await fs.promises.mkdtemp(path.join(require("node:os").tmpdir(), "netcatty-stage-ipc-")));
+  const previous = tempDirBridge.getCustomTempDir();
+  tempDirBridge.applyCustomTempDir(root);
+  t.after(async () => {
+    tempDirBridge.applyCustomTempDir(previous);
+    await fs.promises.rm(root, { recursive: true, force: true });
+  });
+
+  const handlers = new Map();
+  tempDirBridge.registerHandlers(
+    { handle(channel, fn) { handlers.set(channel, fn); } },
+    {},
+  );
+  const sender = Object.assign(new EventEmitter(), { id: 901 });
+  const event = { sender };
+
+  // 1. Happy path: open -> write -> write -> close
+  const opened = await handlers.get("netcatty:tempdir:stageUploadOpen")(event, {
+    transferId: "tx-ok",
+    fileName: "hello.bin",
+  });
+  await handlers.get("netcatty:tempdir:stageUploadWrite")(event, {
+    stageId: opened.stageId,
+    chunk: Uint8Array.from([1, 2, 3]),
+  });
+  await handlers.get("netcatty:tempdir:stageUploadWrite")(event, {
+    stageId: opened.stageId,
+    chunk: Uint8Array.from([4, 5]),
+  });
+  const closed = await handlers.get("netcatty:tempdir:stageUploadClose")(event, {
+    stageId: opened.stageId,
+  });
+  assert.equal(closed.localPath, opened.localPath);
+  assert.deepEqual(await fs.promises.readFile(closed.localPath), Buffer.from([1, 2, 3, 4, 5]));
+
+  // 2. Abort path removes temp file
+  const abortedOpen = await handlers.get("netcatty:tempdir:stageUploadOpen")(event, {
+    transferId: "tx-abort",
+    fileName: "abort.bin",
+  });
+  await handlers.get("netcatty:tempdir:stageUploadWrite")(event, {
+    stageId: abortedOpen.stageId,
+    chunk: Uint8Array.from([9, 9]),
+  });
+  await handlers.get("netcatty:tempdir:stageUploadAbort")(event, {
+    stageId: abortedOpen.stageId,
+  });
+  await assert.rejects(fs.promises.stat(abortedOpen.localPath), { code: "ENOENT" });
+
+  // 3. Sender destruction automatically cleans up open stage handle & file
+  const leakedOpen = await handlers.get("netcatty:tempdir:stageUploadOpen")(event, {
+    transferId: "tx-destroy",
+    fileName: "leaked.bin",
+  });
+  sender.emit("destroyed");
+  await new Promise(resolve => setTimeout(resolve, 30));
+  await assert.rejects(fs.promises.stat(leakedOpen.localPath), { code: "ENOENT" });
+});
+

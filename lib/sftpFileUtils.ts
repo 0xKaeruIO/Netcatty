@@ -138,7 +138,15 @@ export function isKnownBinaryFile(fileName: string): boolean {
  * Get language ID for syntax highlighting
  */
 export function getLanguageId(fileName: string): string {
-  const ext = getFileExtension(fileName);
+  const path = fileName.replace(/\\/g, '/');
+  const baseName = path.slice(path.lastIndexOf('/') + 1);
+  const ext = getFileExtension(baseName);
+  // Keep generic .conf files as INI. Only infer Nginx with filename/path context.
+  if (baseName.toLowerCase() === 'nginx.conf'
+    || /(?:^|\/)nginx\/(?:conf\/)?(?:conf\.d|snippets)\/.+\.conf$/i.test(path)
+    || /(?:^|\/)nginx\/(?:conf\/)?sites-(?:available|enabled)\/[^/]+$/i.test(path)) {
+    return 'nginx';
+  }
   return EXTENSION_TO_LANGUAGE[ext] || 'plaintext';
 }
 
@@ -181,6 +189,7 @@ export function getLanguageName(languageId: string): string {
     yaml: 'YAML',
     toml: 'TOML',
     ini: 'INI',
+    nginx: 'Nginx',
     sql: 'SQL',
     graphql: 'GraphQL',
     markdown: 'Markdown',
@@ -224,6 +233,7 @@ export interface FileAssociation {
 export function getSupportedLanguages(): { id: string; name: string }[] {
   const languageIds = new Set(Object.values(EXTENSION_TO_LANGUAGE));
   languageIds.add('plaintext');
+  languageIds.add('nginx');
 
   return Array.from(languageIds)
     .map(id => ({ id, name: getLanguageName(id) }))
@@ -474,17 +484,26 @@ async function processEntriesIteratively(
   return results;
 }
 
+/** POSIX `/…`, Windows drive `C:\…` or `C:/…`, and UNC `\\server\…` paths. */
+const ABSOLUTE_LOCAL_PATH_RE = /^(?:\/|[a-z]:[\\/]|[\\/]{2})/i;
+
+const toAbsoluteLocalPath = (path: string | undefined): string | undefined =>
+  path && ABSOLUTE_LOCAL_PATH_RE.test(path) ? path : undefined;
+
 /**
  * Get the local file path for a File object using Electron's webUtils API
  * Falls back to the legacy file.path property if webUtils is not available
+ *
+ * Returns only absolute paths: a file dragged directly out of an archive
+ * (e.g. WinRAR on Windows) reports just its name, which is not on disk.
  */
 export function getPathForFile(file: File): string | undefined {
   try {
     // Try Electron's webUtils API (exposed via preload)
     const path = netcattyBridge.get()?.getPathForFile?.(file);
-    if (path) return path;
+    if (path) return toAbsoluteLocalPath(path);
     // Fallback: try legacy file.path property
-    return (file as File & { path?: string }).path;
+    return toAbsoluteLocalPath((file as File & { path?: string }).path);
   } catch {
     return undefined;
   }

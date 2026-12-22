@@ -20,7 +20,10 @@ import {
   writeSessionData,
 } from "./terminalSessionAttachment.ts";
 import { getVisibleTerminalLineTimestampRows } from "./terminalLineTimestamps.ts";
-import { noteTerminalOutputPressureData } from "./terminalOutputPressure.ts";
+import {
+  getTerminalOutputPressure,
+  noteTerminalOutputPressureData,
+} from "./terminalOutputPressure.ts";
 
 import {
   clearTerminalSessionFlowAck,
@@ -1539,6 +1542,50 @@ test("writeSessionData keeps the hidden flush gate after coalescer reset and flu
   clearTerminalSessionFlowAck("session-1");
 });
 
+test("writeSessionData refreshes pressure visibility when hidden output flushes after reveal", () => {
+  clearTerminalSessionFlowAck("session-1");
+  const payload = "x".repeat(XTERM_WRITE_CALLBACK_FAST_PATH_MAX_BYTES + 1);
+  const writes: string[] = [];
+  const term = {
+    buffer: { active: { type: "normal" } },
+    write(data: string, callback?: () => void) {
+      writes.push(data);
+      callback?.();
+    },
+    scrollToBottom() {},
+  } as unknown as XTerm;
+  const ctx = {
+    ...createContext(false),
+    isVisibleRef: { current: false },
+    sessionRef: { current: "session-1" },
+    terminalBackend: {
+      ackSessionFlow: () => {},
+    },
+  };
+
+  getFlowController(ctx as never, term);
+  resetTerminalWriteCoalescer(term);
+  withAnimationFrameQueue(() => {
+    withDocumentVisibility("visible", () => {
+      writeSessionData(ctx as never, term, payload);
+    });
+    // The ingress snapshot records the pane as hidden.
+    assert.equal(getTerminalOutputPressure(term).background, true);
+    assert.deepEqual(writes, []);
+
+    ctx.isVisibleRef.current = true;
+    withDocumentVisibility("visible", () => {
+      flushPendingTerminalWritesOnResume(term);
+    });
+    // The batch is actually parsed after reveal, so the flush must clear the
+    // stale hidden flag: bulk write callbacks (e.g. keyword highlight) gate
+    // their in-frame viewport recolor on this state (#3272).
+    assert.deepEqual(writes, [payload]);
+    assert.equal(getTerminalOutputPressure(term).background, false);
+  });
+  clearTerminalSessionFlowAck("session-1");
+});
+
 test("hidden tab output marks pending scroll without scrolling immediately", async () => {
   const writes: string[] = [];
   let scrollCalls = 0;
@@ -2051,6 +2098,49 @@ test("attachSessionToTerminal resets timestamp state for a reused terminal", () 
   assert.equal(writes[1], "fresh");
 });
 
+test("attachSessionToTerminal keeps timestamps for scrollback preserved by reconnect", () => {
+  const { term } = createFakeTerm();
+  const ctx = {
+    ...createContext(false, { showLineTimestamps: true }),
+    sessionId: "session-1",
+    sessionRef: { current: null },
+    hasConnectedRef: { current: true },
+    hasRunStartupCommandRef: { current: false },
+    disposeDataRef: { current: null },
+    disposeExitRef: { current: null },
+    fitAddonRef: { current: null },
+    serializeAddonRef: { current: null },
+    pendingAuthRef: { current: null },
+    terminalBackend: {
+      onSessionData: () => () => {},
+      onSessionExit: () => () => {},
+    },
+    updateStatus: () => {},
+    setError: () => {},
+    onSessionExit: () => {},
+  };
+  const originalDateNow = Date.now;
+
+  try {
+    Date.now = () => new Date(2026, 0, 1, 12, 0, 59, 800).getTime();
+    writeSessionData(ctx as never, term, "before reconnect\r\n");
+
+    // Reconnect reuses the same xterm (scrollback preserved by the caller).
+    attachSessionToTerminal(ctx as never, term, "session-2");
+
+    Date.now = () => new Date(2026, 0, 1, 12, 1, 30, 0).getTime();
+    writeSessionData(ctx as never, term, "after reconnect\r\n");
+
+    assert.deepEqual(getVisibleTerminalLineTimestampRows(term), [
+      { row: 0, label: "12:00:59" },
+      { row: 1, label: "12:01:30" },
+    ]);
+  } finally {
+    Date.now = originalDateNow;
+    resetTerminalWriteCoalescer(term);
+  }
+});
+
 test("attachSessionToTerminal clears the backend id before reporting exit", () => {
   const { term } = createFakeTerm();
   let onExit: ((evt: { reason?: string }) => void) | null = null;
@@ -2499,4 +2589,93 @@ test("Mosh handshake stays connecting until ready unless the backend needs termi
     moshHandshakeRequiresUserInput: true,
   });
   assert.deepEqual(statuses, ["connected"]);
+});
+
+test("visible idle flush preserves cooperative yielding across sustained multi-chunk writes", () => {
+  clearTerminalSessionFlowAck("session-1");
+  const { term, writes } = createFakeTerm();
+  const ctx = createContext(false);
+  const originalSetTimeout = globalThis.setTimeout;
+  const originalClearTimeout = globalThis.clearTimeout;
+  let now = 0;
+  let nextTimerId = 1;
+  const timers = new Map<number, {
+    callback: () => void;
+    delay: number;
+    due: number;
+  }>();
+
+  const advanceNonZeroTimersBy = (elapsedMs: number) => {
+    const target = now + elapsedMs;
+    while (true) {
+      const next = [...timers.entries()]
+        .filter(([, timer]) => timer.delay > 0 && timer.due <= target)
+        .sort((left, right) => left[1].due - right[1].due)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      timers.delete(id);
+      now = timer.due;
+      timer.callback();
+    }
+    now = target;
+  };
+
+  const drainAllTimers = () => {
+    for (let guard = 0; guard < 200 && timers.size > 0; guard += 1) {
+      const next = [...timers.entries()]
+        .sort((left, right) => left[1].due - right[1].due)[0];
+      if (!next) break;
+      const [id, timer] = next;
+      timers.delete(id);
+      now = Math.max(now, timer.due);
+      timer.callback();
+    }
+  };
+
+  globalThis.setTimeout = ((callback, delay = 0, ...args) => {
+    const id = nextTimerId;
+    nextTimerId += 1;
+    const normalizedDelay = Number(delay) || 0;
+    timers.set(id, {
+      callback: () => callback(...args),
+      delay: normalizedDelay,
+      due: now + normalizedDelay,
+    });
+    return id as unknown as ReturnType<typeof setTimeout>;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((timer) => {
+    timers.delete(Number(timer));
+  }) as typeof clearTimeout;
+
+  try {
+    withAnimationFrameQueue((schedule) => {
+      const sliceSize = MAX_TERMINAL_PLAIN_WRITE_CHUNK_BYTES;
+      const payload = "A".repeat(sliceSize * 6);
+      writeSessionData(ctx as never, term, payload);
+      schedule.flushScheduled();
+
+      assert.equal(writes.length, 1);
+      assert.equal(writes[0]?.length, sliceSize);
+      assert.equal(getFlowController(ctx as never, term).pendingBytes(), sliceSize * 5);
+
+      // 空闲刷新只能推进一个切片，剩余内容继续分批写入。
+      advanceNonZeroTimersBy(24);
+      assert.equal(writes.length, 2, "idle flush must advance at most one budgeted turn");
+      assert.equal(getFlowController(ctx as never, term).pendingBytes(), sliceSize * 4);
+      assert.ok(
+        [...timers.values()].some((timer) => timer.delay === 0),
+        "remaining slices must keep a cooperative zero-delay yield timer",
+      );
+
+      drainAllTimers();
+      assert.equal(writes.join(""), payload);
+      assert.equal(getFlowController(ctx as never, term).pendingBytes(), 0);
+    });
+  } finally {
+    drainAllTimers();
+    globalThis.setTimeout = originalSetTimeout;
+    globalThis.clearTimeout = originalClearTimeout;
+    resetTerminalWriteCoalescer(term);
+    clearTerminalSessionFlowAck("session-1");
+  }
 });

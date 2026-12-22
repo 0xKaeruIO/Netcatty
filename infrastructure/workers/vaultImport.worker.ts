@@ -24,6 +24,7 @@ workerScope.addEventListener("message", async (event: MessageEvent<VaultImportWo
       encoding: event.data.encoding,
       masterPassword: event.data.masterPassword,
       xshellDecryptContext: event.data.xshellDecryptContext,
+      existingHosts: event.data.existingHosts,
       onProgress: ({ completedFiles, totalFiles, fileName }) => {
         post({
           type: "progress",

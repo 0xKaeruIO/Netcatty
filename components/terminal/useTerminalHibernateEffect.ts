@@ -20,11 +20,14 @@ type UseTerminalHibernateEffectOptions = {
   isSearchOpen: boolean;
   hibernateEnabled: boolean;
   hibernateDelayMs: number;
+  /** Current retained-renderer limit. Zero rechecks soft-hidden tabs immediately. */
+  hibernateKeepRendererCount?: number;
   fileTransferActive: boolean;
   hibernatedRef: React.MutableRefObject<boolean>;
   softHiddenRef: React.MutableRefObject<boolean>;
   hibernatePendingBufferRef: React.MutableRefObject<string>;
   hibernateSnapshotRef: React.MutableRefObject<string>;
+  hibernateCompressedSnapshotRef?: React.MutableRefObject<Uint8Array | null>;
   hibernateViewportSnapshotRef: React.MutableRefObject<string>;
   hibernateScrollbackSnapshotRef: React.MutableRefObject<string>;
   hibernateContextSnapshotRef: React.MutableRefObject<string>;
@@ -49,11 +52,13 @@ export function useTerminalHibernateEffect({
   isSearchOpen,
   hibernateEnabled,
   hibernateDelayMs,
+  hibernateKeepRendererCount,
   fileTransferActive,
   hibernatedRef,
   softHiddenRef,
   hibernatePendingBufferRef,
   hibernateSnapshotRef,
+  hibernateCompressedSnapshotRef,
   hibernateViewportSnapshotRef,
   hibernateScrollbackSnapshotRef,
   hibernateContextSnapshotRef,
@@ -87,6 +92,7 @@ export function useTerminalHibernateEffect({
 
     const clearHibernateState = () => {
       hibernateSnapshotRef.current = "";
+      if (hibernateCompressedSnapshotRef) hibernateCompressedSnapshotRef.current = null;
       hibernateViewportSnapshotRef.current = "";
       hibernateScrollbackSnapshotRef.current = "";
       hibernateContextSnapshotRef.current = "";
@@ -125,6 +131,7 @@ export function useTerminalHibernateEffect({
       const sessionConnected = getSessionConnectedRef.current();
       const getPayload = (): TerminalHibernateWakePayload => ({
         snapshot: hibernateSnapshotRef.current,
+        compressedSnapshot: hibernateCompressedSnapshotRef?.current ?? null,
         viewportSnapshot: hibernateViewportSnapshotRef.current || hibernateSnapshotRef.current,
         scrollbackSnapshot: hibernateScrollbackSnapshotRef.current,
         pendingBuffer: hibernatePendingBufferRef.current,
@@ -133,6 +140,7 @@ export function useTerminalHibernateEffect({
       logger.info("[Terminal] Waking from hibernate", {
         sessionId,
         snapshotChars: hibernateSnapshotRef.current.length,
+        compressedBytes: hibernateCompressedSnapshotRef?.current?.byteLength ?? 0,
         viewportChars: hibernateViewportSnapshotRef.current.length,
         scrollbackChars: hibernateScrollbackSnapshotRef.current.length,
         pendingChars: hibernatePendingBufferRef.current.length,
@@ -201,6 +209,7 @@ export function useTerminalHibernateEffect({
     hibernatePendingBufferRef,
     hibernateScrollbackSnapshotRef,
     hibernateSnapshotRef,
+    hibernateCompressedSnapshotRef,
     hibernateViewportSnapshotRef,
     hibernatedRef,
     isSearchOpen,
@@ -209,5 +218,28 @@ export function useTerminalHibernateEffect({
     sessionId,
     softHiddenRef,
     status,
+  ]);
+
+  // Separate from the visibility timer so a keep-count edit does not clear an
+  // in-flight leave. Already soft-hidden tabs have no timer left to notice a
+  // later zero; this one re-enters hibernate without stacking a second snapshot
+  // when StrictMode runs the effect twice.
+  useEffect(() => {
+    if (!hibernateEnabled || hibernateKeepRendererCount !== 0) return;
+    if (!softHiddenRef.current) return;
+    if (resolvePaneVisible(sessionId, isVisibleRef.current)) return;
+    const timer = window.setTimeout(() => {
+      if (resolvePaneVisible(sessionId, isVisibleRef.current)) return;
+      if (!softHiddenRef.current) return;
+      onHibernateRef.current();
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [
+    hibernateEnabled,
+    hibernateKeepRendererCount,
+    isVisible,
+    isVisibleRef,
+    sessionId,
+    softHiddenRef,
   ]);
 }

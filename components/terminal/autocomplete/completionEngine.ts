@@ -14,13 +14,14 @@ import {
   queryRecentHistoryByCommand,
   fuzzyQueryHistory,
   type HistoryQueryOptions,
-} from "./commandHistoryStore";
+} from "../../../application/state/commandHistoryStore";
 import {
   loadSpec,
   hasSpec,
   getAvailableSpecs,
   normalizeCommandName,
   resolveNames,
+  type FigHostOs,
   type FigSpec,
   type FigSubcommand,
   type FigOption,
@@ -31,7 +32,12 @@ import {
   resolvePathComponents,
 } from "./remotePathCompleter";
 import { getSnippetSuggestions } from "./snippetCompleter";
+import {
+  localizeCommandSuggestionDescriptions,
+  localizeSpecSuggestionDescriptions,
+} from "./autocompleteDescriptionI18n";
 import type { AutocompleteHistoryScope, Snippet } from "../../../domain/models";
+import { tokenizeShellLike } from "../../../domain/shellTokenizer";
 import type { AutocompleteCwdSource } from "./terminalAutocompleteLayout";
 
 /** Source indicator for where a suggestion came from */
@@ -164,64 +170,10 @@ export function shellEscape(name: string): string {
 }
 
 /**
- * Parse a command line string into tokens, handling quoting.
- */
-function tokenize(input: string): string[] {
-  const tokens: string[] = [];
-  let current = "";
-  let inSingleQuote = false;
-  let inDoubleQuote = false;
-  let escaped = false;
-
-  for (let i = 0; i < input.length; i++) {
-    const ch = input[i];
-
-    if (escaped) {
-      current += ch;
-      escaped = false;
-      continue;
-    }
-
-    if (ch === "\\") {
-      escaped = true;
-      current += ch;
-      continue;
-    }
-
-    if (ch === "'" && !inDoubleQuote) {
-      inSingleQuote = !inSingleQuote;
-      current += ch;
-      continue;
-    }
-
-    if (ch === '"' && !inSingleQuote) {
-      inDoubleQuote = !inDoubleQuote;
-      current += ch;
-      continue;
-    }
-
-    if (ch === " " && !inSingleQuote && !inDoubleQuote) {
-      if (current.length > 0) {
-        tokens.push(current);
-        current = "";
-      }
-      continue;
-    }
-
-    current += ch;
-  }
-
-  // Always include the last token (even if empty, to indicate trailing space)
-  tokens.push(current);
-
-  return tokens;
-}
-
-/**
  * Parse the current command line into a CompletionContext.
  */
 export function parseCommandLine(input: string): CompletionContext {
-  const tokens = tokenize(input);
+  const tokens = tokenizeShellLike(input);
   const wordIndex = tokens.length - 1;
   const currentWord = tokens[wordIndex] || "";
   const commandName = tokens.length > 0 ? normalizeCommandName(tokens[0]) : "";
@@ -245,17 +197,21 @@ export async function getCompletions(
   options: {
     hostId?: string;
     hostGroup?: string;
-    os?: "linux" | "windows" | "macos";
+    os?: FigHostOs;
     maxResults?: number;
     /** Session ID for remote path completion */
     sessionId?: string;
     /** Connection protocol (ssh, local, telnet, serial) */
     protocol?: string;
+    /** Skip remote/local path listings that need extra SSH exec (single-channel bastions). */
+    skipPathCompletion?: boolean;
     /** Current working directory (from OSC 7) */
     cwd?: string;
     cwdSource?: AutocompleteCwdSource;
     /** Custom snippets to surface at the command position */
     snippets?: Snippet[];
+    /** Whether to include matching snippets in completions (default: true). */
+    showSnippets?: boolean;
     /** Which history pool to query (default: current host only). */
     historyScope?: AutocompleteHistoryScope;
     /**
@@ -270,6 +226,12 @@ export async function getCompletions(
      * the shared directory cache for a later keystroke.
      */
     onLatePathSuggestions?: (suggestions: CompletionSuggestion[]) => void;
+    /**
+     * UI locale. zh-CN and zh-TW overlay bundled spec descriptions from their
+     * own dictionaries; any other locale keeps the original English text.
+     * Cached specs are not rewritten.
+     */
+    locale?: string;
   } = {},
 ): Promise<CompletionSuggestion[]> {
   const { hostId, maxResults = 15, historyScope = "host" } = options;
@@ -279,7 +241,7 @@ export async function getCompletions(
 
   const ctx = parseCommandLine(input);
   const specResult: SpecSuggestionResult = ctx.commandName && ctx.wordIndex >= 0
-    ? await getSpecSuggestions(ctx)
+    ? await getSpecSuggestions(ctx, options.os)
     : { suggestions: [] };
   const suggestions: CompletionSuggestion[] = [];
   const seenSuggestionTexts = new Set<string>();
@@ -339,7 +301,7 @@ export async function getCompletions(
     }
   }
 
-  const canQueryPaths = options.protocol === "local" || options.sessionId !== undefined;
+  const canQueryPaths = !options.skipPathCompletion && (options.protocol === "local" || options.sessionId !== undefined);
 
   const pathEntries = canQueryPaths && pathCheck.shouldComplete
     ? await getPathSuggestionsWithinBudget(
@@ -366,7 +328,11 @@ export async function getCompletions(
     )
     : [];
 
-  for (const suggestion of specResult.suggestions) {
+  const specSuggestions = await localizeSpecSuggestionDescriptions(
+    specResult.suggestions,
+    options.locale,
+  );
+  for (const suggestion of specSuggestions) {
     suggestions.push(suggestion);
     seenSuggestionTexts.add(suggestion.text);
   }
@@ -404,16 +370,32 @@ export async function getCompletions(
     }
   }
 
-  // Snippets: only at the command position (typing the command name).
+  // Snippets: at the command position the whole typed line is the needle. Once
+  // arguments are present, match against the word being typed so a snippet
+  // (e.g. an email shortcut) stays reachable after a command like `git pull `
+  // (#3622). Argument-position matching is prefix-only, needs at least two
+  // typed characters, and yields when path completion owns the slot.
   // Push without the early seen-text skip: snippets score above history, so if
   // a snippet's label collides with an existing history entry's text, the
   // score-sort + final dedup below keeps the snippet (the higher-scored one).
-  if (options.snippets && options.snippets.length > 0 && ctx.wordIndex === 0) {
-    for (const snippetSuggestion of getSnippetSuggestions(input, options.snippets, {
-      hostId,
-      hostGroup: options.hostGroup,
-    })) {
-      suggestions.push(snippetSuggestion);
+  if (options.showSnippets !== false && options.snippets && options.snippets.length > 0) {
+    const atCommandPosition = ctx.wordIndex === 0;
+    const argumentNeedle = normalizeHistoryPathPrefix(ctx.currentWord);
+    const snippetArgumentMatch = !atCommandPosition
+      && !preferPathSuggestions
+      && argumentNeedle.trim().length >= 2;
+    if (atCommandPosition || snippetArgumentMatch) {
+      for (const snippetSuggestion of getSnippetSuggestions(
+        atCommandPosition ? input : argumentNeedle,
+        options.snippets,
+        {
+          hostId,
+          hostGroup: options.hostGroup,
+          prefixOnly: !atCommandPosition,
+        },
+      )) {
+        suggestions.push(snippetSuggestion);
+      }
     }
   }
 
@@ -430,7 +412,7 @@ export async function getCompletions(
     if (unique.length >= resultLimit) break;
   }
 
-  return unique;
+  return [...localizeCommandSuggestionDescriptions(unique, options.locale)];
 }
 
 function normalizeHistoryPathPrefix(token: string): string {
@@ -444,18 +426,21 @@ function normalizeHistoryPathPrefix(token: string): string {
 /**
  * Get suggestions from Fig spec + return resolved args (for path detection reuse).
  */
-async function getSpecSuggestions(ctx: CompletionContext): Promise<SpecSuggestionResult> {
+async function getSpecSuggestions(
+  ctx: CompletionContext,
+  os?: FigHostOs,
+): Promise<SpecSuggestionResult> {
   const suggestions: CompletionSuggestion[] = [];
 
-  const specAvailable = await hasSpec(ctx.commandName);
+  const specAvailable = await hasSpec(ctx.commandName, os);
   if (!specAvailable) {
     if (ctx.wordIndex === 0 && ctx.currentWord.length >= 1) {
-      return { suggestions: await getCommandNameSuggestions(ctx.currentWord) };
+      return { suggestions: await getCommandNameSuggestions(ctx.currentWord, os) };
     }
     return { suggestions };
   }
 
-  const spec = await loadSpec(ctx.commandName);
+  const spec = await loadSpec(ctx.commandName, os);
   if (!spec) return { suggestions };
 
   // If we're still typing the command name (partial match, not yet complete)
@@ -551,6 +536,15 @@ async function getSpecSuggestions(ctx: CompletionContext): Promise<SpecSuggestio
     appendOptionSuggestions(suggestions, ctx, currentToken, resolved.fallbackOptions);
   }
 
+  const hasAttachedArgumentSuggestions = appendAttachedOptionalArgumentSuggestions(
+    suggestions,
+    ctx,
+    resolved.options,
+  );
+  if (!hasAttachedArgumentSuggestions) {
+    appendAttachedOptionalArgumentSuggestions(suggestions, ctx, resolved.fallbackOptions);
+  }
+
   // Suggest argument values from suggestions in the spec
   if (resolved.args) {
     const args = Array.isArray(resolved.args) ? resolved.args : [resolved.args];
@@ -580,11 +574,14 @@ async function getSpecSuggestions(ctx: CompletionContext): Promise<SpecSuggestio
 }
 
 /**
- * Get command name suggestions by matching against available specs.
- * Uses the already-imported getAvailableSpecs directly (no dynamic self-import).
+ * Get command name suggestions by matching against the specs available for the
+ * target OS, so a platform-specific command is never suggested to another one.
  */
-async function getCommandNameSuggestions(prefix: string): Promise<CompletionSuggestion[]> {
-  const specs = await getAvailableSpecs();
+async function getCommandNameSuggestions(
+  prefix: string,
+  os?: FigHostOs,
+): Promise<CompletionSuggestion[]> {
+  const specs = await getAvailableSpecs(os);
   const lower = prefix.toLowerCase();
   const suggestions: CompletionSuggestion[] = [];
 
@@ -700,6 +697,55 @@ function mergeOptionLists(
   }
 
   return merged;
+}
+
+function appendAttachedOptionalArgumentSuggestions(
+  suggestions: CompletionSuggestion[],
+  ctx: CompletionContext,
+  options: FigOption[] | undefined,
+): boolean {
+  const currentToken = ctx.currentWord;
+  if (!options?.length || !currentToken) return false;
+
+  // An existing option name takes precedence over interpreting a short option
+  // prefix as an attached value.
+  if (options.some((option) => resolveNames(option.name).some((name) => name.startsWith(currentToken)))) {
+    return false;
+  }
+
+  let added = false;
+  for (const option of options) {
+    if (option.netcattyOptionalArgAttached !== true) continue;
+    const args = Array.isArray(option.args) ? option.args : option.args ? [option.args] : [];
+    const arg = args[0];
+    if (!arg?.isOptional || !arg.suggestions?.length) continue;
+
+    for (const name of resolveNames(option.name)) {
+      const shortOption = /^-[a-zA-Z0-9]$/.test(name);
+      const longOption = name.startsWith("--") && name.length > 2;
+      if (!shortOption && !longOption) continue;
+      const prefix = longOption ? `${name}=` : name;
+      if (!currentToken.startsWith(prefix)) continue;
+      const typedValue = currentToken.slice(prefix.length);
+      if (shortOption && !typedValue) continue;
+
+      for (const suggestion of arg.suggestions) {
+        const value = typeof suggestion === "string"
+          ? suggestion
+          : (Array.isArray(suggestion.name) ? suggestion.name[0] : suggestion.name);
+        if (!value.startsWith(typedValue) || value === typedValue) continue;
+        suggestions.push({
+          text: rebuildCommand(ctx.tokens, ctx.wordIndex, `${prefix}${value}`),
+          displayText: value,
+          description: typeof suggestion === "string" ? undefined : suggestion.description,
+          source: "arg",
+          score: 600,
+        });
+        added = true;
+      }
+    }
+  }
+  return added;
 }
 
 function appendOptionSuggestions(

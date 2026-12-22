@@ -52,6 +52,27 @@ test("renders failed transfer actions with custom tooltips and readable labels",
   assert.match(markup, /focus-visible:ring-1/);
 });
 
+for (const isChild of [false, true]) {
+  test(`completed ${isChild ? "child" : "file"} shows the cleanup path without a retry action`, () => {
+    const warning = "Upload completed; remove backup /remote/.netcatty-backup-archive.tar.gz manually.";
+    const markup = renderTransferItem({
+      ...baseTask, status: "completed", error: undefined, warning, transferredBytes: 1024,
+    }, { isChild });
+    assert.match(markup, /data-transfer-status="completed"/);
+    assert.match(markup, /data-section="sftp-transfer-warning"/);
+    assert.ok(markup.includes(warning));
+    assert.doesNotMatch(markup, /aria-label="Retry:/);
+    assert.doesNotMatch(markup, /text-destructive/);
+  });
+}
+
+test("folder rows disclose retained child cleanup warnings", () => {
+  const markup = renderTransferItem({ ...baseTask, status: "completed", error: undefined, isDirectory: true }, {
+    childWarningCount: 2, canToggleChildren: true, onToggleChildren: () => {},
+  });
+  assert.match(markup, /Backup cleanup warnings: 2/);
+});
+
 test("renders active transfer cancel action with an item-specific label", () => {
   const markup = renderTransferItem({
     ...baseTask,
@@ -183,6 +204,23 @@ test("surfaces pause unavailable reason on a transferring row", () => {
   });
 
   assert.match(markup, /This transfer cannot be paused yet/);
+});
+
+test("shows a settled folder pause failure with retry and resume instead of a spinner", () => {
+  const markup = renderTransferItem({
+    ...baseTask,
+    isDirectory: true,
+    status: "pausing",
+    error: undefined,
+    speed: 0,
+    resumable: true,
+    pauseUnavailableReason: "This transfer cannot be paused yet",
+  }, { onPause: () => {}, onResume: () => {} });
+
+  assert.match(markup, /This transfer cannot be paused yet/);
+  assert.match(markup, /aria-label="Pause: archive\.tar\.gz"/);
+  assert.match(markup, /aria-label="Resume: archive\.tar\.gz"/);
+  assert.doesNotMatch(markup, /aria-busy="true"|aria-label="Pausing:/);
 });
 
 test("renders child resize handle as a keyboard-reachable separator", () => {

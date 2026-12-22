@@ -9,6 +9,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const { registerWorkerHandle } = require("./workerIpcProxy.cjs");
 
 // Map of watchId -> { watcher, localPath, remotePath, sftpId, lastModified, lastSize }
 const activeWatchers = new Map();
@@ -306,6 +307,7 @@ async function syncFileChangeOnce(watchId, watchInfo) {
 
   const transferId = `filewatch-${watchId}-${++watchInfo.syncSequence}`;
   watchInfo.activeTransferId = transferId;
+  let warning;
   console.log(`[FileWatcher] Streaming ${stat.size} bytes to ${remotePath}`);
   try {
     const result = await transferBridge.startInternalTransfer(null, {
@@ -324,18 +326,20 @@ async function syncFileChangeOnce(watchId, watchInfo) {
       throw new Error("Transfer cancelled");
     }
     if (result?.error) throw new Error(result.error);
+    warning = result?.warning;
   } finally {
     if (watchInfo.activeTransferId === transferId) watchInfo.activeTransferId = null;
   }
 
   if (watchInfo.stopped || activeWatchers.get(watchId) !== watchInfo) return;
   console.log(`[FileWatcher] Sync complete: ${remotePath}`);
-  showSystemNotification("Netcatty", `File synced to remote: ${fileName}`);
+  showSystemNotification("Netcatty", warning || `File synced to remote: ${fileName}`);
   notifyWatchOwners(watchInfo, "netcatty:filewatch:synced", {
     watchId,
     localPath,
     remotePath,
     bytesWritten: stat.size,
+    ...(warning ? { warning } : {}),
   });
 }
 
@@ -585,12 +589,6 @@ function listWatchers() {
   return watchers;
 }
 
-function registerWorkerHandle(ipcMain, terminalWorkerManager, channel) {
-  ipcMain.handle(channel, (event, payload) => terminalWorkerManager.request(channel, payload, {
-    webContentsId: event?.sender?.id,
-  }));
-}
-
 /**
  * Register IPC handlers for file watching operations
  */
@@ -658,4 +656,5 @@ module.exports = {
   init,
   registerHandlers,
   stopWatchersForSession,
+  cleanup,
 };

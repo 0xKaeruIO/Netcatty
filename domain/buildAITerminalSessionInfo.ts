@@ -1,10 +1,12 @@
-import { classifyDistroId } from './host';
+import { classifyDistroId, resolveHostOs } from './host';
+import { isSavedVaultHost } from './ephemeralHosts';
 import type { PortForwardingRule } from './models';
 import type { Host, TerminalSession } from '../types';
 
 export type AITerminalSessionInfo = {
   sessionId: string;
   hostId: string;
+  savedHostId?: string;
   hostname: string;
   label: string;
   os?: string;
@@ -13,6 +15,9 @@ export type AITerminalSessionInfo = {
   shellType?: string;
   deviceType?: string;
   connected: boolean;
+  workspaceId?: string;
+  hiddenFromTabs?: boolean;
+  externalMcpOwned?: true;
   hostChain?: Array<{ hostId: string; label?: string; hostname?: string }>;
   activePortForwards?: Array<{
     ruleId: string;
@@ -50,6 +55,9 @@ export const buildAITerminalSessionInfo = (
   const protocol = session?.protocol || host?.protocol;
   const isLocalSession = protocol === 'local' || session?.hostId?.startsWith('local-');
   const allHosts = options?.allHosts ?? (host ? [host] : []);
+  const savedHostId = !isLocalSession && protocol !== 'serial'
+    ? allHosts.find((entry) => entry.id === session?.hostId && isSavedVaultHost(entry))?.id
+    : undefined;
   const hostChain = summarizeHostChain(host, allHosts);
   const activePortForwards = host?.id && options?.portForwardingRules
     ? options.portForwardingRules
@@ -81,14 +89,21 @@ export const buildAITerminalSessionInfo = (
   return {
     sessionId: session?.id || '',
     hostId: session?.hostId || '',
+    ...(savedHostId ? { savedHostId } : {}),
     hostname: host?.hostname || session?.hostname || '',
-    label: host?.label || session?.hostLabel || '',
-    os: host?.os || (isLocalSession ? localOs : undefined),
+    // A session rename is scoped to the individual terminal tab. Prefer it
+    // over the saved Host label so duplicate connections to the same host can
+    // still be distinguished by AI/MCP callers.
+    label: session?.customName || host?.label || session?.hostLabel || '',
+    os: isLocalSession ? localOs : resolveHostOs(host),
     username: host?.username || session?.username,
     protocol,
     shellType: session?.shellType && session.shellType !== 'unknown' ? session.shellType : undefined,
     deviceType,
     connected: session?.status === 'connected',
+    ...(session?.workspaceId ? { workspaceId: session.workspaceId } : {}),
+    ...(session?.hiddenFromTabs ? { hiddenFromTabs: true } : {}),
+    ...(session?.externalMcpOwned ? { externalMcpOwned: true } : {}),
     ...(hostChain?.length ? { hostChain } : {}),
     ...(activePortForwards?.length ? { activePortForwards } : {}),
   };

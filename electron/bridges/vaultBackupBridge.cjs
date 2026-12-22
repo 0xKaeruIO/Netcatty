@@ -1,6 +1,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
+const zlib = require("node:zlib");
 
 const BACKUP_DIR_NAME = "vault-backups";
 const BACKUP_FILE_PREFIX = "vault-backup-";
@@ -13,12 +14,19 @@ const BACKUP_FILE_EXT = ".json";
 const MIN_MAX_COUNT = 1;
 const MAX_MAX_COUNT = 100;
 const DEFAULT_MAX_COUNT = 20;
-// 25 MiB — two orders of magnitude above any realistic vault. A payload
-// exceeding this is either a runaway test harness or a misbehaving/compromised
-// renderer; refusing here prevents disk-fill DoS. The vault proper is capped
-// at a much smaller size elsewhere in the app, so legitimate users never hit
-// this limit.
+// 25 MiB of COMPRESSED payload (see compressPayloadForBackup). AI chat
+// history is part of local protective backups and a realistic vault can
+// exceed 25 MiB of raw JSON while compressing to a few MiB. The value that
+// matters for the disk-fill guard is the stored size, so the cap is applied
+// to the gzip output that is actually encrypted and written. A payload
+// exceeding this is either a runaway test harness or a misbehaving/
+// compromised renderer; refusing here prevents disk-fill DoS.
 const MAX_PAYLOAD_BYTES = 25 * 1024 * 1024;
+// Raw UTF-8 JSON upper bound. The compressed cap above bounds disk usage;
+// this separate, larger cap bounds what gzip may expand to during create or
+// restore so a highly compressible payload cannot freeze or OOM the main
+// process. It is intentionally several times the largest realistic vault.
+const MAX_DECOMPRESSED_PAYLOAD_BYTES = 128 * 1024 * 1024;
 const ALLOWED_REASONS = new Set(["app_version_change", "before_restore"]);
 // Version strings are persisted and surfaced in the Settings UI, so they
 // must not carry control chars that would break logs, parsing, or
@@ -83,6 +91,7 @@ function computePayloadFingerprint(payload) {
 }
 
 function buildPreview(payload) {
+  const settings = payload?.settings;
   return {
     hostCount: Array.isArray(payload?.hosts) ? payload.hosts.length : 0,
     keyCount: Array.isArray(payload?.keys) ? payload.keys.length : 0,
@@ -90,6 +99,13 @@ function buildPreview(payload) {
     noteCount: Array.isArray(payload?.notes) ? payload.notes.length : 0,
     identityCount: Array.isArray(payload?.identities) ? payload.identities.length : 0,
     portForwardingRuleCount: Array.isArray(payload?.portForwardingRules) ? payload.portForwardingRules.length : 0,
+    // Chat sessions and settings travel in the same payload but were invisible
+    // in the backup list; expose counts so a 0-host backup isn't mistaken for
+    // an empty one.
+    aiSessionCount: Array.isArray(payload?.aiSessions) ? payload.aiSessions.length : 0,
+    settingCount: settings && typeof settings === 'object' && !Array.isArray(settings)
+      ? Object.values(settings).filter((value) => value !== undefined && value !== null).length
+      : 0,
   };
 }
 
@@ -142,18 +158,35 @@ function sanitizeOptionalSyncDataVersion(value) {
   return Math.floor(value);
 }
 
-// UTF-8 byte length of a payload's JSON serialization. Earlier revisions
-// returned `JSON.stringify(payload).length` (UTF-16 code units), which
-// under-counted by ~3x for non-ASCII vaults — a deck full of CJK snippet
-// labels would report ~12.5 MiB against the 25 MiB cap when the on-wire
-// size was actually 25+ MiB. `Buffer.byteLength(..., 'utf8')` gives the
-// true bytes-on-disk figure.
-function estimatePayloadSize(payload) {
-  try {
-    return Buffer.byteLength(JSON.stringify(payload), "utf8");
-  } catch {
-    return Infinity;
+// Serialize and gzip the payload once. The compressed bytes are both what
+// the size cap measures and what gets encrypted, so backups of a vault with
+// large AI chat history stay small on disk. Serialization and compression run
+// off the gzip worker, so a large history cannot block main-process IPC while
+// it compresses. Throws on unserializable input (callers treat that as an
+// oversized payload).
+function gzipAsync(buffer) {
+  return new Promise((resolve, reject) => {
+    zlib.gzip(buffer, (error, result) => (error ? reject(error) : resolve(result)));
+  });
+}
+
+function gunzipAsync(buffer) {
+  return new Promise((resolve, reject) => {
+    zlib.gunzip(
+      buffer,
+      { maxOutputLength: MAX_DECOMPRESSED_PAYLOAD_BYTES },
+      (error, result) => (error ? reject(error) : resolve(result)),
+    );
+  });
+}
+
+async function compressPayloadForBackup(payload) {
+  const raw = JSON.stringify(payload);
+  const rawBytes = Buffer.byteLength(raw, "utf8");
+  if (rawBytes > MAX_DECOMPRESSED_PAYLOAD_BYTES) {
+    throw new VaultBackupTooLargeError(rawBytes);
   }
+  return gzipAsync(Buffer.from(raw, "utf8"));
 }
 
 // Error thrown when the platform has no secure storage available. Backups
@@ -186,23 +219,38 @@ function isSafeStorageAvailable(safeStorage) {
   return Boolean(safeStorage?.isEncryptionAvailable?.());
 }
 
-function encodePayload(payload, safeStorage) {
+function encodePayload(compressed, safeStorage) {
   if (!isSafeStorageAvailable(safeStorage)) {
     throw new VaultBackupEncryptionUnavailableError();
   }
-  const raw = JSON.stringify(payload);
   return {
-    encoding: "safeStorage-v1",
-    data: safeStorage.encryptString(raw).toString("base64"),
+    encoding: "safeStorage-gzip-v1",
+    data: safeStorage.encryptString(compressed.toString("base64")).toString("base64"),
   };
 }
 
-function decodePayload(record, safeStorage) {
+function decryptRecord(record, safeStorage) {
+  if (!safeStorage?.decryptString || !isSafeStorageAvailable(safeStorage)) {
+    throw new VaultBackupEncryptionUnavailableError();
+  }
+  try {
+    return safeStorage.decryptString(Buffer.from(record.payloadData, "base64"));
+  } catch (cause) {
+    // IPC preserves the message, but not custom error properties.
+    throw new Error("VAULT_BACKUP_DECRYPT_FAILED", { cause });
+  }
+}
+
+async function decodePayload(record, safeStorage) {
+  if (record.payloadEncoding === "safeStorage-gzip-v1") {
+    const decrypted = decryptRecord(record, safeStorage);
+    const compressed = Buffer.from(decrypted, "base64");
+    return JSON.parse((await gunzipAsync(compressed)).toString("utf8"));
+  }
+
   if (record.payloadEncoding === "safeStorage-v1") {
-    if (!safeStorage?.decryptString || !isSafeStorageAvailable(safeStorage)) {
-      throw new VaultBackupEncryptionUnavailableError();
-    }
-    const decrypted = safeStorage.decryptString(Buffer.from(record.payloadData, "base64"));
+    // Backups written before gzip support store the raw JSON string.
+    const decrypted = decryptRecord(record, safeStorage);
     return JSON.parse(decrypted);
   }
 
@@ -312,12 +360,17 @@ function createVaultBackupService({ app, safeStorage, shell }) {
 
   const getBackupDir = () => path.join(app.getPath("userData"), BACKUP_DIR_NAME);
 
-  // Serialize createBackup so two concurrent calls (version-change backup
+  // Serialize backup mutations so two concurrent calls (version-change backup
   // running at startup + an explicit protective-before-restore triggered
   // by the user's click, etc.) observe each other's writes. Without this,
   // both observers would see an empty directory, compute the same
   // fingerprint, skip the dedupe, and write two identical files.
-  let createBackupLock = Promise.resolve();
+  let mutationLock = Promise.resolve();
+  const mutate = (operation) => {
+    const next = mutationLock.then(operation);
+    mutationLock = next.catch(() => undefined);
+    return next;
+  };
   // Monotonically increasing `createdAt` per service instance. `Date.now()`
   // has 1ms resolution and back-to-back async calls (version-change backup
   // followed immediately by a protective backup) can land in the same
@@ -332,12 +385,7 @@ function createVaultBackupService({ app, safeStorage, shell }) {
     },
 
     async createBackup(options = {}) {
-      const next = createBackupLock.then(() => doCreateBackup(options));
-      // Swallow the rejection on the lock chain so one caller's error
-      // does not poison subsequent calls; each individual await sees its
-      // own rejection via the `next` return.
-      createBackupLock = next.catch(() => undefined);
-      return next;
+      return mutate(() => doCreateBackup(options));
     },
 
     async listBackups() {
@@ -359,12 +407,49 @@ function createVaultBackupService({ app, safeStorage, shell }) {
 
       return {
         backup: toBackupSummary(match.record),
-        payload: decodePayload(match.record, safeStorage),
+        payload: await decodePayload(match.record, safeStorage),
       };
     },
 
     async trimBackups(options = {}) {
-      return pruneBackupRecords(getBackupDir(), options.maxCount);
+      return mutate(() => pruneBackupRecords(getBackupDir(), options.maxCount));
+    },
+
+    async clearBackups() {
+      return mutate(async () => {
+        const dirPath = getBackupDir();
+        await fs.promises.mkdir(dirPath, { recursive: true, mode: 0o700 });
+        const entries = await fs.promises.readdir(dirPath, { withFileTypes: true });
+        let deletedCount = 0;
+        let failedCount = 0;
+        for (const entry of entries) {
+          // Include unreadable records and interrupted writes without reading
+          // or decrypting them. Preserve unrelated files and directories.
+          if (!entry.isFile() && !entry.isSymbolicLink()) continue;
+          if (!entry.name.startsWith(BACKUP_FILE_PREFIX)) continue;
+          if (!entry.name.endsWith(BACKUP_FILE_EXT)
+            && !entry.name.includes(`${BACKUP_FILE_EXT}.tmp-`)) continue;
+          try {
+            await fs.promises.unlink(path.join(dirPath, entry.name));
+            deletedCount += 1;
+          } catch (error) {
+            if (error.code !== "ENOENT") failedCount += 1;
+          }
+        }
+        // Persist directory changes before reporting success, including on a
+        // retry after a previous sync failure left no backup files to unlink.
+        // Windows does not support opening directory handles this way.
+        if (process.platform !== 'win32') {
+          const dirHandle = await fs.promises.open(dirPath, 'r');
+          try {
+            await dirHandle.sync();
+          } finally {
+            await dirHandle.close();
+          }
+        }
+        if (failedCount) throw new Error(`Could not delete ${failedCount} vault backup file(s).`);
+        return { deletedCount };
+      });
     },
 
     async openBackupDir() {
@@ -392,10 +477,17 @@ function createVaultBackupService({ app, safeStorage, shell }) {
     // Refuse early when the payload is too large to prevent a
     // misbehaving or compromised renderer from filling the disk. The
     // check runs before any side effect so callers see a deterministic
-    // failure rather than a partial write.
-    const estimatedSize = estimatePayloadSize(payload);
-    if (estimatedSize > MAX_PAYLOAD_BYTES) {
-      throw new VaultBackupTooLargeError(estimatedSize);
+    // failure rather than a partial write. The payload is compressed
+    // first because gzip output is what gets encrypted and stored.
+    let compressedPayload;
+    try {
+      compressedPayload = await compressPayloadForBackup(payload);
+    } catch (error) {
+      if (error instanceof VaultBackupTooLargeError) throw error;
+      throw new VaultBackupTooLargeError(Infinity);
+    }
+    if (compressedPayload.length > MAX_PAYLOAD_BYTES) {
+      throw new VaultBackupTooLargeError(compressedPayload.length);
     }
 
     // Refuse before doing anything side-effectful so callers get a clear
@@ -420,7 +512,7 @@ function createVaultBackupService({ app, safeStorage, shell }) {
     lastCreatedAt = createdAt;
     const id = crypto.randomUUID();
     const preview = buildPreview(payload);
-    const encoded = encodePayload(payload, safeStorage);
+    const encoded = encodePayload(compressedPayload, safeStorage);
     const record = {
       formatVersion: 1,
       id,
@@ -577,6 +669,14 @@ function registerHandlers(ipcMain, electronModule) {
     }
     return result;
   });
+  ipcMain.handle("netcatty:vaultBackups:clear", async () => {
+    try {
+      return await service.clearBackups();
+    } finally {
+      // Refresh every window after partial deletion as well as full success.
+      broadcastBackupsChanged();
+    }
+  });
   ipcMain.handle("netcatty:vaultBackups:openDir", async () => {
     return service.openBackupDir();
   });
@@ -587,6 +687,7 @@ module.exports = {
   BACKUP_FILE_EXT,
   BACKUP_FILE_PREFIX,
   MAX_PAYLOAD_BYTES,
+  MAX_DECOMPRESSED_PAYLOAD_BYTES,
   VaultBackupEncryptionUnavailableError,
   VaultBackupTooLargeError,
   buildPreview,

@@ -284,6 +284,7 @@ function stripTrailingNulls(text: string): string {
 function looksLikePassword(text: string): boolean {
   const value = stripTrailingNulls(text);
   if (!value) return false;
+  // eslint-disable-next-line no-control-regex
   return !/[\u0000-\u0008\u000b\u000c\u000e-\u001f]/.test(value);
 }
 

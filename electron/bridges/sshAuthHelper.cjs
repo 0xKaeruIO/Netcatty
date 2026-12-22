@@ -7,10 +7,12 @@ const fs = require("node:fs");
 const path = require("node:path");
 const os = require("node:os");
 const { createHash } = require("node:crypto");
-const { exec } = require("node:child_process");
+const childProcess = require("node:child_process");
+const { exec } = childProcess;
 const { utils: sshUtils } = require("ssh2");
-const { prepareSystemSshAgent } = require("./systemSshAgent.cjs");
+const systemSshAgent = require("./systemSshAgent.cjs");
 const keyboardInteractiveHandler = require("./keyboardInteractiveHandler.cjs");
+const { planTotpAutoSubmit } = require("../../domain/totp.shared.cjs");
 const passphraseHandler = require("./passphraseHandler.cjs");
 const {
   normalizePrivateKeyForSsh2,
@@ -142,10 +144,8 @@ function isKeyEncrypted(keyContent) {
   return false;
 }
 
-function expandIdentityFilePath(keyPath) {
-  return keyPath.startsWith("~/")
-    ? path.join(os.homedir(), keyPath.slice(2))
-    : keyPath;
+function expandIdentityFilePath(keyPath, context = {}) {
+  return systemSshAgent.resolveIdentityPath(keyPath, context);
 }
 
 function notifyPassphraseAuthFailed(sender, keyPath, resolvedPath, keyIds) {
@@ -461,36 +461,90 @@ async function findAllDefaultPrivateKeys(options = {}) {
 }
 
 const WIN_SSH_AGENT_PIPE = "\\\\.\\pipe\\openssh-ssh-agent";
+const WIN_NAMED_PIPE_PATTERN = /^[/\\][/\\]\.[/\\]pipe[/\\](.+)$/i;
 
-/**
- * Check if a Windows named pipe is connectable.
- * fs.statSync is unreliable for named pipes (returns EBUSY even when the
- * pipe is usable), so we attempt an actual net.connect() which is the
- * authoritative check.
- * @param {string} pipePath
- * @param {number} [timeoutMs=1000]
- * @returns {Promise<boolean>}
- */
-function windowsPipeConnectable(pipePath, timeoutMs = 1000) {
-  const net = require("net");
-  return new Promise((resolve) => {
-    const socket = net.connect(pipePath);
-    let settled = false;
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      try { socket.destroy(); } catch {}
-      resolve(ok);
-    };
-    socket.setTimeout(timeoutMs);
-    socket.once("connect", () => finish(true));
-    socket.once("timeout", () => finish(false));
-    socket.once("error", () => finish(false));
-  });
+/** Node 与 ssh2 都需要规范的命名管道前缀。 */
+function normalizeWindowsNamedPipePath(agentPath) {
+  if (typeof agentPath !== "string") return agentPath;
+  const trimmed = agentPath.trim();
+  const match = WIN_NAMED_PIPE_PATTERN.exec(trimmed);
+  if (!match) return trimmed;
+  return `\\\\.\\pipe\\${match[1].replace(/\//g, "\\")}`;
 }
 
 function isWindowsNamedPipe(agentPath) {
-  return /^[/\\][/\\]\.[/\\]pipe[/\\].+/.test(agentPath);
+  return typeof agentPath === "string" && WIN_NAMED_PIPE_PATTERN.test(agentPath.trim());
+}
+
+// 只保存包长、消息类型和密钥数量，分段回复无需拼接整个密钥列表。
+function probeAgentSocket(socketPath, options, timeoutMs, maxPayloadBytes) {
+  const createConnection = options.createConnectionImpl || require("node:net").createConnection;
+  return new Promise((resolve) => {
+    const header = Buffer.alloc(9);
+    let received = 0;
+    let connected = false;
+    let settled = false;
+    let socket;
+    const finish = (identityCount, error = null, errorCode = null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket?.destroy();
+      resolve({ connectable: connected, responsive: identityCount !== null, identityCount, error, errorCode });
+    };
+    const fail = (err) => finish(null, err?.message || String(err), err?.code || null);
+    const closed = () => finish(null, "SSH Agent closed before responding", "EPIPE");
+    const timer = setTimeout(() => finish(
+      null,
+      connected ? "SSH Agent identity request timed out" : "SSH Agent connect timeout",
+      "ETIMEDOUT",
+    ), options.timeoutMs ?? timeoutMs);
+
+    try {
+      socket = createConnection(socketPath);
+      socket.once("error", fail);
+      socket.once("end", closed);
+      socket.once("close", closed);
+      socket.once("connect", () => {
+        if (settled) return;
+        connected = true;
+        try {
+          socket.write(Buffer.from([0, 0, 0, 1, 11]));
+        } catch (error) {
+          fail(error);
+        }
+      });
+      socket.on("data", (chunk) => {
+        if (settled) return;
+        if (received < header.length) chunk.copy(header, received);
+        received += chunk.length;
+        if (received < 5) return;
+        const length = header.readUInt32BE(0);
+        const type = header[4];
+        if (length < 1 || length > maxPayloadBytes || (type === 12 && length < 5)) {
+          finish(null, `Invalid SSH agent response length (${length})`, "ERR_SSH_AGENT_PROTOCOL");
+        } else if (type !== 5 && type !== 12) {
+          finish(null, `Unexpected SSH agent response type (${type})`, "ERR_SSH_AGENT_PROTOCOL");
+        } else if (received >= length + 4) {
+          finish(type === 5 ? 0 : header.readUInt32BE(5));
+        }
+      });
+    } catch (error) {
+      fail(error);
+    }
+  });
+}
+
+async function probeWindowsNamedPipe(pipePath, options = {}) {
+  const normalized = normalizeWindowsNamedPipePath(pipePath);
+  const opts = typeof options === "number" ? { timeoutMs: options } : (options ?? {});
+  const result = await probeAgentSocket(normalized, opts, 1500, 16 * 1024 * 1024);
+  return { pipePath: normalized, ...result };
+}
+
+async function windowsPipeConnectable(pipePath, options) {
+  const result = await probeWindowsNamedPipe(pipePath, options);
+  return result.connectable && result.responsive;
 }
 
 function ssh2AgentConnectable(agentPath, options = {}) {
@@ -654,114 +708,23 @@ function cygwinAgentConnectable(agentPath, options = {}) {
   });
 }
 
-function socketAgentConnectable(agentPath, options = {}) {
-  const createConnection = options.createConnectionImpl || require("node:net").createConnection;
-  const timeoutMs = options.timeoutMs ?? 1000;
-  return new Promise((resolve) => {
-    let settled = false;
-    let socket = null;
-    let response = Buffer.alloc(0);
-    const finish = (ok) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (socket) {
-        socket.removeAllListeners();
-        socket.destroy();
-      }
-      resolve(ok);
-    };
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try {
-      socket = createConnection(agentPath);
-      socket.once("connect", () => {
-        // SSH_AGENTC_REQUEST_IDENTITIES: uint32 payload length + byte 11.
-        socket.write(Buffer.from([0, 0, 0, 1, 11]));
-      });
-      socket.on("data", (chunk) => {
-        response = Buffer.concat([response, chunk]);
-        if (response.length < 5) return;
-        const payloadLength = response.readUInt32BE(0);
-        if (payloadLength < 1 || payloadLength > 1024 * 1024) return finish(false);
-        if (response.length < payloadLength + 4) return;
-        const responseType = response[4];
-        // SSH_AGENT_IDENTITIES_ANSWER (12), or SSH_AGENT_FAILURE (5).
-        finish(responseType === 12 || responseType === 5);
-      });
-      socket.once("error", () => finish(false));
-      socket.once("end", () => finish(false));
-      socket.once("close", () => finish(false));
-    } catch {
-      finish(false);
-    }
-  });
+async function socketAgentIdentityCount(agentPath, options = {}) {
+  const result = await probeAgentSocket(agentPath, options, 1000, 1024 * 1024);
+  return result.identityCount;
 }
 
-function socketAgentIdentityCount(agentPath, options = {}) {
-  const createConnection = options.createConnectionImpl || require("node:net").createConnection;
-  const timeoutMs = options.timeoutMs ?? 1000;
-  return new Promise((resolve) => {
-    let settled = false;
-    let socket = null;
-    let response = Buffer.alloc(0);
-    const finish = (count) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      if (socket) {
-        socket.removeAllListeners();
-        socket.destroy();
-      }
-      resolve(count);
-    };
-    const timer = setTimeout(() => finish(null), timeoutMs);
-    try {
-      socket = createConnection(agentPath);
-      socket.once("connect", () => {
-        socket.write(Buffer.from([0, 0, 0, 1, 11]));
-      });
-      socket.on("data", (chunk) => {
-        response = Buffer.concat([response, chunk]);
-        if (response.length < 5) return;
-        const payloadLength = response.readUInt32BE(0);
-        if (payloadLength < 1 || payloadLength > 1024 * 1024) return finish(null);
-        if (response.length < payloadLength + 4) return;
-        const responseType = response[4];
-        if (responseType === 5) return finish(0);
-        if (responseType !== 12 || payloadLength < 5) return finish(null);
-        finish(response.readUInt32BE(5));
-      });
-      socket.once("error", () => finish(null));
-      socket.once("end", () => finish(null));
-      socket.once("close", () => finish(null));
-    } catch {
-      finish(null);
-    }
-  });
+async function socketAgentConnectable(agentPath, options) {
+  return (await socketAgentIdentityCount(agentPath, options)) !== null;
 }
 
-/**
- * Check if an SSH agent is available on Windows.
- * Probes the well-known named pipe via net.connect(). This supports any
- * agent that provides the pipe — Bitwarden, 1Password, gpg-agent, etc.
- * @returns {Promise<boolean>}
- */
-function checkWindowsSshAgentRunning() {
-  if (process.platform !== "win32") {
-    return Promise.resolve(true);
-  }
-  return windowsPipeConnectable(WIN_SSH_AGENT_PIPE);
-}
-
-/**
- * Get ssh-agent socket path based on platform (synchronous, best-effort)
- * @returns {string|null}
- */
 function resolveIdentityAgentPath(rawPath, context = {}) {
   if (typeof rawPath !== "string" || rawPath.trim() === "") return null;
-  const value = rawPath.trim().replace(/^["']|["']$/g, "");
-  if (value.toLowerCase() === "none") return null;
-  if (value === "SSH_AUTH_SOCK") return process.env.SSH_AUTH_SOCK || null;
+  const env = context.localEnv || process.env;
+  const value = rawPath.trim().replace(/^["']|["']$/g, "").trim();
+  if (!value || value.toLowerCase() === "none") return null;
+  if (value === "SSH_AUTH_SOCK" || value === "$SSH_AUTH_SOCK" || value === "${SSH_AUTH_SOCK}") {
+    return normalizeEnvAgentSocket(env.SSH_AUTH_SOCK);
+  }
   const localHostname = context.localHostname || os.hostname();
   const hostname = context.hostname || "";
   const port = String(context.port || 22);
@@ -787,20 +750,31 @@ function resolveIdentityAgentPath(rawPath, context = {}) {
   const expanded = value
     .replace(/%([%CdhijkLlnpru])/g, (match, token) => tokenValues[token] ?? match)
     .replace(/^~(?=$|[\\/])/, os.homedir())
-    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name) => process.env[name] ?? "")
-    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name) => process.env[name] ?? "");
-  return expanded || null;
+    .replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_match, name) => env[name] ?? "")
+    .replace(/\$([A-Za-z_][A-Za-z0-9_]*)/g, (_match, name) => env[name] ?? "")
+    .trim();
+  if (!expanded) return null;
+  return isWindowsNamedPipe(expanded) ? normalizeWindowsNamedPipePath(expanded) : expanded;
+}
+
+function normalizeEnvAgentSocket(rawValue) {
+  if (typeof rawValue !== "string") return null;
+  const trimmed = rawValue.trim().replace(/^["']|["']$/g, "").trim();
+  if (!trimmed || trimmed.toLowerCase() === "none") return null;
+  return isWindowsNamedPipe(trimmed) ? normalizeWindowsNamedPipePath(trimmed) : trimmed;
 }
 
 function getSshAgentSocket(identityAgent, context = {}) {
+  const platform = context.platform || process.platform;
+  const env = context.localEnv || process.env;
   const configuredSocket = resolveIdentityAgentPath(identityAgent, context);
-  if (identityAgent && !configuredSocket) return null;
-  if (process.platform === "win32") {
-    // On Windows, always return the pipe path; the caller should use
-    // getAvailableAgentSocket() for a reliable async check.
-    return configuredSocket || WIN_SSH_AGENT_PIPE;
+  if (typeof identityAgent === "string" && identityAgent.trim() && !configuredSocket) return null;
+  if (platform === "win32") {
+    // 此处只解析地址，连通性检查和回退由 getAvailableAgentSocket 处理。
+    const envSocket = normalizeEnvAgentSocket(env.SSH_AUTH_SOCK);
+    return configuredSocket || envSocket || WIN_SSH_AGENT_PIPE;
   }
-  const agentSocket = configuredSocket || process.env.SSH_AUTH_SOCK;
+  const agentSocket = configuredSocket || env.SSH_AUTH_SOCK;
   if (!agentSocket) return null;
 
   try {
@@ -813,47 +787,95 @@ function getSshAgentSocket(identityAgent, context = {}) {
   }
 }
 
-/**
- * Get ssh-agent socket path with async validation (checks Windows service status)
- * @returns {Promise<string|null>}
- */
-async function getAvailableAgentSocket(identityAgent, injected = {}) {
-  const configuredSocket = resolveIdentityAgentPath(identityAgent, injected);
-  if (identityAgent && !configuredSocket) return null;
-  const platform = injected.platform || process.platform;
-  if (platform === "win32") {
-    const socketPath = configuredSocket || WIN_SSH_AGENT_PIPE;
-    const running = isWindowsNamedPipe(socketPath)
-      ? await (injected.windowsPipeConnectable || windowsPipeConnectable)(socketPath)
-      : socketPath === "pageant"
-        ? await (injected.ssh2AgentConnectable || ssh2AgentConnectable)(socketPath)
-        : await (injected.cygwinAgentConnectable || cygwinAgentConnectable)(socketPath);
-    return running ? socketPath : null;
+async function probeWindowsAgentCandidate(socketPath, injected) {
+  if (isWindowsNamedPipe(socketPath) && !injected.windowsPipeConnectable) {
+    const probe = await (injected.probeWindowsNamedPipe || probeWindowsNamedPipe)(socketPath, injected);
+    return {
+      socketPath,
+      kind: "named-pipe",
+      available: Boolean(probe.connectable && probe.responsive),
+      identityCount: probe.identityCount ?? null,
+      error: probe.error ?? null,
+      errorCode: probe.errorCode ?? null,
+    };
   }
+
+  let kind, available, error;
+  if (isWindowsNamedPipe(socketPath)) {
+    kind = "named-pipe";
+    available = await injected.windowsPipeConnectable(socketPath);
+    error = "SSH Agent pipe not connectable";
+  } else if (socketPath.toLowerCase() === "pageant") {
+    kind = "pageant";
+    socketPath = "pageant";
+    available = await (injected.ssh2AgentConnectable || ssh2AgentConnectable)(socketPath, injected);
+    error = "Pageant SSH agent is not reachable";
+  } else {
+    kind = "cygwin";
+    available = await (injected.cygwinAgentConnectable || cygwinAgentConnectable)(socketPath, injected);
+    error = "Cygwin/MSYS SSH agent socket is not reachable";
+  }
+  return { socketPath, kind, available, identityCount: null, error: available ? null : error, errorCode: null };
+}
+
+/** 显式配置的 IdentityAgent 优先且不回退，自动模式才尝试环境变量和默认管道。 */
+async function resolveWindowsAgentSocket(identityAgent, injected = {}) {
+  const candidates = [];
+  if (typeof identityAgent === "string" && identityAgent.trim()) {
+    const configured = resolveIdentityAgentPath(identityAgent, injected);
+    if (configured) candidates.push({ path: configured, source: "identityAgent" });
+  } else {
+    const env = injected.localEnv || process.env;
+    const inherited = normalizeEnvAgentSocket(env.SSH_AUTH_SOCK);
+    if (inherited) candidates.push({ path: inherited, source: "SSH_AUTH_SOCK" });
+    if (inherited?.toLowerCase() !== WIN_SSH_AGENT_PIPE) {
+      candidates.push({ path: WIN_SSH_AGENT_PIPE, source: "default-pipe" });
+    }
+  }
+
+  const attempts = [];
+  for (const candidate of candidates) {
+    const result = await probeWindowsAgentCandidate(candidate.path, injected);
+    attempts.push({ source: candidate.source, ...result });
+    if (result.available) break;
+  }
+
+  const last = attempts.at(-1);
+  const running = last?.available === true;
+  const status = {
+    running,
+    startupType: running ? "running" : "stopped",
+    error: running ? null : last
+      ? last.error || "SSH Agent pipe not connectable"
+      : "SSH Agent disabled or unresolved IdentityAgent",
+    errorCode: last?.errorCode ?? null,
+    socketPath: last?.socketPath ?? null,
+    identityCount: running ? last.identityCount : null,
+    source: last?.source ?? "identityAgent",
+    attempts,
+  };
+  if (typeof injected.logger === "function") injected.logger("Windows SSH Agent check", status);
+  return { socketPath: running ? last.socketPath : null, status };
+}
+
+async function getAvailableUnixAgentSocket(configuredSocket, injected = {}) {
   const socketPath = getSshAgentSocket(configuredSocket, injected);
   if (!socketPath) return null;
-  const running = await (injected.socketAgentConnectable || socketAgentConnectable)(socketPath);
+  const running = await (injected.socketAgentConnectable || socketAgentConnectable)(socketPath, injected);
   return running ? socketPath : null;
 }
 
-async function getAvailableForwardingAgentSocket(identityAgent, injected = {}) {
-  const resolveAvailable = injected.getAvailableAgentSocketImpl || getAvailableAgentSocket;
-  const platform = injected.platform || process.platform;
-  const forwardingIdentityAgent = typeof identityAgent === "string"
-    && identityAgent.trim().replace(/^["']|["']$/g, "").trim().toLowerCase() === "none"
-    ? undefined
-    : identityAgent;
-  if (forwardingIdentityAgent || platform !== "darwin") {
-    return resolveAvailable(forwardingIdentityAgent, injected);
-  }
-
+async function discoverDarwinAgentSocket(injected) {
+  const resolveAvailable = injected.getAvailableAgentSocketImpl || getSshAgentSocket;
   const env = injected.localEnv || process.env;
   const home = injected.homedir || os.homedir();
-  const inheritedCandidates = [env.SSH_AUTH_SOCK, env.SSH_AUTH_SOCKET].filter(Boolean);
+  const inheritedCandidates = [env.SSH_AUTH_SOCK, env.SSH_AUTH_SOCKET]
+    .map((candidate) => (typeof candidate === "string" ? candidate.trim() : ""))
+    .filter(Boolean);
   const candidates = [...new Set([
     ...inheritedCandidates,
-    path.join(home, ".bitwarden-ssh-agent.sock"),
-    path.join(home, "Library", "Containers", "com.bitwarden.desktop", "Data", ".bitwarden-ssh-agent.sock"),
+    path.posix.join(home, ".bitwarden-ssh-agent.sock"),
+    path.posix.join(home, "Library", "Containers", "com.bitwarden.desktop", "Data", ".bitwarden-ssh-agent.sock"),
   ])];
   const inheritedCandidateSet = new Set(inheritedCandidates);
   const countIdentities = injected.socketAgentIdentityCount || socketAgentIdentityCount;
@@ -862,21 +884,38 @@ async function getAvailableForwardingAgentSocket(identityAgent, injected = {}) {
   for (const candidate of candidates) {
     const socketPath = await resolveAvailable(candidate, injected);
     if (!socketPath) continue;
-    if (inheritedCandidateSet.has(candidate)) {
-      fallbackSocket ||= socketPath;
-    }
+    // 同一次请求即可确认协议响应并读取数量，避免每个候选都连接两次。
     const identityCount = await countIdentities(socketPath, injected);
-    if (Number.isInteger(identityCount) && identityCount > 0) {
-      return socketPath;
-    }
+    if (identityCount > 0) return socketPath;
+    if (identityCount === 0 && inheritedCandidateSet.has(candidate)) fallbackSocket ||= socketPath;
   }
 
   return fallbackSocket;
 }
 
-async function getNativeOpenSshAgentSocket(identityAgent, injected = {}) {
-  const socketPath = await getAvailableAgentSocket(identityAgent, injected);
+async function getAvailableAgentSocket(identityAgent, injected = {}) {
   const platform = injected.platform || process.platform;
+  if (platform === "win32") {
+    const { socketPath } = await resolveWindowsAgentSocket(identityAgent, injected);
+    return socketPath;
+  }
+  const configured = typeof identityAgent === "string" && identityAgent.trim() ? identityAgent : undefined;
+  if (!configured && platform === "darwin") return discoverDarwinAgentSocket(injected);
+  return getAvailableUnixAgentSocket(configured, injected);
+}
+
+async function getAvailableForwardingAgentSocket(identityAgent, injected = {}) {
+  const trimmed = typeof identityAgent === "string" ? identityAgent.trim() : "";
+  const disabled = trimmed.replace(/^["']|["']$/g, "").trim().toLowerCase() === "none";
+  const forwardingAgent = disabled ? undefined : (trimmed || undefined);
+  if (!forwardingAgent && (injected.platform || process.platform) === "darwin") {
+    return discoverDarwinAgentSocket(injected);
+  }
+  const resolveAvailable = injected.getAvailableAgentSocketImpl || getAvailableAgentSocket;
+  return resolveAvailable(forwardingAgent, injected);
+}
+
+function requireNativeAgentSocket(socketPath, platform) {
   if (platform === "win32" && socketPath && !isWindowsNamedPipe(socketPath)) {
     const error = new Error(
       "This SSH agent is available only to Netcatty's built-in SSH client. Mosh and EternalTerminal require a Windows named-pipe agent.",
@@ -885,46 +924,580 @@ async function getNativeOpenSshAgentSocket(identityAgent, injected = {}) {
     throw error;
   }
   return socketPath;
+}
+
+async function getNativeOpenSshAgentSocket(identityAgent, injected = {}) {
+  const socketPath = await getAvailableAgentSocket(identityAgent, injected);
+  return requireNativeAgentSocket(socketPath, injected.platform || process.platform);
 }
 
 async function getNativeOpenSshForwardingAgentSocket(identityAgent, injected = {}) {
   const socketPath = await getAvailableForwardingAgentSocket(identityAgent, injected);
-  const platform = injected.platform || process.platform;
-  if (platform === "win32" && socketPath && !isWindowsNamedPipe(socketPath)) {
-    const error = new Error(
-      "This SSH agent is available only to Netcatty's built-in SSH client. Mosh and EternalTerminal require a Windows named-pipe agent.",
+  return requireNativeAgentSocket(socketPath, injected.platform || process.platform);
+}
+
+const OPENSSH_PRIVATE_KEY_RE =
+  /-----BEGIN OPENSSH PRIVATE KEY-----([\s\S]+?)-----END OPENSSH PRIVATE KEY-----/;
+const SK_SSH_ED25519 = "sk-ssh-ed25519@openssh.com";
+const SK_ECDSA_NISTP256 = "sk-ecdsa-sha2-nistp256@openssh.com";
+
+/**
+ * Detect OpenSSH FIDO sk-* material in public keys *or* private-key PEMs.
+ *
+ * Real sk private PEMs only embed `sk-*-@openssh.com` inside the base64 body
+ * (`@` is not in the base64 alphabet), so a raw-text regex on the PEM fails.
+ * Mirror domain/fidoSsh.ts isSkPrivateKey: decode the PEM body first.
+ */
+function looksLikeSkOpenSshMaterial(text) {
+  if (typeof text !== "string" || !text.trim()) return false;
+  // Public keys / agent blobs / already-decoded comments keep the type in plain text.
+  // Include sk-*-cert-v01@openssh.com certificate algorithms.
+  if (/sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)(?:-cert-v0[01])?@openssh\.com/.test(text)) return true;
+  const match = OPENSSH_PRIVATE_KEY_RE.exec(text);
+  if (!match) return false;
+  try {
+    const body = Buffer.from(match[1].replace(/\s+/g, ""), "base64").toString("binary");
+    return body.includes(SK_SSH_ED25519) || body.includes(SK_ECDSA_NISTP256)
+      || /sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)(?:-cert-v0[01])?@openssh\.com/.test(body);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Peek IdentityFile paths for sk-* public/private material so path-only
+ * reference keys still force the owned FIDO agent + askpass path.
+ * @param {string[]} identityFilePaths
+ * @param {{ readFile?: typeof fs.promises.readFile, expandIdentityFilePath?: Function }} [injected]
+ */
+async function identityFilesLookLikeSk(identityFilePaths, injected = {}) {
+  if (!Array.isArray(identityFilePaths) || identityFilePaths.length === 0) return false;
+  const readFile = injected.readFile || fs.promises.readFile;
+  const expand = injected.expandIdentityFilePath || expandIdentityFilePath;
+  for (const rawPath of identityFilePaths) {
+    const identityPath = expand(rawPath, injected);
+    if (!identityPath) continue;
+    const candidates = identityPath.endsWith(".pub")
+      ? [identityPath]
+      : [`${identityPath}.pub`, identityPath];
+    for (const candidate of candidates) {
+      try {
+        const contents = await readFile(candidate, "utf8");
+        if (looksLikeSkOpenSshMaterial(contents)) return true;
+      } catch {
+        // try next candidate
+      }
+    }
+  }
+  return false;
+}
+
+function resolveWebContentsFromSender(sender) {
+  return () => {
+    try {
+      return sender && !sender.isDestroyed?.() ? sender : null;
+    } catch {
+      return null;
+    }
+  };
+}
+
+/** True when options carry FIDO2 sk-* material that needs agent + askpass. */
+function isFidoSkAuthOptions(options) {
+  if (!options || typeof options !== "object") return false;
+  if (options.useFidoAgent === true) return true;
+  if (looksLikeSkOpenSshMaterial(options.privateKey)) return true;
+  if (Array.isArray(options.agentPublicKeys)
+    && options.agentPublicKeys.some((key) => looksLikeSkOpenSshMaterial(key))) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Normalize auth options for prepareSystemSshAgentForAuth so every surface
+ * (SSH / SFTP / Mosh / ET / port-forward) gets askpass + FIDO agent force.
+ * Sync: only inspects inline material. Prefer enhanceAuthOptionsForFido when
+ * IdentityFile paths may hold sk-* handles without vault type markers.
+ * @param {object} options
+ * @param {Electron.WebContents} [sender]
+ */
+function buildFidoAwareAgentPrepOptions(options = {}, sender) {
+  const isFido = isFidoSkAuthOptions(options) && options.authMethod !== "password";
+  return {
+    ...options,
+    useSshAgent: isFido ? true : options.useSshAgent,
+    useFidoAgent: isFido || options.useFidoAgent === true,
+    loadIdentityFilesIntoAgent: isFido || options.loadIdentityFilesIntoAgent === true,
+    addKeysToAgent: options.addKeysToAgent || (isFido ? "yes" : options.addKeysToAgent),
+    resolveWebContents: options.resolveWebContents || (sender
+      ? resolveWebContentsFromSender(sender)
+      : options.resolveWebContents),
+  };
+}
+
+/**
+ * Async FIDO prep: also peeks IdentityFile paths so path-only SK keys force
+ * the owned agent on every surface (not only startSession).
+ */
+async function enhanceAuthOptionsForFido(options = {}, sender) {
+  const base = buildFidoAwareAgentPrepOptions(options, sender);
+  if (base.useFidoAgent === true || base.authMethod === "password") return base;
+  if (!Array.isArray(options.identityFilePaths) || options.identityFilePaths.length === 0) {
+    return base;
+  }
+  try {
+    if (await identityFilesLookLikeSk(options.identityFilePaths, options)) {
+      return {
+        ...base,
+        useSshAgent: true,
+        useFidoAgent: true,
+        loadIdentityFilesIntoAgent: true,
+        addKeysToAgent: options.addKeysToAgent || "yes",
+      };
+    }
+  } catch {
+    // ignore probe failures
+  }
+  return base;
+}
+
+/**
+ * True when certificate auth must stay on the software NetcattyAgent path.
+ * FIDO SK + certificate must keep the system/owned agent (hardware signs).
+ */
+function shouldUseSoftwareCertificateAgent(options = {}, isFidoSk = false) {
+  const hasCertificate = typeof options.certificate === "string"
+    && options.certificate.trim().length > 0;
+  return hasCertificate && !isFidoSk;
+}
+
+/**
+ * After prepareSystemSshAgentForAuth, resolve the socket path for native ssh
+ * (Mosh/ET IdentityAgent / SSH_AUTH_SOCK). Prefers the owned FIDO agent.
+ */
+function resolvePreparedAgentSocket(agent, options = {}) {
+  if (agent && typeof agent._netcattyAgentSocket === "string" && agent._netcattyAgentSocket) {
+    return agent._netcattyAgentSocket;
+  }
+  try {
+    const { getActiveFidoAgentSocket } = require("./fidoAgentManager.cjs");
+    const owned = getActiveFidoAgentSocket();
+    if (owned) return owned;
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+/**
+ * Persist an inline FIDO2 sk-* private key handle so ssh-add can load it.
+ * Returns the temp path (or null). Caller should clean up when done if needed;
+ * agent retains the identity after add.
+ */
+function deriveSkPublicKeyLine(privateKey) {
+  try {
+    const parsed = sshUtils.parseKey(privateKey);
+    if (parsed instanceof Error || typeof parsed?.getPublicSSH !== "function") return null;
+    const type = typeof parsed.type === "string" ? parsed.type : "";
+    const blob = parsed.getPublicSSH();
+    if (!type || !blob) return null;
+    return `${type} ${Buffer.from(blob).toString("base64")} netcatty-sk`;
+  } catch {
+    return null;
+  }
+}
+
+async function materializeSkPrivateKeyFile(privateKey, injected = {}) {
+  if (!looksLikeSkOpenSshMaterial(privateKey)) return null;
+  const fsMod = injected.fs || fs;
+  const pathMod = injected.path || path;
+  const tempDirBridge = injected.tempDirBridge || require("./tempDirBridge.cjs");
+  // Fail closed: never stage SK credential handles under the OS temp directory.
+  if (typeof tempDirBridge.getTempDir !== "function") {
+    const err = new Error(
+      "FIDO2 key staging requires Netcatty temp directory (tempDirBridge unavailable).",
     );
-    error.code = "ERR_SSH_AGENT_NATIVE_UNSUPPORTED";
+    err.code = "ERR_FIDO_TEMP_DIR_UNAVAILABLE";
+    throw err;
+  }
+  const baseDir = tempDirBridge.getTempDir();
+  const dir = await fsMod.promises.mkdtemp(pathMod.join(baseDir, "netcatty-sk-key-"));
+  try {
+    const keyPath = pathMod.join(dir, "id_sk");
+    const normalizedKey = privateKey
+      .replace(/\r\n/g, "\n")
+      .trimEnd() + "\n";
+    await fsMod.promises.writeFile(keyPath, normalizedKey, {
+      mode: 0o600,
+    });
+    // Companion .pub lets shared-agent prep recognize an already-loaded identity
+    // across unique per-session temp paths (refcount cleanup keys on the blob).
+    const publicKeyHint = typeof injected.publicKey === "string" ? injected.publicKey.trim() : "";
+    const publicKeyLine = publicKeyHint || deriveSkPublicKeyLine(privateKey);
+    if (publicKeyLine) {
+      await fsMod.promises.writeFile(`${keyPath}.pub`, `${publicKeyLine}\n`, { mode: 0o600 });
+    }
+    const certificate = typeof injected.certificate === "string" ? injected.certificate.trim() : "";
+    if (certificate) {
+      // OpenSSH ssh-add auto-loads `<key>-cert.pub` next to the private handle.
+      await fsMod.promises.writeFile(`${keyPath}-cert.pub`, `${certificate}\n`, { mode: 0o600 });
+    }
+    return { keyPath, cleanupDir: dir };
+  } catch (error) {
+    await fsMod.promises.rm(dir, { recursive: true, force: true }).catch(() => {});
     throw error;
   }
-  return socketPath;
 }
 
 async function prepareSystemSshAgentForAuth(options, logPrefix = "[SSHAuth]") {
-  if (options?.useSshAgent !== true) return null;
-  const socketPath = await getAvailableAgentSocket(options.identityAgent, {
-    hostname: options.hostname,
-    port: options.port,
-    username: options.username,
-  });
+  let pathBackedSk = false;
+  // Password-only auth must never probe IdentityFiles for SK material — that
+  // would spawn an owned agent and advertise publickey against the user's
+  // explicit password choice.
+  if (options.authMethod !== "password"
+    && !options.useFidoAgent
+    && !looksLikeSkOpenSshMaterial(options.privateKey)
+    && !(Array.isArray(options.agentPublicKeys)
+      && options.agentPublicKeys.some((key) => looksLikeSkOpenSshMaterial(key)))
+    && Array.isArray(options.identityFilePaths)
+    && options.identityFilePaths.length > 0) {
+    try {
+      pathBackedSk = await identityFilesLookLikeSk(options.identityFilePaths, options);
+    } catch {
+      pathBackedSk = false;
+    }
+  }
+
+  const isFidoFlow = looksLikeSkOpenSshMaterial(options.privateKey)
+    || (Array.isArray(options.agentPublicKeys)
+      && options.agentPublicKeys.some((key) => looksLikeSkOpenSshMaterial(key)))
+    || options.useFidoAgent === true
+    || options.loadIdentityFilesIntoAgent === true
+    || pathBackedSk;
+
+  // Path-backed / flagged FIDO keys imply agent auth even when the caller did
+  // not already set useSshAgent (vault default for soft keys is often false).
+  if (options?.useSshAgent !== true && !isFidoFlow) return null;
+
+  let socketPath = null;
+  let askpassEnv = null;
+  let ownedFidoAgent = false;
+  /** @type {number|undefined} */
+  let ownedFidoAgentGeneration;
+  /** @type {string|null} */
+  let fidoSshAddPath = null;
+  /** True when acquireFidoAgent succeeded (owned or shared Windows pipe). */
+  let acquiredFidoAgent = false;
+
+  if (isFidoFlow) {
+    try {
+      const { acquireFidoAgent } = require("./fidoAgentManager.cjs");
+      // acquireFidoAgent allocates the askpass lease for this caller — do not
+      // build a separate lease here or it would leak when overwritten.
+      const fidoAgent = await acquireFidoAgent({
+        resolveWebContents: options.resolveWebContents,
+        env: process.env,
+      });
+      socketPath = fidoAgent.socketPath;
+      askpassEnv = fidoAgent.askpassEnv || null;
+      ownedFidoAgent = fidoAgent.owned === true;
+      ownedFidoAgentGeneration = fidoAgent.generation;
+      fidoSshAddPath = typeof fidoAgent.sshAddPath === "string" ? fidoAgent.sshAddPath : null;
+      acquiredFidoAgent = true;
+      console.log(`${logPrefix} Using Netcatty FIDO ssh-agent`, {
+        socketPath,
+        owned: ownedFidoAgent,
+      });
+    } catch (error) {
+      console.log(`${logPrefix} FIDO agent start failed; falling back to system agent`, {
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+
   if (!socketPath) {
-    const error = new Error("System SSH agent is unavailable. Start or unlock it, or configure a valid agent socket.");
-    error.code = "ERR_SSH_AGENT_UNAVAILABLE";
+    socketPath = await getAvailableAgentSocket(options.identityAgent, {
+      hostname: options.hostname,
+      port: options.port,
+      username: options.username,
+      logger: options.logger,
+    });
+  }
+  if (!socketPath) {
+    options.logger?.("System SSH agent unavailable during preparation", {
+      identityAgent: options.identityAgent || null,
+      isFidoFlow,
+    });
+    const error = new Error(
+      isFidoFlow
+        ? "FIDO2 SSH agent is unavailable. Install OpenSSH with libfido2 (macOS: brew install openssh libfido2) and try again."
+        : "System SSH agent is unavailable. Start or unlock it, or configure a valid agent socket.",
+    );
+    error.code = isFidoFlow ? "ERR_FIDO_AGENT_UNAVAILABLE" : "ERR_SSH_AGENT_UNAVAILABLE";
     throw error;
   }
-  return prepareSystemSshAgent({
+  options.logger?.("System SSH agent socket resolved for preparation", {
     socketPath,
-    identityFilePaths: options.identityFilePaths,
-    identitiesOnly: options.identitiesOnly,
-    addKeysToAgent: options.addKeysToAgent,
-    useKeychain: options.useKeychain,
-    agentPublicKeys: options.agentPublicKeys,
-    hostname: options.hostname,
-    port: options.port,
-    username: options.username,
-  }, {
-    log: (message, details) => console.log(`${logPrefix} ${message}`, details ?? ""),
+    identitiesOnly: !!options.identitiesOnly,
+    ownedFidoAgent,
   });
+
+  if (isFidoFlow && !askpassEnv) {
+    try {
+      const { buildFidoAskpassEnv } = require("./fidoAskpass.cjs");
+      askpassEnv = buildFidoAskpassEnv({
+        resolveWebContents: options.resolveWebContents,
+      });
+    } catch {
+      askpassEnv = null;
+    }
+  }
+
+  const identityFilePaths = Array.isArray(options.identityFilePaths)
+    ? [...options.identityFilePaths]
+    : [];
+  const publicKeyHint = Array.isArray(options.agentPublicKeys)
+    ? options.agentPublicKeys.find((key) => looksLikeSkOpenSshMaterial(key))
+    : null;
+  let skTempCleanup = null;
+  /** @type {string[]} */
+  let newlyLoadedIdentityPaths = [];
+  /** @type {Array<{ key: string, identityPath: string }>} */
+  let sharedAgentIdentities = [];
+  let fidoResourcesReleased = false;
+  let nativeFidoAgent = null;
+  const releaseAcquiredFidoResources = () => {
+    if (fidoResourcesReleased) return;
+    fidoResourcesReleased = true;
+    nativeFidoAgent?.close();
+    // Netcatty-owned agents outlive a single session (releaseFidoAgent keeps
+    // the process alive while other sessions hold refs), just like the shared
+    // Windows system agent. In both cases: drop our hold and only ssh-add -d
+    // when this was the last session still using that public identity —
+    // otherwise one session's SK identity stays advertised to the survivors
+    // (and to any agent-forwarding delegate) after it closed.
+    if (sharedAgentIdentities.length > 0 && socketPath) {
+      const {
+        resolveSshAddBinary,
+        releaseSharedAgentIdentity,
+      } = require("./systemSshAgent.cjs");
+      const sshAdd = fidoSshAddPath || resolveSshAddBinary(process.platform, process.env);
+      void systemSshAgent.withAgentIdentityLock(socketPath, async () => {
+        for (const entry of sharedAgentIdentities) {
+          const { shouldRemove, identityPath, cleanupDir, plain } = releaseSharedAgentIdentity(entry.key, socketPath);
+          if (!shouldRemove) continue;
+          if (identityPath) {
+            // Keep all selectors until ssh-add finishes, and prevent a new
+            // preparation from borrowing an identity that is being removed.
+            await new Promise(resolve => {
+              try {
+                childProcess.execFile(sshAdd, plain ? ["-d", "-k", identityPath] : ["-d", identityPath], {
+                  timeout: 5000,
+                  windowsHide: true,
+                  env: { ...process.env, SSH_AUTH_SOCK: socketPath, SSH_ASKPASS_REQUIRE: "never" },
+                }, () => resolve());
+              } catch { resolve(); }
+            });
+          }
+          const removable = systemSshAgent.finishSharedCleanupDir(cleanupDir);
+          if (removable) await fs.promises.rm(removable, { recursive: true, force: true }).catch(() => {});
+        }
+      }).catch(() => {});
+    }
+    try {
+      // Always drop the acquire refcount (owned child or Windows system-pipe slot).
+      if (acquiredFidoAgent) {
+        require("./fidoAgentManager.cjs").releaseFidoAgent(ownedFidoAgentGeneration);
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const askpassLeaseId = askpassEnv?.NETCATTY_FIDO_ASKPASS_LEASE;
+      if (askpassLeaseId) {
+        require("./fidoAskpass.cjs").releaseFidoAskpassLease(askpassLeaseId);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  try {
+    if (looksLikeSkOpenSshMaterial(options.privateKey)) {
+      try {
+        const materialized = await materializeSkPrivateKeyFile(options.privateKey, {
+          certificate: options.certificate,
+          publicKey: publicKeyHint,
+        });
+        if (materialized?.keyPath) {
+          identityFilePaths.push(materialized.keyPath);
+          skTempCleanup = materialized.cleanupDir;
+        }
+      } catch (error) {
+        console.log(`${logPrefix} Could not materialize FIDO2 key handle for agent load`, {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    } else if (
+      isFidoFlow
+      && typeof options.certificate === "string"
+      && options.certificate.trim()
+      && Array.isArray(options.identityFilePaths)
+    ) {
+      // Path-backed SK + vault certificate: copy handle into temp and stage
+      // `<key>-cert.pub` so ssh-add advertises the certified identity. Never
+      // mutate the user's IdentityFile tree.
+      try {
+        for (const rawPath of options.identityFilePaths) {
+          const identityPath = expandIdentityFilePath(rawPath, options);
+          if (!identityPath || identityPath.endsWith(".pub")) continue;
+          let privateKeyText = "";
+          try {
+            privateKeyText = await fs.promises.readFile(identityPath, "utf8");
+          } catch {
+            continue;
+          }
+          if (!looksLikeSkOpenSshMaterial(privateKeyText)) continue;
+          const materialized = await materializeSkPrivateKeyFile(privateKeyText, {
+            certificate: options.certificate,
+            publicKey: publicKeyHint,
+          });
+          if (materialized?.keyPath) {
+            identityFilePaths.push(materialized.keyPath);
+            skTempCleanup = materialized.cleanupDir;
+          }
+          break;
+        }
+      } catch (error) {
+        console.log(`${logPrefix} Could not stage FIDO certificate for agent load`, {
+          error: error instanceof Error ? error.message : String(error),
+        });
+        throw error;
+      }
+    }
+
+    const prepEnv = fidoSshAddPath
+      ? { ...process.env, NETCATTY_SSH_ADD_PATH: fidoSshAddPath }
+      : process.env;
+    return await systemSshAgent.withAgentIdentityLock(socketPath, async () => {
+      const agent = await systemSshAgent.prepareSystemSshAgent({
+        socketPath,
+        identityFilePaths,
+        identitiesOnly: options.identitiesOnly,
+        addKeysToAgent: options.addKeysToAgent,
+        useKeychain: ownedFidoAgent ? false : options.useKeychain,
+        agentPublicKeys: isFidoFlow && options.certificate
+          ? [...(options.agentPublicKeys || []), options.certificate]
+          : options.agentPublicKeys,
+        loadIdentityFilesIntoAgent: looksLikeSkOpenSshMaterial(options.privateKey)
+          || (Array.isArray(options.agentPublicKeys)
+            && options.agentPublicKeys.some((key) => looksLikeSkOpenSshMaterial(key)))
+          || options.loadIdentityFilesIntoAgent === true
+          || ownedFidoAgent
+          // Windows system-pipe fallback still needs SK handles loaded for ssh2.
+          || (!ownedFidoAgent && acquiredFidoAgent),
+        hostname: options.hostname,
+        port: options.port,
+        username: options.username,
+      }, {
+        log: (message, details) => {
+          options.logger?.(message, details);
+          console.log(`${logPrefix} ${message}`, details ?? "");
+        },
+        askpassEnv,
+        env: prepEnv,
+      });
+      if (agent) {
+        // Expose the socket so Mosh/ET/native OpenSSH can point IdentityAgent at
+        // the same agent that received ssh-add of SK handles.
+        agent._netcattyAgentSocket = socketPath;
+        newlyLoadedIdentityPaths = Array.isArray(agent._netcattyNewlyLoadedIdentityPaths)
+          ? agent._netcattyNewlyLoadedIdentityPaths
+          : [];
+        sharedAgentIdentities = Array.isArray(agent._netcattySharedAgentIdentities)
+          ? agent._netcattySharedAgentIdentities
+          : newlyLoadedIdentityPaths.map((identityPath) => ({
+            key: identityPath,
+            identityPath,
+          }));
+        if (sharedAgentIdentities.length > 0) {
+          // Reference-count identities for owned agents too: the owned agent is
+          // a long-lived singleton, so closing one session must drop only that
+          // session's hold, not leave its SK identity advertised to survivors.
+          const { retainSharedAgentIdentity } = require("./systemSshAgent.cjs");
+          let transferredSkTempCleanup = false;
+          for (const entry of sharedAgentIdentities) {
+            const cleanupDir = skTempCleanup
+              && typeof entry.identityPath === "string"
+              && entry.identityPath.startsWith(skTempCleanup)
+              ? skTempCleanup
+              : null;
+            const retained = retainSharedAgentIdentity(entry.key, entry.identityPath, cleanupDir, socketPath, entry.plain === true);
+            // Only the first retainer for a public identity adopts staging cleanup.
+            // Later sessions materialize a redundant temp dir that must stay on
+            // skTempCleanup so the finally block can remove it immediately.
+            if (retained?.acceptedCleanup) {
+              transferredSkTempCleanup = true;
+            }
+          }
+          if (transferredSkTempCleanup) {
+            skTempCleanup = null;
+          }
+        }
+        const askpassLeaseId = askpassEnv?.NETCATTY_FIDO_ASKPASS_LEASE;
+        if (askpassLeaseId) {
+          const { runWithFidoSigningLease } = require("./fidoAskpass.cjs");
+          const sign = agent.sign.bind(agent);
+          agent.sign = (key, data, signOptions, callback) => {
+            if (typeof signOptions === "function") {
+              callback = signOptions;
+              signOptions = undefined;
+            }
+            runWithFidoSigningLease(askpassLeaseId, (finish, context) => {
+              if (fidoResourcesReleased) {
+                finish();
+                callback(new Error("FIDO authentication session has ended"));
+                return;
+              }
+              require("./fidoSignFlow.cjs").signWithRecovery(context, options,
+                settle => sign(key, data, signOptions, settle)).then(result => {
+                  finish();
+                  callback(result.error, result.signature);
+                }, error => { finish(); callback(error); });
+            });
+          };
+        }
+        if (options.nativeFidoAgent === true && isFidoFlow) {
+          nativeFidoAgent = await require("./fidoNativeAgent.cjs").createNativeFidoAgent(agent, { sshBinaryPath: options.nativeSshPath });
+          agent._netcattyAgentSocket = nativeFidoAgent.socketPath;
+        }
+        if (ownedFidoAgent || askpassLeaseId || sharedAgentIdentities.length > 0 || acquiredFidoAgent) {
+          agent._netcattyOwnedFidoAgent = ownedFidoAgent === true;
+          // Shared lease; quit/exit hooks hard-kill the owned agent as a backstop.
+          agent._releaseNetcattyFidoAgent = releaseAcquiredFidoResources;
+        }
+      } else {
+        // Acquisition succeeded but preparation produced no agent — drop leases.
+        releaseAcquiredFidoResources();
+      }
+      return agent;
+    });
+  } catch (error) {
+    // prepareSystemSshAgent can throw after acquire (e.g. IdentitiesOnly without
+    // a readable .pub selector); release owned agent + askpass before rethrowing.
+    releaseAcquiredFidoResources();
+    throw error;
+  } finally {
+    if (skTempCleanup) {
+      // Any session that adopted the staging dir into the identity refcount
+      // above transfers cleanup (owned and shared agents alike); the last
+      // release removes the dir after ssh-add -d finishes. Anything left here
+      // is an unused/redundant temp dir.
+      fs.promises.rm(skTempCleanup, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 }
 
 /**
@@ -1139,9 +1712,11 @@ function buildAuthHandler(options) {
       asObjects: true,
     });
   } else if (isAutomatic) {
-    // Automatic normally mirrors the familiar OpenSSH-style order. With MFA
-    // enabled and no saved password, prompt before probing discovered keys so
-    // repeated key attempts cannot exhaust a server's authentication limit.
+    // Automatic normally mirrors the familiar OpenSSH-style order, except a
+    // saved password is tried before discovered default ~/.ssh keys so key
+    // probing cannot exhaust MaxAuthTries first (#4478). With MFA enabled and
+    // no saved password, prompt before probing discovered keys for the same
+    // reason.
     if (requiresMfa && !hasExplicitPassword) {
       authMethods.push({ type: "keyboard-interactive", id: "keyboard-interactive" });
     }
@@ -1156,6 +1731,12 @@ function buildAuthHandler(options) {
         id: "publickey-user"
       });
     }
+    appendPasswordAuthMethods(authMethods, {
+      hasPassword: !!password,
+      skipPasswordMethod,
+      preferKeyboardInteractive: requiresMfa && hasExplicitPassword,
+      asObjects: true,
+    });
     for (const keyInfo of fallbackKeys) {
       authMethods.push({
         type: "publickey",
@@ -1163,12 +1744,6 @@ function buildAuthHandler(options) {
         id: `publickey-default-${keyInfo.keyName}`
       });
     }
-    appendPasswordAuthMethods(authMethods, {
-      hasPassword: !!password,
-      skipPasswordMethod,
-      preferKeyboardInteractive: requiresMfa && hasExplicitPassword,
-      asObjects: true,
-    });
   } else if (isKeyOnly) {
     // Key-only: user key first, then password (if any), then agent/default keys as fallback
 
@@ -1864,12 +2439,18 @@ function createKeyboardInteractiveHandler(options) {
     onPromptShown,
     onUserResponded,
     getAuthBanner,
+    totp,
+    now = () => Date.now(),
+    schedule = (fn, ms) => setTimeout(fn, ms),
   } = options;
   // ssh2 may re-invoke the keyboard-interactive event on auth failure with a
   // fresh challenge. If our first auto-fill attempt was wrong, falling back
   // to the modal on the retry lets the user correct it — and prevents a
   // tight loop where we keep submitting the same wrong password.
   let autoFilledOnce = false;
+  // TOTP is independent of the password fast-path: a PAM password prompt and
+  // a later verification-code prompt share this handler. Submit at most once.
+  let totpAutoSubmitted = false;
 
   return (name, instructions, instructionsLang, prompts, finish) => {
     console.log(`${logPrefix} ${hostname} keyboard-interactive auth requested`, {
@@ -1928,6 +2509,41 @@ function createKeyboardInteractiveHandler(options) {
       return;
     }
 
+    if (!totpAutoSubmitted && totp?.uri) {
+      let totpPlan = { action: "skip" };
+      try {
+        totpPlan = planTotpAutoSubmit({
+          uri: totp.uri,
+          prompts,
+          name,
+          instructions,
+          promptPattern: totp.promptPattern,
+          autoSubmit: totp.autoSubmit,
+          timestamp: now(),
+        });
+      } catch {
+        console.warn(`${logPrefix} TOTP auto-submit check failed`);
+        totpPlan = { action: "fail" };
+      }
+      if (totpPlan.action === "fail") {
+        totpAutoSubmitted = true;
+      } else if (totpPlan.action === "submit") {
+        totpAutoSubmitted = true;
+        const submitCode = () => {
+          console.log(`${logPrefix} Auto-submitting TOTP for a matching keyboard-interactive prompt`);
+          try { onAutoFill?.("totp"); } catch (err) { console.warn(`${logPrefix} onAutoFill callback threw`, err); }
+          try { finish([totpPlan.code]); } catch { console.warn(`${logPrefix} TOTP finish threw`); }
+        };
+        if (totpPlan.delayMs > 0) {
+          const timer = schedule(submitCode, totpPlan.delayMs);
+          timer?.unref?.();
+        } else {
+          submitCode();
+        }
+        return;
+      }
+    }
+
     // Forward prompts to user via IPC
     const requestId = keyboardInteractiveHandler.generateRequestId('ssh');
     keyboardInteractiveHandler.storeRequest(requestId, (userResponses) => {
@@ -1970,11 +2586,14 @@ function createKeyboardInteractiveHandler(options) {
       OTP_PROMPT_PATTERN.test(
         [contextText, singlePromptText].filter(Boolean).join("\n"),
       );
-    const allowSavePassword = !(skipAutoFill || singleSecondaryChallenge);
+    const allowSavePassword = options.allowSavePassword !== false && !(skipAutoFill || singleSecondaryChallenge);
 
     console.log(`${logPrefix} Showing modal for ${promptsData.length} prompts`);
     try { onPromptShown?.(); } catch (err) { console.warn(`${logPrefix} onPromptShown callback threw`, err); }
 
+    const totpUri = typeof totp?.uri === "string" && totp.uri && !totp.uri.startsWith("enc:v1:")
+      ? totp.uri
+      : "";
     safeSend(sender, "netcatty:keyboard-interactive", {
       requestId,
       sessionId,
@@ -1986,6 +2605,7 @@ function createKeyboardInteractiveHandler(options) {
       savedPassword: savedPasswordForModal,
       allowSavePassword,
       scope,
+      ...(totpUri ? { totpUri } : {}),
       ...(Number.isFinite(bootEpoch) ? { bootEpoch: Number(bootEpoch) } : {}),
     });
   };
@@ -2082,6 +2702,15 @@ module.exports = {
   SSH_KEY_PATTERN,
   orderSshIdentityNames,
   looksLikePrivateKey,
+  looksLikeSkOpenSshMaterial,
+  identityFilesLookLikeSk,
+  isFidoSkAuthOptions,
+  buildFidoAwareAgentPrepOptions,
+  enhanceAuthOptionsForFido,
+  shouldUseSoftwareCertificateAgent,
+  resolveWebContentsFromSender,
+  resolvePreparedAgentSocket,
+  materializeSkPrivateKeyFile,
   isKeyEncrypted,
   findDefaultPrivateKey,
   findAllDefaultPrivateKeys,
@@ -2091,6 +2720,10 @@ module.exports = {
   getNativeOpenSshAgentSocket,
   getNativeOpenSshForwardingAgentSocket,
   isWindowsNamedPipe,
+  normalizeWindowsNamedPipePath,
+  probeWindowsNamedPipe,
+  windowsPipeConnectable,
+  resolveWindowsAgentSocket,
   ssh2AgentConnectable,
   cygwinAgentConnectable,
   socketAgentConnectable,

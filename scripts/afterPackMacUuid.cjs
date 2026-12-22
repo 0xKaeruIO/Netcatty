@@ -144,6 +144,11 @@ function archNameFromContext(context) {
   return process.arch;
 }
 
+function shouldNormalizeCrossWindowsPayload(context) {
+  const hostPlatform = context?.hostPlatform || process.platform;
+  return context?.electronPlatformName === "win32" && hostPlatform !== "win32";
+}
+
 function cursorPlatformPackageBases(platform) {
   if (platform === "darwin") return ["sdk-darwin-arm64", "sdk-darwin-x64"];
   if (platform === "linux") return ["sdk-linux-arm64", "sdk-linux-x64"];
@@ -294,6 +299,40 @@ function pruneCursorSdkPlatformPackages(context) {
   return removed;
 }
 
+function pruneNativePrebuilds(context) {
+  const platform = context.electronPlatformName;
+  const arch = typeof context.arch === "number" ? ELECTRON_BUILDER_ARCH_NAMES[context.arch] : context.arch;
+  if (!["darwin", "linux", "win32"].includes(platform)) return [];
+  const architectures = platform === "darwin" && arch === "universal"
+    ? ["arm64", "x64"]
+    : [arch === "armv7l" ? "arm" : arch];
+  if (!architectures.every((value) => ["arm", "arm64", "ia32", "x64"].includes(value))) return [];
+
+  const resourcesDir = appResourcesDir(context);
+  const unpackedDir = path.join(resourcesDir, "app.asar.unpacked");
+  const removed = [];
+  for (const packageName of ["node-pty", "@serialport/bindings-cpp"]) {
+    const prebuilds = `node_modules/${packageName}/prebuilds`;
+    const directory = path.join(unpackedDir, prebuilds);
+    if (!fs.existsSync(directory)) continue;
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const tuple = /^([a-z0-9]+)-([a-z0-9+]+)$/.exec(entry.name);
+      if (!tuple) continue;
+      const [, buildPlatform, buildArchitectures] = tuple;
+      if (buildPlatform === platform && architectures.some((value) => buildArchitectures.split("+").includes(value))) continue;
+      removed.push(`${prebuilds}/${entry.name}`);
+    }
+  }
+  if (removed.length === 0) return [];
+
+  pruneAsarHeaderEntries(path.join(resourcesDir, "app.asar"), removed);
+  for (const entry of removed) {
+    fs.rmSync(path.join(unpackedDir, entry), { recursive: true, force: true });
+  }
+  return removed;
+}
+
 /** @param {import('electron-builder').AfterPackContext} context */
 async function afterPack(context) {
   const removedCursorPackages = pruneCursorSdkPlatformPackages(context);
@@ -303,7 +342,35 @@ async function afterPack(context) {
     );
   }
 
+  const removedPrebuilds = pruneNativePrebuilds(context);
+  if (removedPrebuilds.length > 0) {
+    console.log(`[afterPack] Removed unused native prebuild(s): ${removedPrebuilds.join(", ")}`);
+  }
+
   if (context.electronPlatformName === "win32") {
+    if (shouldNormalizeCrossWindowsPayload(context)) {
+      const { normalizeCrossWindowsApp } = require("./crossWinNative.cjs");
+      const projectDir = context.packager.appDir || context.packager.projectDir;
+      const normalized = normalizeCrossWindowsApp({
+        appOutDir: context.appOutDir,
+        projectDir,
+        arch: archNameFromContext(context),
+      });
+      pruneAsarHeaderEntries(
+        path.join(appResourcesDir(context), "app.asar"),
+        normalized.asarEntriesToRemove,
+      );
+      console.warn(
+        `[afterPack] Cross-built Windows payload normalized: removed ${normalized.removed.length} host-native path(s), installed Windows sqlite3 and ${normalized.installedNodePty.length} node-pty runtime file(s)`,
+      );
+      return;
+    }
+    if (process.env.NETCATTY_SKIP_WINDOWS_PTY_PATCH === "1") {
+      console.warn(
+        "[afterPack] Skipping patched node-pty ConPTY rebuild (NETCATTY_SKIP_WINDOWS_PTY_PATCH=1)",
+      );
+      return;
+    }
     const projectDir = context.packager.appDir || context.packager.projectDir;
     rebuildPatchedNodePty({ projectDir, platform: "win32", arch: context.arch });
     copyPatchedNodePtyToPackagedApp({
@@ -365,3 +432,5 @@ module.exports.adHocSignAppBundle = adHocSignAppBundle;
 module.exports.readAsarHeader = readAsarHeader;
 module.exports.pruneAsarHeaderEntries = pruneAsarHeaderEntries;
 module.exports.pruneCursorSdkPlatformPackages = pruneCursorSdkPlatformPackages;
+module.exports.pruneNativePrebuilds = pruneNativePrebuilds;
+module.exports.shouldNormalizeCrossWindowsPayload = shouldNormalizeCrossWindowsPayload;

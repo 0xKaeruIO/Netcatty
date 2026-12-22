@@ -3,7 +3,7 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 
-const { ALL_CAPABILITIES } = require("../index.cjs");
+const { ALL_CAPABILITIES } = require("./index.cjs");
 const { CAPABILITY_STATUS, CAPABILITY_SURFACES } = require("../constants.cjs");
 const { getCliRpcMethod } = require("../adapters/cliAdapter.cjs");
 
@@ -32,6 +32,12 @@ const IMPLEMENTED_CLI_COMMANDS = [
   ["vault", "host", "open"],
   ["vault", "host-notes", "get"],
   ["vault", "host-notes", "set"],
+  ["notes", "list"],
+  ["notes", "get"],
+  ["notes", "create"],
+  ["notes", "update"],
+  ["notes", "delete"],
+  ["notes", "import"],
   ["snippets", "list"],
   ["snippets", "get"],
   ["snippets", "run"],

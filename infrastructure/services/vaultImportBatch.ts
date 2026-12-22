@@ -4,6 +4,7 @@ import {
   importVaultHostsFromText,
   mergeVaultImportIssues,
   vaultImportKeepsDistinctSessionFiles,
+  type VaultImportExistingHostRef,
   type VaultImportFormat,
   type VaultImportIssue,
   type VaultImportResult,
@@ -27,6 +28,7 @@ interface ImportVaultHostFilesOptions {
   encoding?: VaultImportFileEncoding;
   masterPassword?: string;
   xshellDecryptContext?: XshellDecryptContext | null;
+  existingHosts?: readonly VaultImportExistingHostRef[];
   onProgress?: (progress: VaultImportBatchProgress) => void;
 }
 
@@ -78,11 +80,29 @@ const shouldIgnoreSessionFile = (format: VaultImportFormat, file: File): boolean
   return false;
 };
 
-const emptySessionMessage = (format: VaultImportFormat, fileName: string): string => (
-  format === "xshell"
-    ? `${fileName}: no importable Xshell session found.`
-    : `${fileName}: no importable SecureCRT session found.`
-);
+const emptySessionMessage = (format: VaultImportFormat, fileName: string): string => {
+  const label = format === "securecrt"
+    ? "SecureCRT session"
+    : format === "xshell"
+      ? "Xshell session"
+      : format === "finalshell"
+        ? "FinalShell connection"
+        : format === "rdp"
+          ? "RDP connection"
+          : "connection";
+  return `${fileName}: no importable ${label} found.`;
+};
+
+const finalShellGroupFromFile = (
+  file: File,
+  transferredRelativePath?: string,
+): string | undefined => {
+  const segments = normalizeRelativePath(file, transferredRelativePath);
+  if (segments.length <= 1) return undefined;
+  segments.pop();
+  if (segments[0]?.toLowerCase() === "conn") segments.shift();
+  return segments.length > 0 ? segments.join("/") : undefined;
+};
 
 export async function importVaultHostFiles({
   format,
@@ -91,6 +111,7 @@ export async function importVaultHostFiles({
   encoding,
   masterPassword,
   xshellDecryptContext,
+  existingHosts,
   onProgress,
 }: ImportVaultHostFilesOptions): Promise<VaultImportResult> {
   const keepDistinct = vaultImportKeepsDistinctSessionFiles(format);
@@ -100,7 +121,11 @@ export async function importVaultHostFiles({
   }));
   const selectedFiles = keepDistinct
     ? sourceFiles.filter(({ file }) => !shouldIgnoreSessionFile(format, file))
-    : sourceFiles.slice(0, 1);
+    : format === "finalshell"
+      ? sourceFiles.filter(({ file }) => file.name.toLowerCase().endsWith(".json"))
+      : format === "rdp"
+        ? sourceFiles.filter(({ file }) => file.name.toLowerCase().endsWith(".rdp") || sourceFiles.length === 1)
+        : sourceFiles.slice(0, 1);
   const hosts: Host[] = [];
   const issues: VaultImportIssue[] = [];
   const keyPassphrases: NonNullable<VaultImportResult["keyPassphrases"]> = [];
@@ -122,10 +147,13 @@ export async function importVaultHostFiles({
         fileName: file.name,
         masterPassword,
         xshellDecryptContext,
+        existingHosts,
       });
       const group = keepDistinct
         ? sessionFolderGroupFromFile(file, relativePath, wrappers)
-        : undefined;
+        : format === "finalshell"
+          ? finalShellGroupFromFile(file, relativePath)
+          : undefined;
       const fileHosts = result.hosts.map((host) => (
         group && !host.group ? { ...host, group } : host
       ));
@@ -154,7 +182,7 @@ export async function importVaultHostFiles({
         hosts.push(...fileHosts);
       }
     } catch (error) {
-      if (!keepDistinct || selectedFiles.length <= 1) throw error;
+      if ((!keepDistinct && format !== "finalshell" && format !== "rdp") || selectedFiles.length <= 1) throw error;
       skipped++;
       issues.push({
         level: "error",
@@ -170,7 +198,7 @@ export async function importVaultHostFiles({
   }
 
   const seen = new Set<string>();
-  const uniqueHosts = keepDistinct
+  const uniqueHosts = keepDistinct || format === "finalshell"
     ? hosts
     : hosts.filter((host) => {
       const key = buildVaultHostMergeKey(host);

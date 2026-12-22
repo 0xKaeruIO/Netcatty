@@ -8,6 +8,7 @@ import {
   getTextEditorContentStats,
   isTextEditorCommandWEnabled,
   isTextEditorReadOnly,
+  languageIdToMonaco,
   TextEditorPromoteButton,
 } from "./TextEditorPane.tsx";
 import { TooltipProvider } from "../ui/tooltip.tsx";
@@ -15,6 +16,11 @@ import { DEFAULT_KEY_BINDINGS } from "../../domain/models/keyBindings.ts";
 
 const wrap = (child: React.ReactElement) =>
   React.createElement(TooltipProvider, null, child);
+
+test("maps manual Nginx selection to the registered language", () => {
+  assert.equal(languageIdToMonaco('nginx'), 'nginx');
+  assert.equal(languageIdToMonaco('ini'), 'ini');
+});
 
 test("disables promoting a modal editor to a tab while a save is running", () => {
   assert.equal(canPromoteTextEditor({ saving: true }), false);
@@ -66,4 +72,12 @@ test("Monaco Cmd+W follows the current close-tab binding", () => {
     closeTabBinding: { ...closeTabBinding, mac: "⌘ + E" },
     isMac: true,
   }), false);
+  assert.equal(isTextEditorCommandWEnabled({
+    hotkeyScheme: "mac",
+    closeTabBindings: [
+      { ...closeTabBinding, mac: "⌘ + E" },
+      { ...closeTabBinding, id: "close-tab::extra-0", mac: "⌘ + W", extraOf: "close-tab" },
+    ],
+    isMac: true,
+  }), true);
 });

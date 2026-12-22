@@ -1,9 +1,11 @@
 "use strict";
 
-const { isPluginDevelopmentEnabled } = require("./constants.cjs");
+function startPluginHost(options) {
+  // Normal builds run the browser-only plugin platform (advanced Node/utility
+  // packages remain gated behind NETCATTY_PLUGIN_DEV=1 in hostService.cjs).
+  // Allow an explicit NETCATTY_PLUGIN_DEV=0 kill switch to leave plugin data untouched.
+  if (options.env?.NETCATTY_PLUGIN_DEV === "0") return null;
 
-function startDevelopmentPluginHost(options) {
-  if (!isPluginDevelopmentEnabled(options.env)) return null;
   const reportFailure = (message, error) => {
     try { options.logger?.error?.(message, error); } catch {}
   };
@@ -30,4 +32,4 @@ function startDevelopmentPluginHost(options) {
   }
 }
 
-module.exports = { startDevelopmentPluginHost };
+module.exports = { startPluginHost };

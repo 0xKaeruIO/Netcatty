@@ -5,13 +5,22 @@ import type {
   CursorShape,
   HostInfoBarTitleMode,
   PasswordPromptAssistMode,
+  ProxyProfile,
   TerminalEmulationType,
   TerminalSettings,
 } from "../../../domain/models";
 import { useI18n } from "../../../application/i18n/I18nProvider";
+import {
+  normalizeSshAutoReconnectInterval,
+  SSH_AUTO_RECONNECT_INTERVAL_MIN,
+  SSH_AUTO_RECONNECT_INTERVAL_MAX,
+} from "../../../domain/models/terminal";
+import { localStorageAdapter, LOCAL_STORAGE_ADAPTER_CHANGED_EVENT } from "../../../infrastructure/persistence/localStorageAdapter";
+import { STORAGE_KEY_PROXY_PROFILES } from "../../../infrastructure/config/storageKeys";
 import { MAX_FONT_SIZE, MIN_FONT_SIZE, resolveTerminalFontFamilyId, type TerminalFont } from "../../../infrastructure/config/fonts";
 import { TERMINAL_THEMES } from "../../../infrastructure/config/terminalThemes";
 import { customThemeStore, useCustomThemes } from "../../../application/state/customThemeStore";
+import { useWorkspaceLayoutPresetState } from "../../../application/state/useWorkspaceLayoutPresetState";
 import { parseItermcolors } from "../../../infrastructure/parsers/itermcolorsParser";
 import { cn } from "../../../lib/utils";
 import { useDiscoveredShells } from "../../../lib/useDiscoveredShells";
@@ -20,6 +29,7 @@ import { Button } from "../../ui/button";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "../../ui/dialog";
 import { Input } from "../../ui/input";
 import { Select as ShadcnSelect, SelectContent, SelectItem, SelectTrigger, SelectValue } from "../../ui/select";
+import { Tooltip, TooltipContent, TooltipTrigger } from "../../ui/tooltip";
 import { SectionHeader, Select, SettingsAnchor, SettingsTabContent, SettingRow, Toggle } from "../settings-ui";
 import { ThemeSelectModal } from "../ThemeSelectModal";
 import { TerminalFontSelect } from "../TerminalFontSelect";
@@ -42,6 +52,34 @@ import {
   TERMINAL_INLINE_IMAGE_STORAGE_LIMIT_MB_MAX,
   TERMINAL_INLINE_IMAGE_STORAGE_LIMIT_MB_MIN,
 } from "../../../domain/terminalInlineImages";
+
+const GLOBAL_DEFAULT_PROXY_NONE = "__none__";
+
+const readSavedProxyProfiles = (): ProxyProfile[] => {
+  const stored = localStorageAdapter.read<ProxyProfile[]>(STORAGE_KEY_PROXY_PROFILES);
+  return Array.isArray(stored) ? stored : [];
+};
+
+const useSavedProxyProfiles = (): ProxyProfile[] => {
+  const [profiles, setProfiles] = useState<ProxyProfile[]>(readSavedProxyProfiles);
+  useEffect(() => {
+    const refresh = (key?: string | null) => {
+      if (key && key !== STORAGE_KEY_PROXY_PROFILES) return;
+      setProfiles(readSavedProxyProfiles());
+    };
+    const onAdapterChange = (event: Event) => {
+      refresh((event as CustomEvent<{ key?: string }>).detail?.key);
+    };
+    const onStorage = (event: StorageEvent) => refresh(event.key);
+    window.addEventListener(LOCAL_STORAGE_ADAPTER_CHANGED_EVENT, onAdapterChange);
+    window.addEventListener("storage", onStorage);
+    return () => {
+      window.removeEventListener(LOCAL_STORAGE_ADAPTER_CHANGED_EVENT, onAdapterChange);
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+  return profiles;
+};
 
 const FONT_WEIGHT_OPTIONS = [
   { value: "100", labelKey: "settings.terminal.font.weight.thin" },
@@ -80,9 +118,15 @@ function SettingsTerminalTab(props: {
   setTerminalSidePanelAutoOpen: (enabled: boolean) => void;
   terminalSidePanelAutoOpenTab: TerminalSidePanelAutoOpenTab;
   setTerminalSidePanelAutoOpenTab: (tab: TerminalSidePanelAutoOpenTab) => void;
+  localShellSidePanelAutoOpen: boolean;
+  setLocalShellSidePanelAutoOpen: (enabled: boolean) => void;
+  localShellSidePanelAutoOpenTab: TerminalSidePanelAutoOpenTab;
+  setLocalShellSidePanelAutoOpenTab: (tab: TerminalSidePanelAutoOpenTab) => void;
   availableFonts: TerminalFont[];
   workspaceFocusStyle: 'dim' | 'border';
   setWorkspaceFocusStyle: (style: 'dim' | 'border') => void;
+  globalDefaultProxyProfileId?: string;
+  setGlobalDefaultProxyProfileId: (id: string | undefined) => void;
 }) {
   const {
     terminalThemeId,
@@ -106,11 +150,22 @@ function SettingsTerminalTab(props: {
     setTerminalSidePanelAutoOpen,
     terminalSidePanelAutoOpenTab,
     setTerminalSidePanelAutoOpenTab,
+    localShellSidePanelAutoOpen,
+    setLocalShellSidePanelAutoOpen,
+    localShellSidePanelAutoOpenTab,
+    setLocalShellSidePanelAutoOpenTab,
     availableFonts,
     workspaceFocusStyle,
     setWorkspaceFocusStyle,
+    globalDefaultProxyProfileId,
+    setGlobalDefaultProxyProfileId,
   } = props;
   const { t } = useI18n();
+  const { hasSavedDefaultLayout, clearWorkspaceLayoutAsDefault } = useWorkspaceLayoutPresetState();
+  const proxyProfiles = useSavedProxyProfiles();
+  const defaultProxyValue = proxyProfiles.some((profile) => profile.id === globalDefaultProxyProfileId)
+    ? globalDefaultProxyProfileId ?? GLOBAL_DEFAULT_PROXY_NONE
+    : GLOBAL_DEFAULT_PROXY_NONE;
 
   // Local shell settings state
   const [defaultShell, setDefaultShell] = useState<string>("");
@@ -595,6 +650,17 @@ function SettingsTerminalTab(props: {
         </SettingRow>
 
         <SettingRow
+          anchorId="terminal-font-ligatures"
+          label={t("settings.terminal.font.ligatures")}
+          description={t("settings.terminal.font.ligatures.desc")}
+        >
+          <Toggle
+            checked={terminalSettings.fontLigatures}
+            onChange={(v) => updateTerminalSetting("fontLigatures", v)}
+          />
+        </SettingRow>
+
+        <SettingRow
           anchorId="terminal-font-line-padding"
           label={t("settings.terminal.font.linePadding")}
           description={t("settings.terminal.font.linePadding.desc")}
@@ -642,6 +708,28 @@ function SettingsTerminalTab(props: {
             onChange={(v) => updateTerminalSetting("cursorShape", v as CursorShape)}
             className="w-32"
           />
+        </SettingRow>
+
+        <SettingRow
+          anchorId="terminal-cursor-bar-width"
+          label={t("settings.terminal.cursor.barWidth")}
+          description={t("settings.terminal.cursor.barWidth.desc")}
+        >
+          <div className="flex items-center gap-2">
+            <input
+              type="range"
+              aria-label={t("settings.terminal.cursor.barWidth")}
+              min={1}
+              max={4}
+              step={1}
+              value={terminalSettings.cursorBarWidth}
+              onChange={(e) => updateTerminalSetting("cursorBarWidth", parseInt(e.target.value))}
+              className="w-24 accent-primary"
+            />
+            <span className="w-6 text-center text-sm text-muted-foreground">
+              {terminalSettings.cursorBarWidth}px
+            </span>
+          </div>
         </SettingRow>
 
         <SettingRow anchorId="terminal-cursor-blink" label={t("settings.terminal.cursor.blink")}>
@@ -734,6 +822,7 @@ function SettingsTerminalTab(props: {
         </SettingRow>
 
         <SettingRow
+          anchorId="terminal-side-panel-auto-open-pane"
           label={t("settings.terminal.sidePanel.autoOpenPane")}
           description={t("settings.terminal.sidePanel.autoOpenPane.desc")}
         >
@@ -745,6 +834,51 @@ function SettingsTerminalTab(props: {
             }))}
             onChange={(value) => setTerminalSidePanelAutoOpenTab(value as TerminalSidePanelAutoOpenTab)}
             disabled={!terminalSidePanelAutoOpen}
+            className="w-36"
+          />
+        </SettingRow>
+
+        {hasSavedDefaultLayout && (
+          <SettingRow
+            anchorId="terminal-side-panel-default-layout"
+            label={t("settings.terminal.sidePanel.defaultLayout")}
+            description={t("settings.terminal.sidePanel.defaultLayout.desc")}
+          >
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              onClick={clearWorkspaceLayoutAsDefault}
+            >
+              {t("settings.terminal.sidePanel.clearDefaultLayout")}
+            </Button>
+          </SettingRow>
+        )}
+      </div>
+
+      <SectionHeader title={t("settings.terminal.section.localShellSidePanel")} />
+      <div className="space-y-0 divide-y divide-border rounded-lg border bg-card px-4">
+        <SettingRow
+          anchorId="terminal-local-shell-side-panel-auto-open"
+          label={t("settings.terminal.localShellSidePanel.autoOpen")}
+          description={t("settings.terminal.localShellSidePanel.autoOpen.desc")}
+        >
+          <Toggle checked={localShellSidePanelAutoOpen} onChange={setLocalShellSidePanelAutoOpen} />
+        </SettingRow>
+
+        <SettingRow
+          anchorId="terminal-local-shell-side-panel-auto-open-pane"
+          label={t("settings.terminal.localShellSidePanel.autoOpenPane")}
+          description={t("settings.terminal.localShellSidePanel.autoOpenPane.desc")}
+        >
+          <Select
+            value={localShellSidePanelAutoOpenTab}
+            options={TERMINAL_SIDE_PANEL_AUTO_OPEN_TABS.map((tab) => ({
+              value: tab,
+              label: t(`settings.terminal.sidePanel.pane.${tab}`),
+            }))}
+            onChange={(value) => setLocalShellSidePanelAutoOpenTab(value as TerminalSidePanelAutoOpenTab)}
+            disabled={!localShellSidePanelAutoOpen}
             className="w-36"
           />
         </SettingRow>
@@ -816,18 +950,23 @@ function SettingsTerminalTab(props: {
               </SelectContent>
             </ShadcnSelect>
             {showCustomShellInput && (
-              <button
-                type="button"
-                onClick={openCustomShellModal}
-                title={t("common.edit")}
-                className="flex items-center gap-1 text-xs text-muted-foreground max-w-48 hover:text-foreground"
-              >
-                <Pencil size={11} className="shrink-0" />
-                <span className="truncate">
-                  {terminalSettings.localShell}
-                  {terminalSettings.localShellArgs?.length ? ` ${formatShellArgs(terminalSettings.localShellArgs)}` : ""}
-                </span>
-              </button>
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <button
+                    type="button"
+                    onClick={openCustomShellModal}
+                    aria-label={t("common.edit")}
+                    className="flex items-center gap-1 text-xs text-muted-foreground max-w-48 hover:text-foreground"
+                  >
+                    <Pencil size={11} className="shrink-0" />
+                    <span className="truncate">
+                      {terminalSettings.localShell}
+                      {terminalSettings.localShellArgs?.length ? ` ${formatShellArgs(terminalSettings.localShellArgs)}` : ""}
+                    </span>
+                  </button>
+                </TooltipTrigger>
+                <TooltipContent>{t("common.edit")}</TooltipContent>
+              </Tooltip>
             )}
             {!showCustomShellInput && defaultShell && !terminalSettings.localShell && (
               <span className="text-xs text-muted-foreground">
@@ -838,6 +977,7 @@ function SettingsTerminalTab(props: {
         </SettingRow>
 
         <SettingRow
+          anchorId="terminal-local-shell-start-dir"
           label={t("settings.terminal.localShell.startDir")}
           description={t("settings.terminal.localShell.startDir.desc")}
         >
@@ -859,10 +999,28 @@ function SettingsTerminalTab(props: {
             )}
           </div>
         </SettingRow>
+
       </div>
 
       <SectionHeader title={t("settings.terminal.section.connection")} />
       <div className="space-y-0 divide-y divide-border rounded-lg border bg-card px-4">
+        <SettingRow
+          anchorId="terminal-default-proxy"
+          label={t("settings.terminal.connection.defaultProxy")}
+          description={t("settings.terminal.connection.defaultProxy.desc")}
+        >
+          <Select
+            value={defaultProxyValue}
+            onChange={(value) => {
+              setGlobalDefaultProxyProfileId(value === GLOBAL_DEFAULT_PROXY_NONE ? undefined : value);
+            }}
+            options={[
+              { value: GLOBAL_DEFAULT_PROXY_NONE, label: t("settings.terminal.connection.defaultProxy.none") },
+              ...proxyProfiles.map((profile) => ({ value: profile.id, label: profile.label })),
+            ]}
+            className="w-56"
+          />
+        </SettingRow>
         <SettingRow
           anchorId="terminal-verify-host-keys"
           label={t("settings.terminal.connection.verifyHostKeys")}
@@ -874,6 +1032,26 @@ function SettingsTerminalTab(props: {
           />
         </SettingRow>
         <SettingRow
+          anchorId="terminal-temporary-legacy-algorithms"
+          label={t("settings.terminal.connection.temporaryLegacyAlgorithms")}
+          description={t("settings.terminal.connection.temporaryLegacyAlgorithms.desc")}
+        >
+          <Toggle
+            checked={terminalSettings.temporaryConnectionsAllowLegacyAlgorithms}
+            onChange={(v) => updateTerminalSetting("temporaryConnectionsAllowLegacyAlgorithms", v)}
+          />
+        </SettingRow>
+        <SettingRow
+          anchorId="terminal-temporary-network-device-mode"
+          label={t("settings.terminal.connection.temporaryNetworkDeviceMode")}
+          description={t("settings.terminal.connection.temporaryNetworkDeviceMode.desc")}
+        >
+          <Toggle
+            checked={terminalSettings.temporaryConnectionsNetworkDeviceMode}
+            onChange={(v) => updateTerminalSetting("temporaryConnectionsNetworkDeviceMode", v)}
+          />
+        </SettingRow>
+        <SettingRow
           anchorId="terminal-ssh-auto-reconnect"
           label={t("settings.terminal.connection.sshAutoReconnectEnabled")}
           description={t("settings.terminal.connection.sshAutoReconnectEnabled.desc")}
@@ -881,6 +1059,31 @@ function SettingsTerminalTab(props: {
           <Toggle
             checked={terminalSettings.sshAutoReconnectEnabled}
             onChange={(v) => updateTerminalSetting("sshAutoReconnectEnabled", v)}
+          />
+        </SettingRow>
+        <SettingRow
+          anchorId="terminal-ssh-auto-reconnect-interval"
+          label={t("settings.terminal.connection.sshAutoReconnectInterval")}
+          description={t("settings.terminal.connection.sshAutoReconnectInterval.desc")}
+        >
+          <Input
+            key={terminalSettings.sshAutoReconnectInterval}
+            type="number"
+            min={SSH_AUTO_RECONNECT_INTERVAL_MIN}
+            max={SSH_AUTO_RECONNECT_INTERVAL_MAX}
+            step={1}
+            aria-label={t("settings.terminal.connection.sshAutoReconnectInterval")}
+            disabled={!terminalSettings.sshAutoReconnectEnabled}
+            defaultValue={terminalSettings.sshAutoReconnectInterval}
+            onBlur={(e) => {
+              const seconds = normalizeSshAutoReconnectInterval(e.currentTarget.valueAsNumber);
+              e.currentTarget.value = String(seconds);
+              updateTerminalSetting("sshAutoReconnectInterval", seconds);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") e.currentTarget.blur();
+            }}
+            className="w-24"
           />
         </SettingRow>
         <SettingRow
@@ -903,6 +1106,7 @@ function SettingsTerminalTab(props: {
           />
         </SettingRow>
         <SettingRow
+          anchorId="terminal-keepalive-count-max"
           label={t("settings.terminal.connection.keepaliveCountMax")}
           description={t("settings.terminal.connection.keepaliveCountMax.desc")}
         >
@@ -937,6 +1141,7 @@ function SettingsTerminalTab(props: {
       <SectionHeader title={t("settings.terminal.section.serverStats")} />
       <div className="space-y-0 divide-y divide-border rounded-lg border bg-card px-4">
         <SettingRow
+          anchorId="terminal-host-info-bar-show"
           label={t("settings.terminal.hostInfoBar.show")}
           description={t("settings.terminal.hostInfoBar.show.desc")}
         >
@@ -947,6 +1152,7 @@ function SettingsTerminalTab(props: {
         </SettingRow>
         {terminalSettings.showHostInfoBar && (
           <SettingRow
+            anchorId="terminal-host-info-bar-title-mode"
             label={t("settings.terminal.hostInfoBar.titleMode")}
             description={t("settings.terminal.hostInfoBar.titleMode.desc")}
           >
@@ -974,6 +1180,7 @@ function SettingsTerminalTab(props: {
 
         {terminalSettings.showServerStats && (
           <SettingRow
+            anchorId="terminal-server-stats-refresh-interval"
             label={t("settings.terminal.serverStats.refreshInterval")}
             description={t("settings.terminal.serverStats.refreshInterval.desc")}
           >
@@ -1000,6 +1207,7 @@ function SettingsTerminalTab(props: {
       <SectionHeader title={t("settings.terminal.section.systemManager")} />
       <div className="space-y-0 divide-y divide-border rounded-lg border bg-card px-4">
         <SettingRow
+          anchorId="terminal-system-manager-process-refresh-interval"
           label={t("settings.terminal.systemManager.processRefreshInterval")}
           description={t("settings.terminal.systemManager.processRefreshInterval.desc")}
         >
@@ -1021,6 +1229,7 @@ function SettingsTerminalTab(props: {
           </div>
         </SettingRow>
         <SettingRow
+          anchorId="terminal-system-manager-tmux-refresh-interval"
           label={t("settings.terminal.systemManager.tmuxRefreshInterval")}
           description={t("settings.terminal.systemManager.tmuxRefreshInterval.desc")}
         >
@@ -1042,6 +1251,7 @@ function SettingsTerminalTab(props: {
           </div>
         </SettingRow>
         <SettingRow
+          anchorId="terminal-system-manager-docker-list-refresh-interval"
           label={t("settings.terminal.systemManager.dockerListRefreshInterval")}
           description={t("settings.terminal.systemManager.dockerListRefreshInterval.desc")}
         >
@@ -1063,6 +1273,7 @@ function SettingsTerminalTab(props: {
           </div>
         </SettingRow>
         <SettingRow
+          anchorId="terminal-system-manager-docker-stats-refresh-interval"
           label={t("settings.terminal.systemManager.dockerStatsRefreshInterval")}
           description={t("settings.terminal.systemManager.dockerStatsRefreshInterval.desc")}
         >
@@ -1104,6 +1315,7 @@ function SettingsTerminalTab(props: {
           />
         </SettingRow>
         <SettingRow
+          anchorId="terminal-hibernate-hidden-tabs"
           label={t("settings.terminal.rendering.hibernateHiddenTabs")}
           description={t("settings.terminal.rendering.hibernateHiddenTabs.desc")}
         >
@@ -1115,6 +1327,7 @@ function SettingsTerminalTab(props: {
         {terminalSettings.hibernateHiddenTabs && (
           <>
           <SettingRow
+            anchorId="terminal-hibernate-hidden-tabs-delay"
             label={t("settings.terminal.rendering.hibernateHiddenTabsDelay")}
             description={t("settings.terminal.rendering.hibernateHiddenTabsDelay.desc")}
           >
@@ -1136,6 +1349,7 @@ function SettingsTerminalTab(props: {
             </div>
           </SettingRow>
           <SettingRow
+            anchorId="terminal-hibernate-skip-alt-screen"
             label={t("settings.terminal.rendering.hibernateSkipAltScreen")}
             description={t("settings.terminal.rendering.hibernateSkipAltScreen.desc")}
           >
@@ -1145,6 +1359,7 @@ function SettingsTerminalTab(props: {
             />
           </SettingRow>
           <SettingRow
+            anchorId="terminal-hibernate-keep-renderer-count"
             label={t("settings.terminal.rendering.hibernateKeepRendererCount")}
             description={t("settings.terminal.rendering.hibernateKeepRendererCount.desc")}
           >
@@ -1163,6 +1378,7 @@ function SettingsTerminalTab(props: {
             />
           </SettingRow>
           <SettingRow
+            anchorId="terminal-hibernate-replay-chunk-bytes"
             label={t("settings.terminal.rendering.hibernateReplayChunkBytes")}
             description={t("settings.terminal.rendering.hibernateReplayChunkBytes.desc")}
           >
@@ -1182,6 +1398,7 @@ function SettingsTerminalTab(props: {
             />
           </SettingRow>
           <SettingRow
+            anchorId="terminal-hibernate-prefer-wasm-serialize"
             label={t("settings.terminal.rendering.hibernatePreferWasmSerialize")}
             description={t("settings.terminal.rendering.hibernatePreferWasmSerialize.desc")}
           >
@@ -1209,6 +1426,7 @@ function SettingsTerminalTab(props: {
         {terminalSettings.inlineImagesEnabled && (
           <>
           <SettingRow
+            anchorId="terminal-inline-images-kitty"
             label={t("settings.terminal.inlineImages.kitty")}
             description={t("settings.terminal.inlineImages.kitty.desc")}
           >
@@ -1218,6 +1436,7 @@ function SettingsTerminalTab(props: {
             />
           </SettingRow>
           <SettingRow
+            anchorId="terminal-inline-images-sixel"
             label={t("settings.terminal.inlineImages.sixel")}
             description={t("settings.terminal.inlineImages.sixel.desc")}
           >
@@ -1227,6 +1446,7 @@ function SettingsTerminalTab(props: {
             />
           </SettingRow>
           <SettingRow
+            anchorId="terminal-inline-images-iip"
             label={t("settings.terminal.inlineImages.iip")}
             description={t("settings.terminal.inlineImages.iip.desc")}
           >
@@ -1236,6 +1456,7 @@ function SettingsTerminalTab(props: {
             />
           </SettingRow>
           <SettingRow
+            anchorId="terminal-inline-images-storage-limit"
             label={t("settings.terminal.inlineImages.storageLimit")}
             description={t("settings.terminal.inlineImages.storageLimit.desc")}
           >
@@ -1261,6 +1482,7 @@ function SettingsTerminalTab(props: {
             </div>
           </SettingRow>
           <SettingRow
+            anchorId="terminal-inline-images-max-megapixels"
             label={t("settings.terminal.inlineImages.maxMegapixels")}
             description={t("settings.terminal.inlineImages.maxMegapixels.desc")}
           >
@@ -1286,6 +1508,7 @@ function SettingsTerminalTab(props: {
             </div>
           </SettingRow>
           <SettingRow
+            anchorId="terminal-inline-images-sequence-limit"
             label={t("settings.terminal.inlineImages.sequenceLimit")}
             description={t("settings.terminal.inlineImages.sequenceLimit.desc")}
           >
@@ -1351,6 +1574,7 @@ function SettingsTerminalTab(props: {
           />
         </SettingRow>
         <SettingRow
+          anchorId="terminal-autocomplete-ghost-text"
           label={t("settings.terminal.autocomplete.ghostText")}
           description={t("settings.terminal.autocomplete.ghostText.desc")}
         >
@@ -1361,6 +1585,7 @@ function SettingsTerminalTab(props: {
           />
         </SettingRow>
         <SettingRow
+          anchorId="terminal-autocomplete-popup-menu"
           label={t("settings.terminal.autocomplete.popupMenu")}
           description={t("settings.terminal.autocomplete.popupMenu.desc")}
         >
@@ -1371,6 +1596,7 @@ function SettingsTerminalTab(props: {
           />
         </SettingRow>
         <SettingRow
+          anchorId="terminal-autocomplete-history-scope"
           label={t("settings.terminal.autocomplete.historyScope")}
           description={t("settings.terminal.autocomplete.historyScope.desc")}
         >
@@ -1393,6 +1619,17 @@ function SettingsTerminalTab(props: {
               },
             ]}
             className="w-48"
+            disabled={!terminalSettings.autocompleteEnabled}
+          />
+        </SettingRow>
+        <SettingRow
+          anchorId="terminal-autocomplete-show-snippets"
+          label={t("settings.terminal.autocomplete.showSnippets")}
+          description={t("settings.terminal.autocomplete.showSnippets.desc")}
+        >
+          <Toggle
+            checked={terminalSettings.autocompleteShowSnippets !== false}
+            onChange={(v) => updateTerminalSetting("autocompleteShowSnippets", v)}
             disabled={!terminalSettings.autocompleteEnabled}
           />
         </SettingRow>

@@ -229,7 +229,8 @@ test("session close cancels a watch whose initial stat is still pending", async 
   assert.equal(harness.listenersByPath.has(harness.localPath), false);
 });
 
-test("external edit sync streams through the unified transfer runtime without buffering the whole file", async (t) => {
+for (const warning of [undefined, "Upload completed; remove backup /remote/.netcatty-backup-edit.txt manually."]) {
+test(`external edit sync streams without buffering and ${warning ? "preserves a cleanup warning" : "reports clean success"}`, async (t) => {
   const harness = createHarness(t);
   const transferBridge = require("./transferBridge.cjs");
   const originalStartInternalTransfer = transferBridge.startInternalTransfer;
@@ -241,7 +242,7 @@ test("external edit sync streams through the unified transfer runtime without bu
 
   transferBridge.startInternalTransfer = async (_event, payload) => {
     internalTransfers.push(payload);
-    return { transferId: payload.transferId };
+    return { transferId: payload.transferId, ...(warning ? { warning } : {}) };
   };
   fs.promises.readFile = async (...args) => {
     wholeFileReadCalls += 1;
@@ -294,7 +295,10 @@ test("external edit sync streams through the unified transfer runtime without bu
   assert.equal(internalTransfers[0].targetSftpId, harness.sftpId);
   assert.equal(wholeFileReadCalls, 0);
   assert.equal(directPutCalls, 0);
+  assert.equal(sent.find((event) => event.channel === "netcatty:filewatch:synced")?.payload.warning, warning);
+  assert.equal(sent.some((event) => event.channel === "netcatty:filewatch:error"), false);
 });
+}
 
 test("closing the SFTP session cancels an active external edit stream", async (t) => {
   const harness = createHarness(t);
@@ -407,5 +411,41 @@ test("failed external app launch can unregister and immediately delete its temp 
   });
   assert.equal(result.success, true);
   assert.equal(result.retained, false);
+  await assert.rejects(fs.promises.stat(harness.localPath), { code: "ENOENT" });
+});
+
+test("cleanup stops all active watchers and clears tracked temp files", async (t) => {
+  const harness = createHarness(t);
+  assert.equal(typeof fileWatcherBridge.cleanup, "function");
+
+  await harness.handlers.get("netcatty:filewatch:registerTempFile")(harness.event, {
+    sftpId: harness.sftpId,
+    localPath: harness.localPath,
+  });
+  await harness.handlers.get("netcatty:filewatch:start")(harness.event, {
+    localPath: harness.localPath,
+    remotePath: "/remote/cleanup.txt",
+    sftpId: harness.sftpId,
+    encoding: "utf-8",
+  });
+
+  assert.equal(harness.listenersByPath.get(harness.localPath)?.size, 1);
+
+  fileWatcherBridge.cleanup();
+
+  const listed = await harness.handlers.get("netcatty:filewatch:list")(harness.event, {});
+  assert.equal(listed.length, 0);
+  assert.equal(harness.listenersByPath.has(harness.localPath), false);
+
+  const deadline = Date.now() + 2_000;
+  while (Date.now() < deadline) {
+    try {
+      await fs.promises.stat(harness.localPath);
+    } catch (error) {
+      if (error?.code === "ENOENT") break;
+      throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
   await assert.rejects(fs.promises.stat(harness.localPath), { code: "ENOENT" });
 });

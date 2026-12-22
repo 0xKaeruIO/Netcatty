@@ -1,7 +1,9 @@
 import type { StartupCommandRule, StartupCommandRunMode } from './models';
 
 const EXPECT_BUFFER_MAX_CHARS = 8192;
+// eslint-disable-next-line no-control-regex
 const CSI_PATTERN = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+// eslint-disable-next-line no-control-regex
 const OSC_PATTERN = /\x1b\][^\x07]*(?:\x07|\x1b\\)/g;
 
 export const STARTUP_RULE_EXPECT_TIMEOUT_MS = 30_000;

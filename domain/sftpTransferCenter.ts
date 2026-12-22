@@ -30,11 +30,11 @@ export interface PersistedSftpTransferCenter {
 }
 
 const SAFE_TASK_KEYS: ReadonlySet<keyof TransferTask> = new Set([
-  "id", "batchId", "fileName", "originalFileName", "sourcePath", "targetPath",
-  "sourceConnectionId", "targetConnectionId", "targetHostId", "targetConnectionKey",
-  "direction", "status", "totalBytes", "transferredBytes", "speed", "error",
+  "id", "batchId", "fileName", "originalFileName", "sourcePath", "targetPath", "packedTargetPaths",
+  "sourceConnectionId", "targetConnectionId", "targetIsLocal", "targetHostId", "targetConnectionKey",
+  "direction", "status", "totalBytes", "transferredBytes", "speed", "error", "warning",
   "startTime", "endTime", "isDirectory", "progressMode", "childTasks", "parentTaskId",
-  "sourceLastModified", "skipConflictCheck", "replaceExistingTarget", "retryable",
+  "sourceLastModified", "preflightStatSkipped", "skipConflictCheck", "replaceExistingTarget", "retryable",
   "ownerId", "sourceHostId", "sourceHostLabel", "targetHostLabel", "origin", "background",
   "phase", "controlKind", "resumable", "checkpointBytes", "priority", "updatedAt", "pauseUnavailableReason",
   "resumeStage", "downloadCheckpointBytes", "uploadCheckpointBytes",
@@ -48,7 +48,15 @@ const SAFE_TASK_KEYS: ReadonlySet<keyof TransferTask> = new Set([
   "directoryResumeCheckpoint",
 ]);
 
-export function sanitizeSftpTransferTask(value: unknown): TransferTask | null {
+export interface SanitizeSftpTransferTaskOptions {
+  restoreAfterRestart?: boolean;
+  onRestoredPackedTask?: (taskId: string) => void;
+}
+
+export function sanitizeSftpTransferTask(
+  value: unknown,
+  options?: SanitizeSftpTransferTaskOptions,
+): TransferTask | null {
   if (!value || typeof value !== "object") return null;
   const source = value as Record<string, unknown>;
   if (typeof source.id !== "string" || typeof source.fileName !== "string") return null;
@@ -58,6 +66,15 @@ export function sanitizeSftpTransferTask(value: unknown): TransferTask | null {
     if (source[key] !== undefined) sanitized[key] = source[key];
   }
   const task = sanitized as unknown as TransferTask;
+  if (typeof task.targetIsLocal !== "boolean") task.targetIsLocal = undefined;
+  if (Array.isArray(task.packedTargetPaths)) {
+    const validPaths = task.packedTargetPaths.filter((item): item is string => typeof item === "string" && item.length > 0);
+    task.packedTargetPaths = validPaths.length > 0 ? validPaths : undefined;
+  } else {
+    task.packedTargetPaths = undefined;
+  }
+  if (typeof task.warning !== "string" || !task.warning.trim()) task.warning = undefined;
+  if (task.preflightStatSkipped !== true) task.preflightStatSkipped = undefined;
   if (!Number.isSafeInteger(task.directoryEntryIndex) || (task.directoryEntryIndex ?? -1) < 0) {
     task.directoryEntryIndex = undefined;
   }
@@ -77,20 +94,40 @@ export function sanitizeSftpTransferTask(value: unknown): TransferTask | null {
       manifestHash: checkpoint.manifestHash,
     };
   }
-  // After force-quit / restart no backend stream remains. Every unfinished row
-  // (including a previously interrupted row that was already persisted) needs a
-  // dedicated reconnect — do not leave reconnectRequired false.
-  if (RESTORED_INTERRUPTED_STATUSES.has(task.status) || task.status === "interrupted") {
-    task.status = "interrupted";
-    task.speed = 0;
-    task.reconnectRequired = true;
-    // Phase labels like "transferring" would otherwise still render as "传输中"
-    // even though the task is dead after restart.
-    task.phase = undefined;
-    task.error = task.error || undefined;
-    // Stale lifecycle epochs from a previous process must not block first
-    // progress after dedicated reconnect.
-    task.lifecycleEpoch = undefined;
+  const restoreAfterRestart = options?.restoreAfterRestart ?? true;
+  if (restoreAfterRestart) {
+    // Packed streams have no resumable SFTP walk. In particular a multi-select
+    // stores its common parent for display, never as a source to recursively replay.
+    if (task.controlKind === "packed-download" && !TERMINAL_STATUSES.has(task.status)) {
+      options?.onRestoredPackedTask?.(task.id);
+      task.status = "cancelled";
+      task.speed = 0;
+      task.retryable = false;
+      task.resumable = false;
+      task.reconnectRequired = false;
+      task.phase = undefined;
+    }
+    // After force-quit / restart no backend stream remains. Every unfinished row
+    // (including a previously interrupted row that was already persisted) needs a
+    // dedicated reconnect — do not leave reconnectRequired false.
+    if (RESTORED_INTERRUPTED_STATUSES.has(task.status) || task.status === "interrupted") {
+      task.status = "interrupted";
+      task.speed = 0;
+      task.reconnectRequired = true;
+      // Phase labels like "transferring" would otherwise still render as "传输中"
+      // even though the task is dead after restart.
+      task.phase = undefined;
+      task.error = task.error || undefined;
+      // Stale lifecycle epochs from a previous process must not block first
+      // progress after dedicated reconnect.
+      task.lifecycleEpoch = undefined;
+    }
+    // An attention row can still control a live compression job after Cancel
+    // fails. A persisted copy cannot: keep its attention/conflict details, but
+    // require reconnect rather than routing Resume to the old compression job.
+    if (task.controlKind === "compressed-upload" && task.status === "attention") {
+      task.reconnectRequired = true;
+    }
   }
   // Terminal rows must not keep conflict payloads. Older Skip paths cancelled the
   // task without clearing conflict, so SFTP remount reopened the conflict dialog
@@ -104,11 +141,16 @@ export function sanitizeSftpTransferTask(value: unknown): TransferTask | null {
 export function serializeSftpTransferCenter(tasks: readonly TransferTask[]): string {
   return JSON.stringify({
     version: SFTP_TRANSFER_CENTER_VERSION,
-    tasks: tasks.map((task) => sanitizeSftpTransferTask(task)).filter((task): task is TransferTask => task !== null),
+    tasks: tasks
+      .map((task) => sanitizeSftpTransferTask(task, { restoreAfterRestart: false }))
+      .filter((task): task is TransferTask => task !== null),
   } satisfies PersistedSftpTransferCenter);
 }
 
-export function deserializeSftpTransferCenter(raw: string | null | undefined): PersistedSftpTransferCenter {
+export function deserializeSftpTransferCenter(
+  raw: string | null | undefined,
+  options?: SanitizeSftpTransferTaskOptions,
+): PersistedSftpTransferCenter {
   if (!raw) return { version: SFTP_TRANSFER_CENTER_VERSION, tasks: [] };
   try {
     const parsed = JSON.parse(raw) as { version?: unknown; tasks?: unknown };
@@ -117,7 +159,9 @@ export function deserializeSftpTransferCenter(raw: string | null | undefined): P
     }
     return {
       version: SFTP_TRANSFER_CENTER_VERSION,
-      tasks: parsed.tasks.map(sanitizeSftpTransferTask).filter((task): task is TransferTask => task !== null),
+      tasks: parsed.tasks
+        .map((task) => sanitizeSftpTransferTask(task, options))
+        .filter((task): task is TransferTask => task !== null),
     };
   } catch {
     return { version: SFTP_TRANSFER_CENTER_VERSION, tasks: [] };
@@ -206,6 +250,8 @@ export function pruneSftpTransferHistory(
       if (
         child.parentTaskId === parent.id
         && child.status === "completed"
+        // Keep per-file cleanup paths visible instead of losing them in the hash.
+        && !child.warning
         && Number.isSafeInteger(child.directoryEntryIndex)
         && (child.directoryEntryIndex ?? checkpoint.coveredEntries) < checkpoint.coveredEntries
         && /^[a-f0-9]{64}$/.test(child.directoryEntryIdentity ?? "")
@@ -252,9 +298,25 @@ export function pruneSftpTransferHistory(
 
 export function validateTransferResumeSource(
   task: Pick<TransferTask, "totalBytes" | "sourceLastModified" | "checkpointBytes">,
-  source: { size: number; lastModified?: number },
+  source: { size: number; lastModified?: number; sizeKnown?: boolean },
   options?: { allowSourceGrowth?: boolean },
 ): string | null {
+  // Stat-less SCP endpoints report size as a placeholder 0 (sizeKnown false).
+  // Size-based checks would misread any saved progress against that fake zero
+  // as a shrunk/changed source and silently restart the transfer, so only the
+  // mtime guard applies while the size is unknown.
+  const sizeKnown = source.sizeKnown !== false && Number.isFinite(source.size);
+  if (!sizeKnown) {
+    if (
+      !options?.allowSourceGrowth
+      && task.sourceLastModified
+      && source.lastModified
+      && source.lastModified !== task.sourceLastModified
+    ) {
+      return "Source was modified while the transfer was paused";
+    }
+    return null;
+  }
   const checkpoint = Math.max(0, task.checkpointBytes ?? 0);
   if (checkpoint > source.size) return "Saved checkpoint is beyond the current source size";
   const plannedSize = Number(task.totalBytes);

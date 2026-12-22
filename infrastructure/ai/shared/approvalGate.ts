@@ -26,6 +26,7 @@ import { STORAGE_KEY_AI_PERMISSION_GRANTS } from '../../config/storageKeys';
 import { globalTraceStore } from '../harness/traceStore';
 import {
   getActivePermissionGrants,
+  isFreshApprovalOnlyCapability,
   matchPermissionGrant,
   resolveCapabilityId,
   sanitizePermissionGrants,
@@ -44,6 +45,8 @@ export interface ApprovalRequest {
   approvalType?: 'command' | 'file-change' | 'permissions';
   itemId?: string;
   allowSession?: boolean;
+  interactionKind?: 'plan-review';
+  target?: { sessionId: string; hostId: string; label: string; hostname: string };
 }
 
 export interface ResolveApprovalOptions {
@@ -70,14 +73,6 @@ function refreshPermissionGrantsFromStorage(): void {
   setActivePermissionGrants(
     sanitizePermissionGrants(localStorageAdapter.read<unknown>(STORAGE_KEY_AI_PERMISSION_GRANTS)),
   );
-}
-
-export function setGrantPersister(persister: GrantPersister | null): void {
-  grantPersisterStack.length = 0;
-  if (persister) {
-    grantPersisterStack.push(persister);
-  }
-  grantPersister = persister;
 }
 
 /** Register a grant persister; supports multiple mounted AI panels via a stack. */
@@ -153,8 +148,11 @@ function emitApprovalEvent(
 }
 
 function isGrantedByRules(request: ApprovalRequest): boolean {
-  refreshPermissionGrantsFromStorage();
   const capabilityId = request.capabilityId ?? resolveCapabilityId(request.toolName);
+  if (isFreshApprovalOnlyCapability(capabilityId)) {
+    return false;
+  }
+  refreshPermissionGrantsFromStorage();
   return matchPermissionGrant(getActivePermissionGrants(), {
     capabilityId,
     chatSessionId: request.chatSessionId,
@@ -328,25 +326,41 @@ export function resolveApproval(
   pendingApprovals.delete(toolCallId);
   entry.resolve(resolution);
 
-  let persistedGrantId: string | undefined;
-  if (approved && request?.source !== 'codex-app-server' && persistGrants?.length) {
-    for (const grant of persistGrants) {
-      grantPersister?.(grant);
-      persistedGrantId = grant.id;
+  const finish = (accepted: boolean) => {
+    let persistedGrantId: string | undefined;
+    if (approved && accepted && request?.source !== 'codex-app-server'
+      && request?.interactionKind !== 'plan-review' && persistGrants?.length) {
+      for (const grant of persistGrants) {
+        grantPersister?.(grant);
+        persistedGrantId = grant.id;
+      }
     }
-  }
-  if (request) {
-    emitApprovalEvent('approval_resolved', request, {
-      outcome: approved ? 'approved' : 'denied',
-      persistedGrantId,
-    });
-  }
+    if (request) {
+      emitApprovalEvent('approval_resolved', request, {
+        outcome: approved && accepted ? 'approved' : 'denied',
+        persistedGrantId,
+      });
+    }
+  };
 
-  // MCP tool call: also forward response to main process via IPC
+  // The main process owns the MCP timeout and socket lifecycle. Persist a
+  // grant only after it confirms that this approval was still active.
   if (toolCallId.startsWith('mcp_approval_')) {
-    const bridge = (window as unknown as { netcatty?: { respondMcpApproval?: (id: string, approved: boolean) => Promise<unknown> } }).netcatty;
-    bridge?.respondMcpApproval?.(toolCallId, approved);
+    const bridge = (window as unknown as {
+      netcatty?: {
+        respondMcpApproval?: (id: string, approved: boolean, scope: 'once' | 'session') => Promise<{ ok?: boolean; accepted?: boolean }>;
+      };
+    }).netcatty;
+    if (!bridge?.respondMcpApproval) {
+      finish(false);
+      return;
+    }
+    void bridge.respondMcpApproval(toolCallId, approved, resolution.scope)
+      .then((result) => finish(result?.ok === true && result?.accepted === true))
+      .catch(() => finish(false));
+    return;
   }
+  finish(true);
 }
 
 /**
@@ -403,13 +417,6 @@ export function clearPendingApprovalIds(toolCallIds: string[]): void {
       try { listener(clearedIds); } catch { /* ignore listener errors */ }
     }
   }
-}
-
-/**
- * Check if a specific toolCallId has a pending approval.
- */
-export function hasPendingApproval(toolCallId: string): boolean {
-  return pendingApprovals.has(toolCallId);
 }
 
 /**
@@ -470,6 +477,9 @@ export function setupMcpApprovalBridge(): () => void {
         toolName: string;
         args: Record<string, unknown>;
         chatSessionId?: string;
+        target?: ApprovalRequest['target'];
+        allowSession?: boolean;
+        interactionKind?: ApprovalRequest['interactionKind'];
       }) => void) => () => void;
       onMcpApprovalCleared?: (cb: (payload: {
         approvalIds: string[];
@@ -486,6 +496,9 @@ export function setupMcpApprovalBridge(): () => void {
       chatSessionId: payload.chatSessionId,
       capabilityId: resolveCapabilityId(payload.toolName),
       source: 'mcp',
+      target: payload.target,
+      allowSession: payload.allowSession,
+      interactionKind: payload.interactionKind,
     };
 
     // Store in pendingApprovals so it survives unmount/remount

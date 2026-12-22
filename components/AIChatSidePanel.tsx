@@ -1,6 +1,6 @@
 
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { Loader2 } from 'lucide-react';
 import { useI18n } from '../application/i18n/I18nProvider';
 import { useWindowControls } from '../application/state/useWindowControls';
@@ -9,17 +9,35 @@ import type {
   AIPanelView,
   AgentModelPreset,
   AISessionScope,
+  UploadedFile,
   DiscoveredAgent,
   ExternalAgentConfig,
 } from '../infrastructure/ai/types';
+import type { VaultNote } from '../domain/models';
+import {
+  buildFallbackTitle,
+  canAutoTitleSession,
+  type UserTitleApproval,
+  resolveCattyEffectiveModel,
+} from '../domain/aiSessionTitle';
 import type { ExecutorContext } from '../infrastructure/ai/cattyAgent/executor';
 import {
+  DEFAULT_MAX_ITERATIONS,
   filterAgentModelPresetsForCliVersion,
   getAgentModelPresets,
   resolveAgentCliVersion,
   resolveAgentModelSelection,
 } from '../infrastructure/ai/types';
 import { getExternalAgentSdkBackend, getManualAgentCommand, matchesManagedAgentConfig } from '../infrastructure/ai/managedAgents';
+import {
+  appendComposerCustomModelPresets,
+  resolveComposerCustomModelIds,
+} from '../infrastructure/ai/composerPicker';
+import {
+  readComposerModelPrefs,
+  subscribeComposerModelPrefs,
+} from '../infrastructure/ai/composerModelPrefs';
+import { toast } from './ui/toast';
 import { useAgentDiscovery } from '../application/state/useAgentDiscovery';
 import {
   getReadyUserSkillOptions,
@@ -39,20 +57,34 @@ import {
   tryBeginSendForKey,
 } from './ai/draftSendGate';
 import { draftsByScopeEqualIgnoringComposerText, selectDraftForAgentSwitch } from '../application/state/aiDraftState';
+import { MAX_AI_CHAT_ATTACHMENT_BYTES } from '../application/state/useFileUpload';
+import { latestAIActiveSessionMapSnapshot, latestAISessionsSnapshot } from '../application/state/aiStateSnapshots';
+import { recordTitleDiagnostic, titleRegenerationStore } from '../application/state/titleRegenerationFeedback';
 import { sanitizeContextWindow } from '../infrastructure/ai/contextCompaction';
 import {
   buildPromptWithTerminalSelectionAttachments,
-  isTerminalSelectionAttachment,
+  isInlineTextAttachment,
 } from '../application/state/terminalSelectionAttachment';
-import type { CodexIntegrationStatus } from './settings/tabs/ai/types';
+import { createVaultNoteAttachment, isVaultNoteAttachment, vaultNoteReferencesFit } from '../application/state/vaultNoteAttachment';
+import { useCodexConfigModel } from '../application/state/useCodexConfigModel';
 import {
   useAIChatStreaming,
   getNetcattyBridge,
   isAIChatSessionStreaming,
   type DefaultTargetSessionHint,
 } from '../application/state/useAIChatStreaming';
-import { getScopedHistorySessions } from './ai/scopedHistorySessions';
+import {
+  getPreferredAutoResumeSessionId,
+  getScopedHistorySessions,
+} from './ai/scopedHistorySessions';
+import { buildAiChatsListingEntries, canRebindChat, formatAiChatsListingNote, resolveRebindTargetFromArg, type AiChatsListingEntry } from './ai/aiChatsListing';
+import { GlobalAIChatSessionManager } from './ai/GlobalAIChatSessionManager';
+import {
+  buildGlobalManagerRebindTargets,
+  type GlobalManagerScopeTarget,
+} from './ai/globalSessionManagerRows';
 import { resolveInheritedAIActiveSessionId } from '../domain/aiWorkspaceScopeInherit';
+import { resolveUndoLastTurnBoundary } from '../domain/aiUndoLastTurn';
 import { aiSessionIdSetEqual, exactScopeAISessionsEqual } from '../domain/aiSessionsForScope';
 import { buildExternalAgentHistoryMessagesForBridge } from './ai/externalAgentHistory';
 import { canSendWithAgent, findEnabledExternalAgent } from './ai/agentSendEligibility';
@@ -61,21 +93,32 @@ import { stopAgentTurn } from '../infrastructure/ai/harness/agentStop';
 import { getAgentRuntime } from '../infrastructure/ai/harness/globalAgentRuntime';
 import { useAIPermissionGrantsState } from '../application/state/useAIPermissionGrantsState';
 import { useConversationExport } from './ai/hooks/useConversationExport';
-import { useAgentContextUsage } from '../application/state/useAgentCompactionUi';
+import { useAgentCompactionUi, useAgentContextUsage } from '../application/state/useAgentCompactionUi';
+import { useActiveRelayContextWindow } from './ai/useProviderModelCatalog';
+import { useModelCatalogWarningDismissal } from '../application/state/useModelCatalogWarningDismissal';
 import type { AIChatSidePanelProps } from './AIChatSidePanel.types';
 import {
   buildCursorListModelsAgentEnv,
   buildSdkRuntimeModelCacheKey,
   sdkRuntimeModelCache,
+  reconcileRuntimeModelWarning,
+  isModelCatalogWarningVisible,
+  retainStoredModelPresetForCatalog,
+  toSdkRuntimeModelCatalog,
   generateId,
   agentModelPresetsShallowEqual,
   mergeFallbackThinkingLevels,
   normalizeStoredAgentModelSelection,
   normalizeSdkRuntimeModelPresets,
+  resolveSdkRuntimeCatalogDefaultModelId,
   shouldAdoptSdkCurrentModel,
+  appendRetainedStoredModelPreset,
   shouldLoadSdkRuntimeModels,
   shouldUseStoredAgentModel,
+  stopActiveTurnBeforeScopeRebind,
+  syncWorkspaceAnchorsForScopeRebind,
   type SdkRuntimeModelCatalog,
+  type SdkRuntimeModelCatalogSource,
 } from './AIChatSidePanelHelpers';
 import { AIChatPanelContent } from './AIChatPanelContent';
 import { TERMINAL_SIDE_PANEL_INNER_HEADER_CLASS } from './terminalLayer/terminalSidePanelChrome';
@@ -257,13 +300,20 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   addDraftFiles,
   removeDraftFile,
   createSession,
+  undoLastTurnInSession,
   deleteSession,
   updateSessionTitle,
+  autoTitleSession,
+  regenerateSessionTitle,
+  rebindSessionScope,
+  exportSessionsBackup,
+  importSessionsBackup,
   updateSessionExternalSessionId,
   addMessageToSession,
   updateLastMessage,
   updateMessageById,
   persistContextCompaction,
+  forkSessionFromMessage,
   providers,
   activeProviderId,
   activeModelId,
@@ -283,7 +333,8 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   commandBlocklist,
   commandTimeout,
   responseIdleTimeout,
-  maxIterations = 20,
+  maxIterations = DEFAULT_MAX_ITERATIONS,
+  toolOutputMaxChars,
   webSearchConfig,
   quickMessages = [],
   scopeType,
@@ -291,7 +342,12 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   scopeHostIds,
   scopeLabel,
   focusedSessionId,
+  onSetWorkspaceAnchorChat,
+  onFocusAIScopeTarget,
+  workspaces = [],
   terminalSessions = [],
+  appTerminalSessions,
+  liveScopeTargetIds,
   resolveExecutorContext,
   isVisible = true,
   notes = [],
@@ -301,14 +357,47 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   onOpenVaultHost,
   onOpenVaultSnippet,
   onOpenVaultSection,
+  pluginContext = null,
+  pluginSuggestedPrompts,
+  pendingPluginPrompt = null,
+  onPendingPluginPromptConsumed,
+  onClosePanel,
+  borderlessChrome = false,
 }) => {
   const { t } = useI18n();
   const scopeKey = `${scopeType}:${scopeTargetId ?? ''}`;
 
   const [showHistory, setShowHistory] = useState(false);
+  // Inline system-style note above the composer (e.g. `/chats` listing).
+  // Panel-command output, never agent content.
+  const [panelCommandNote, setPanelCommandNote] = useState<string | null>(null);
+  // Entries of the last `/chats` listing; `/rebind <n>` resolves against them.
+  const lastChatsListingRef = useRef<AiChatsListingEntry[]>([]);
   const [isSending, setIsSending] = useState(false);
-  const [runtimeAgentModelPresets, setRuntimeAgentModelPresets] = useState<Record<string, AgentModelPreset[]>>({});
-  const [runtimeModelWarnings, setRuntimeModelWarnings] = useState<Record<string, string>>({});
+  // Undo-last-turn is still
+  // running. Unlike the send flow this is not reflected in `isSending`, so it
+  // is tracked separately to block sends until the branch settles: a turn
+  // submitted meanwhile would run against the (soon hidden) source session.
+  const [isUndoingLastTurn, setIsUndoingLastTurn] = useState(false);
+  const [runtimeAgentModelPresets, setRuntimeAgentModelPresets] = useState<Record<string, { cacheKey: string; models: AgentModelPreset[]; catalogUnavailable: boolean }>>({});
+  const [runtimeModelWarnings, setRuntimeModelWarnings] = useState<Record<string, { cacheKey: string; message: string }>>({});
+  const {
+    dismissedKeys: dismissedModelCatalogKeys,
+    dismissWarning: dismissModelCatalogWarning,
+    rearmWarning: rearmModelCatalogWarning,
+  } = useModelCatalogWarningDismissal();
+  // Tracks SDK runtime model catalogs currently loading (per agent scope);
+  // the composer shows the loading row alongside the build-time presets and
+  // the live catalog replaces them when it arrives.
+  const [runtimeModelLoading, setRuntimeModelLoading] = useState<Record<string, { cacheKey: string }>>({});
+  // Provenance of the last applied SDK runtime catalog, per agent scope. The
+  // picker renders a uniform status chip from it; when no runtime catalog is
+  // active the composer falls back to build-time presets ('presets').
+  const [runtimeModelCatalogMeta, setRuntimeModelCatalogMeta] = useState<Record<string, {
+    cacheKey: string;
+    source: SdkRuntimeModelCatalogSource;
+    fetchedAt?: string;
+  }>>({});
   const [steerWarnings, setSteerWarnings] = useState<Record<string, SteerWarning>>({});
   const [steeringSessionId, setSteeringSessionId] = useState<string | null>(null);
   const [userSkillOptions, setUserSkillOptions] = useState<UserSkillOption[]>([]);
@@ -327,7 +416,6 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     sendToExternalAgent,
     steerExternalAgent,
     reportStreamError,
-    activeCompaction,
   } = useAIChatStreaming({
     maxIterations,
     addMessageToSession,
@@ -395,9 +483,30 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     preferredTerminalId: focusedSessionId,
     visibleSessionIds: visibleHistorySessionIds,
   });
+  // Issue #4098 phase 2: this workspace's anchored chat — used by the panel
+  // view resolver before any positional fallback could apply.
+  const workspaceAnchorChatId = scopeType === 'workspace'
+    ? workspaces.find((workspace) => workspace.id === scopeTargetId)?.anchorChatId
+    : undefined;
+  // Implicit workspace auto-resume only considers exact workspace or member-
+  // terminal matches (rank >= 3) so a workspace never silently re-opens a chat
+  // bound to another workspace (e.g. after rebinding its last chat away and
+  // restarting). Other-workspace chats remain manually selectable in history.
+  const preferredHistorySessionId = useMemo(
+    () => getPreferredAutoResumeSessionId(
+      historySessions,
+      scopeType,
+      scopeTargetId,
+      scopeHostIds,
+      activeTerminalSessionIds,
+      workspaceMemberTerminalIds,
+      activeSessionIdMap,
+    ),
+    [historySessions, scopeType, scopeTargetId, scopeHostIds, activeTerminalSessionIds, workspaceMemberTerminalIds, activeSessionIdMap],
+  );
   const normalizedPanelView = useMemo<AIPanelView>(
-    () => resolveDisplayedPanelView(explicitPanelView, currentDraft != null, historySessions, persistedSessionId, scopeType),
-    [explicitPanelView, currentDraft, historySessions, persistedSessionId, scopeType],
+    () => resolveDisplayedPanelView(explicitPanelView, currentDraft != null, historySessions, persistedSessionId, scopeType, workspaceAnchorChatId, preferredHistorySessionId),
+    [explicitPanelView, currentDraft, historySessions, persistedSessionId, scopeType, workspaceAnchorChatId, preferredHistorySessionId],
   );
   const activeSession = useMemo(
     () => resolveDisplayedSession(normalizedPanelView, historySessions),
@@ -407,7 +516,6 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const isStreaming = activeSessionId ? streamingSessionIds.has(activeSessionId) : false;
   const isSteering = activeSessionId != null && steeringSessionId === activeSessionId;
   const currentAgentId = activeSession?.agentId ?? currentDraft?.agentId ?? defaultAgentId;
-  const observedContextUsage = useAgentContextUsage(activeSessionId);
   const inputValue = pendingComposerTextRef.current ?? currentDraft?.text ?? '';
   const files = currentDraft?.attachments ?? [];
   const panelViewRef = useRef(normalizedPanelView);
@@ -446,6 +554,155 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   const activeSessionRef = useRef(activeSession);
   activeSessionRef.current = activeSession;
 
+  /** Rename a chat (slash command + history drawer affordance). Panel action: nothing is sent to the agent. */
+  const handleRenameSession = useCallback((sessionId: string, rawTitle: string) => {
+    const title = rawTitle.trim();
+    if (!title) {
+      toast.warning(t('ai.chat.renameUsage'));
+      return;
+    }
+    if (!sessionId) {
+      toast.warning(t('ai.chat.renameNoActive'));
+      return;
+    }
+    updateSessionTitle(sessionId, title);
+    toast.success(t('ai.chat.renameDone').replace('{title}', title));
+  }, [t, updateSessionTitle]);
+
+  const handleRenameSlashCommand = useCallback((title: string) => {
+    handleRenameSession(activeSessionRef.current?.id ?? null, title);
+  }, [handleRenameSession]);
+
+  // Defined before the /rebind command handler, which must await turn
+  // termination before rewriting a chat's scope.
+  const stopStreamingForSession = useCallback(async (sessionId: string) => {
+    const controller = abortControllersRef.current.get(sessionId);
+    setStreamingForScope(sessionId, false);
+    updateLastMessage(sessionId, (msg) => ({
+      ...msg,
+      statusText: '',
+      executionStatus: msg.executionStatus === 'running' ? 'cancelled' : msg.executionStatus,
+    }));
+    await stopAgentTurn({
+      chatSessionId: sessionId,
+      abortController: controller,
+      bridge: getNetcattyBridge(),
+      reason: 'user',
+    });
+    await getAgentRuntime().waitForActiveTurn(sessionId);
+    if (controller && abortControllersRef.current.get(sessionId) === controller) {
+      abortControllersRef.current.delete(sessionId);
+    }
+  }, [setStreamingForScope, updateLastMessage, abortControllersRef]);
+
+  const handleListChats = useCallback(() => {
+    // Prefer the app-wide live target set so chats bound to other still-open
+    // terminals are not mislabelled dangling / offered for /rebind.
+    const liveTerminalIds = liveScopeTargetIds
+      ?? (scopeType === 'workspace' && workspaceMemberTerminalIds
+        ? workspaceMemberTerminalIds
+        : new Set(scopeTargetId ? [scopeTargetId] : []));
+    // Dangling chats no longer match any live scope (rank 0), so they must be
+    // appended explicitly for the listing — that is where they become visible
+    // and rebindable again (issue #4015 R2).
+    const listedSessionIds = new Set(historySessions.map((session) => session.id));
+    const danglingSessions = sessions.filter((session) => session.scopeDangling && !listedSessionIds.has(session.id));
+    const entries = buildAiChatsListingEntries({
+      sessions: [...historySessions, ...danglingSessions],
+      activeSessionId,
+      externalAgents,
+      workspaces,
+      liveTerminalIds,
+      currentScopeLabel: scopeLabel,
+      scopeTargetId,
+      t,
+    });
+    lastChatsListingRef.current = entries;
+    setPanelCommandNote(formatAiChatsListingNote(entries, t));
+  }, [activeSessionId, externalAgents, historySessions, liveScopeTargetIds, scopeLabel, scopeTargetId, scopeType, sessions, t, workspaces, workspaceMemberTerminalIds]);
+
+  // `/rebind <n>`: rebind the nth dangling chat from the last /chats listing
+  // to this panel's current scope. Panel action — no agent round-trip.
+  const handleRebindChat = useCallback(async (arg: string) => {
+    if (!scopeTargetId) {
+      toast.warning(t('ai.chat.rebindUnavailable'));
+      return;
+    }
+    const target = resolveRebindTargetFromArg(arg, lastChatsListingRef.current);
+    if (!target) {
+      toast.warning(t('ai.chat.rebindUsage'));
+      return;
+    }
+    const session = sessions.find((item) => item.id === target.sessionId);
+    const liveTargets = new Set(liveScopeTargetIds ?? workspaceMemberTerminalIds ?? []);
+    for (const workspace of workspaces) liveTargets.add(workspace.id);
+    liveTargets.add(scopeTargetId);
+    if (canRebindChat(session, liveTargets) && (scopeType === 'terminal' || scopeType === 'workspace')) {
+      // Same race as the manager rebind: stop any in-flight turn first so the
+      // scope rewrite never happens under a live stream.
+      await stopActiveTurnBeforeScopeRebind(target.sessionId, {
+        abortControllersRef,
+        streamingSessionIds,
+        stopStreamingForSession,
+      });
+      rebindSessionScope?.(target.sessionId, { type: scopeType, targetId: scopeTargetId, hostIds: scopeHostIds });
+      syncWorkspaceAnchorsForScopeRebind(
+        target.sessionId,
+        { type: scopeType, targetId: scopeTargetId },
+        workspaces,
+        onSetWorkspaceAnchorChat,
+      );
+      toast.success(t('ai.chat.rebindDone').replace('{title}', target.title));
+    } else {
+      toast.warning(t('ai.chat.rebindUsage'));
+    }
+    // Do not rebuild /chats from this render's stale sessions (still dangling).
+    // Drop the resolved entry from the stored listing so a repeat /rebind <n>
+    // cannot target it; the next explicit /chats refreshes from live state.
+    const remaining = lastChatsListingRef.current.filter(
+      (entry) => entry.sessionId !== target.sessionId,
+    );
+    let danglingCounter = 0;
+    for (const entry of remaining) {
+      if (!entry.isDangling) {
+        entry.rebindNumber = undefined;
+        continue;
+      }
+      danglingCounter += 1;
+      entry.rebindNumber = danglingCounter;
+    }
+    lastChatsListingRef.current = remaining;
+    setPanelCommandNote(formatAiChatsListingNote(remaining, t));
+  }, [abortControllersRef, liveScopeTargetIds, onSetWorkspaceAnchorChat, rebindSessionScope, scopeHostIds, scopeTargetId, scopeType, sessions, stopStreamingForSession, streamingSessionIds, t, workspaces, workspaceMemberTerminalIds]);
+
+  // Manual durability actions (history drawer header). Export writes the
+  // whole store to a user-chosen JSON file; import merges by id.
+  const handleExportSessions = useCallback(() => {
+    void exportSessionsBackup?.().then((filePath) => {
+      if (filePath == null) {
+        toast.warning(t('ai.chat.exportUnavailable'));
+        return;
+      }
+      toast.success(
+        filePath
+          ? t('ai.chat.exportDone').replace('{path}', filePath)
+          : t('ai.chat.exportDoneNoPath'),
+      );
+    });
+  }, [exportSessionsBackup, t]);
+
+  const handleImportSessions = useCallback((mode?: import('../application/state/aiSessionsBackup').AiSessionsImportMode) => {
+    void importSessionsBackup?.(mode).then((result) => {
+      if (!result) return;
+      if (Object.values(result).every(count => count === 0)) {
+        toast.warning(t('ai.chat.importNone'));
+        return;
+      }
+      toast.success(t('ai.chat.importSummary', result));
+    }).catch(() => toast.error(t('ai.chat.importFailed')));
+  }, [importSessionsBackup, t]);
+
+
   const defaultTargetSession = useMemo<DefaultTargetSessionHint | undefined>(() => {
     const connectedSessions = terminalSessions.filter((session) => session.connected !== false);
 
@@ -479,6 +736,21 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     }, { initialDelayMs: 250 });
   }, [isVisible, terminalSessions, activeSessionId]);
 
+  // Workspace maintenance can retarget an inherited chat earlier in this same
+  // passive-effect flush. Before clearing a selection, recheck its membership
+  // against the synchronous snapshot instead of this render's old history.
+  const isSessionVisibleInCurrentScope = useCallback((sessionId: string) => (
+    getScopedHistorySessions(
+      latestAISessionsSnapshot ?? sessions,
+      scopeType,
+      scopeTargetId,
+      scopeHostIds,
+      activeTerminalSessionIds,
+      workspaceMemberTerminalIds,
+      latestAIActiveSessionMapSnapshot ?? activeSessionIdMap,
+    ).some((session) => session.id === sessionId)
+  ), [sessions, scopeType, scopeTargetId, scopeHostIds, activeTerminalSessionIds, workspaceMemberTerminalIds, activeSessionIdMap]);
+
   useEffect(() => {
     if (!isVisible) return;
     // Predicate must match normalizePanelView's list (scoped history), not the
@@ -486,15 +758,22 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     if (!shouldForceDraftViewSync(
       explicitPanelView,
       normalizedPanelView,
-      (sessionId) => historySessions.some((session) => session.id === sessionId),
+      isSessionVisibleInCurrentScope,
     )) {
       return;
     }
     showDraftView(scopeKey);
-  }, [isVisible, normalizedPanelView, explicitPanelView, scopeKey, historySessions, showDraftView]);
+  }, [isVisible, normalizedPanelView, explicitPanelView, scopeKey, isSessionVisibleInCurrentScope, showDraftView]);
 
   useEffect(() => {
     if (!activeSession) return;
+
+    // Issue #4098 phase 2: a chat becoming active in the workspace scope pins
+    // the workspace's anchorChatId so member loss / restart resolve by id,
+    // never by position.
+    if (scopeType === 'workspace' && scopeTargetId && isVisible) {
+      onSetWorkspaceAnchorChat?.(scopeTargetId, activeSession.id);
+    }
 
     if (isVisible && activeSessionIdMap[scopeKey] !== activeSession.id) {
       setActiveSessionId(activeSession.id);
@@ -503,18 +782,24 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     activeSession,
     activeSessionIdMap,
     scopeKey,
+    scopeType,
+    scopeTargetId,
     isVisible,
+    onSetWorkspaceAnchorChat,
     setActiveSessionId,
   ]);
 
   useEffect(() => {
     if (!isVisible) return;
     if (normalizedPanelView.mode !== 'draft') return;
-    // Keep ownership while an explicit session is still displayable in this
-    // scope (normalize has not demoted it). Out-of-scope / missing ids clear.
+    // Keep a selection that maintenance just made displayable, but always
+    // honor an explicit New Chat draft. Out-of-scope / missing ids still clear.
+    const selectedSessionId = explicitPanelView?.mode === 'session'
+      ? explicitPanelView.sessionId : persistedSessionId;
     if (
-      explicitPanelView?.mode === 'session'
-      && historySessions.some((session) => session.id === explicitPanelView.sessionId)
+      explicitPanelView?.mode !== 'draft'
+      && selectedSessionId
+      && isSessionVisibleInCurrentScope(selectedSessionId)
     ) {
       return;
     }
@@ -524,7 +809,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     isVisible,
     normalizedPanelView.mode,
     explicitPanelView,
-    historySessions,
+    isSessionVisibleInCurrentScope,
     persistedSessionId,
     setActiveSessionId,
   ]);
@@ -548,11 +833,19 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     showSessionView(scopeKey, sessionId);
   }, [scopeKey, showSessionView]);
 
+  const [composerValueRevision, setComposerValueRevision] = useState(0);
+
   const discardPendingComposerText = useCallback(() => {
     pendingComposerTextRef.current = null;
+    if (currentDraftRef.current) {
+      currentDraftRef.current = { ...currentDraftRef.current, text: '' };
+    }
+    setComposerValueRevision((rev) => rev + 1);
   }, []);
 
+  const draftGenerationRef = useRef(0);
   const clearScopeDraft = useCallback((options?: { keepPendingText?: boolean }) => {
+    draftGenerationRef.current += 1;
     if (!options?.keepPendingText) discardPendingComposerText();
     clearDraftForScope(scopeKey);
   }, [clearDraftForScope, discardPendingComposerText, scopeKey]);
@@ -590,12 +883,55 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
 
   const addFiles = useCallback(async (inputFiles: File[]) => {
     enterScopeDraftMode(currentAgentId, panelViewRef.current.mode === 'session');
-    await addDraftFiles(scopeKey, currentAgentId, inputFiles);
-  }, [addDraftFiles, currentAgentId, enterScopeDraftMode, scopeKey]);
+    const result = await addDraftFiles(scopeKey, currentAgentId, inputFiles);
+    if (result?.rejectedTooLarge.length) {
+      toast.warning(
+        t('ai.chat.attachmentTooLarge', {
+          limit: `${MAX_AI_CHAT_ATTACHMENT_BYTES / (1024 * 1024)} MB`,
+        }),
+      );
+    }
+  }, [addDraftFiles, currentAgentId, enterScopeDraftMode, scopeKey, t]);
 
   const removeFile = useCallback((fileId: string) => {
     removeDraftFile(scopeKey, currentAgentId, fileId);
   }, [removeDraftFile, scopeKey, currentAgentId]);
+
+  // External turns keep the tools from launch; changed settings cannot enable note reads mid-turn.
+  const canMentionNotes = currentAgentId === 'catty' || (toolIntegrationMode === 'mcp' && !isStreaming);
+  const validateNoteMentions = useCallback((attachments: UploadedFile[]) => {
+    if (!canMentionNotes && attachments.some(isVaultNoteAttachment)) {
+      toast.warning(t('ai.chat.mentionNoteUnavailable'));
+      return false;
+    }
+    if (!vaultNoteReferencesFit(attachments)) {
+      toast.warning(t('ai.chat.mentionNoteTooMany'));
+      return false;
+    }
+    return true;
+  }, [canMentionNotes, t]);
+
+  /** Mention Note: attach a Vault → Notes entry as inline context for the next send. */
+  const mentionNote = useCallback((note: VaultNote) => {
+    if (!canMentionNotes) return;
+    const upload = createVaultNoteAttachment({ id: note.id, title: note.title.trim() || t('ai.chat.untitledNote') });
+    if (!upload) {
+      toast.error(t('ai.chat.mentionNoteInvalid', {
+        title: String(note.title || '').trim() || t('ai.chat.untitledNote'),
+      }));
+      return;
+    }
+    const existing = currentDraftRef.current?.attachments ?? [];
+    if (!validateNoteMentions([...existing.filter((file) => file.vaultNoteId !== upload.vaultNoteId), upload])) return;
+    enterScopeDraftMode(currentAgentId, panelViewRef.current.mode === 'session');
+    updateDraft(scopeKey, currentAgentId, (current) => ({
+      ...current,
+      attachments: [
+        ...current.attachments.filter((file) => file.vaultNoteId !== upload.vaultNoteId),
+        upload,
+      ],
+    }));
+  }, [canMentionNotes, validateNoteMentions, updateDraft, currentAgentId, enterScopeDraftMode, scopeKey, t]);
 
   useEffect(() => {
     if (isVisible) return undefined;
@@ -727,26 +1063,16 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     [providers, activeProviderId],
   );
 
-  const cattyAgentProvider = useMemo(() => {
-    const overrideId = agentProviderMap['catty'];
-    if (overrideId) {
-      const p = providers.find((cfg) => cfg.id === overrideId);
-      if (p) return p;
-    }
-    return activeProvider;
-  }, [agentProviderMap, providers, activeProvider]);
-
-  const cattyAgentModelId = useMemo(() => {
-    const trim = (s: string | undefined | null): string => (s ?? '').trim();
-    const overrideId = agentProviderMap['catty'];
-    const overrideProvider = overrideId
-      ? providers.find((cfg) => cfg.id === overrideId)
-      : undefined;
-    if (overrideProvider) {
-      return trim(agentModelMap['catty']) || trim(overrideProvider.defaultModel);
-    }
-    return trim(cattyAgentProvider?.defaultModel) || trim(activeModelId);
-  }, [agentModelMap, agentProviderMap, providers, cattyAgentProvider, activeModelId]);
+  const { provider: cattyAgentProvider, modelId: cattyAgentModelId } = useMemo(
+    () => resolveCattyEffectiveModel({
+      providers,
+      activeProviderId,
+      activeModelId,
+      agentProviderMap,
+      agentModelMap,
+    }),
+    [providers, activeProviderId, activeModelId, agentProviderMap, agentModelMap],
+  );
 
   const effectiveActiveProvider = currentAgentId === 'catty' ? cattyAgentProvider : activeProvider;
   const effectiveActiveModelId = currentAgentId === 'catty' ? cattyAgentModelId : activeModelId;
@@ -756,9 +1082,15 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     [currentAgentId, providers],
   );
 
+  const activeCompaction = useAgentCompactionUi(activeSessionId);
+
   // Hide the ring until a real context_snapshot arrives. A synthetic 0% fallback
   // misleads users when reopening long sessions (looks empty until the next turn).
-  const contextUsage = currentAgentId === 'catty' ? observedContextUsage : null;
+  const contextUsage = useAgentContextUsage(
+    currentAgentId === 'catty' ? activeSessionId : null,
+    cattyAgentProvider,
+    cattyAgentModelId,
+  );
 
   // Catty-only manual compact. External agents own their own compaction.
   // No minimum message count: short sessions may still run /compact (even if
@@ -769,13 +1101,88 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     && Boolean(effectiveActiveProvider)
     && Boolean(effectiveActiveModelId.trim());
 
+  // Undo last turn: offered only at a safe boundary (never inside a compacted
+  // prefix, never between an assistant tool call and its result).
+  const canUndoLastTurn = useMemo(() => Boolean(
+    activeSession
+    && !isStreaming
+    && resolveUndoLastTurnBoundary(
+      activeSession.messages,
+      activeSession.contextCompaction?.compactedMessageCount ?? 0,
+    ) != null,
+  ), [activeSession, isStreaming]);
+
+  const undoInFlightRef = useRef(false);
+  const handleUndoLastTurn = useCallback(async () => {
+    const sessionId = activeSessionRef.current?.id;
+    if (!sessionId || !undoLastTurnInSession) return;
+    if (isStreaming || isAIChatSessionStreaming(sessionId)) return;
+    // Serialize: while a branch is still being created, `canUndoLastTurn` stays stale, so a quick second
+    // click must not start a parallel undo of the same session — that would
+    // publish duplicate branches and restore the same prompt twice.
+    if (undoInFlightRef.current) return;
+    undoInFlightRef.current = true;
+    setIsUndoingLastTurn(true);
+    try {
+      const result = await undoLastTurnInSession(sessionId, {
+        type: scopeType,
+        targetId: scopeTargetId,
+      });
+      if (!result) return;
+
+      ensureScopeDraft(currentAgentId);
+      // Text typed since the last flush lives only in the live composer buffer
+      // (pendingComposerTextRef/currentDraftRef), not in the persisted draft;
+      // merge from the live buffer so it is not lost, then drop the pending
+      // buffer so the later flushDraftText() cannot overwrite the merged text.
+      const liveDraft = currentDraftRef.current;
+      updateScopeDraft(currentAgentId, (draft) => {
+        const liveText = liveDraft?.text ?? draft.text;
+        const liveSkillSlugs = liveDraft?.selectedUserSkillSlugs ?? draft.selectedUserSkillSlugs;
+        return {
+          ...draft,
+          // Keep anything the user is still typing; the undone prompt goes first.
+          text: liveText.trim()
+            ? `${result.restored.text}\n\n${liveText}`
+            : result.restored.text,
+          attachments: [
+            ...result.restored.attachments,
+            ...(liveDraft?.attachments ?? draft.attachments),
+          ],
+          // The undone turn was selected with these pills; keep any pills the
+          // user picked since the send on top of them.
+          selectedUserSkillSlugs: [
+            ...result.restored.selectedUserSkillSlugs,
+            ...liveSkillSlugs.filter((slug) => !result.restored.selectedUserSkillSlugs.includes(slug)),
+          ],
+        };
+      });
+      discardPendingComposerText();
+      showScopeSessionView(result.sessionId);
+      // Tool side effects live outside the conversation and cannot be rolled back.
+      toast.info(t('ai.chat.undoLastTurnNotice'));
+    } finally {
+      undoInFlightRef.current = false;
+      setIsUndoingLastTurn(false);
+    }
+  }, [
+    discardPendingComposerText,
+    ensureScopeDraft,
+    isStreaming,
+    showScopeSessionView,
+    t,
+    undoLastTurnInSession,
+    updateScopeDraft,
+    currentAgentId,
+    scopeType,
+    scopeTargetId,
+  ]);
+
   const providersRef = useRef(providers);
   providersRef.current = providers;
 
-  const handleAgentProviderModelSelect = useCallback(
+  const handleModelContextWindow = useCallback(
     (providerId: string, modelId: string, contextWindow?: number) => {
-      setAgentProvider(currentAgentId, providerId);
-      setAgentModel(currentAgentId, modelId);
       const sanitized = sanitizeContextWindow(contextWindow);
       if (!updateProvider || sanitized == null) return;
       const provider = providersRef.current.find((item) => item.id === providerId);
@@ -788,7 +1195,21 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         },
       });
     },
-    [currentAgentId, setAgentProvider, setAgentModel, updateProvider],
+    [updateProvider],
+  );
+
+  useActiveRelayContextWindow(
+    isVisible && currentAgentId === 'catty' && updateProvider ? cattyAgentProvider : undefined,
+    cattyAgentModelId, handleModelContextWindow,
+  );
+
+  const handleAgentProviderModelSelect = useCallback(
+    (providerId: string, modelId: string, contextWindow?: number) => {
+      setAgentProvider(currentAgentId, providerId);
+      setAgentModel(currentAgentId, modelId);
+      handleModelContextWindow(providerId, modelId, contextWindow);
+    },
+    [currentAgentId, setAgentProvider, setAgentModel, handleModelContextWindow],
   );
 
   const providerDisplayName = effectiveActiveProvider?.name ?? '';
@@ -803,38 +1224,33 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     [currentAgentConfig],
   );
 
-  const [codexConfigModel, setCodexConfigModel] = useState<string | null>(null);
-  const [codexCustomConfigResolved, setCodexCustomConfigResolved] = useState(false);
-  useEffect(() => {
-    if (!isVisible) return;
-    setCodexCustomConfigResolved(false);
-    if (!isCodexManagedAgent) {
-      setCodexConfigModel(null);
-      return;
-    }
-    const bridge = getNetcattyBridge();
-    if (!bridge?.aiCodexGetIntegration) return;
-    let cancelled = false;
-    void Promise.resolve(
-      bridge.aiCodexGetIntegration({ codexPath: getManualAgentCommand(currentAgentConfig) }) as Promise<CodexIntegrationStatus>,
-    ).then((info) => {
-      if (cancelled) return;
-      const hasCustom = info?.state === 'connected_custom_config';
-      setCodexConfigModel(info?.customConfig?.model ?? null);
-      setCodexCustomConfigResolved(hasCustom);
-    }).catch(() => {
-      if (!cancelled) {
-        setCodexConfigModel(null);
-        setCodexCustomConfigResolved(false);
-      }
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [isVisible, isCodexManagedAgent, currentAgentId, currentAgentConfig]);
+  const {
+    model: codexConfigModel,
+    loadModel: loadCodexConfigModel,
+    isPending: isCodexConfigModelPending,
+  } = useCodexConfigModel(
+    currentAgentConfig, isVisible,
+  );
 
   const agentModelMapRef = useRef(agentModelMap);
   agentModelMapRef.current = agentModelMap;
+
+  // Manual model ids typed in the composer picker are recorded in composer
+  // prefs (per agent scope). Re-render when they change so custom picks stay
+  // visible and accepted as stored selections (#3534).
+  const [composerCustomModelsVersion, setComposerCustomModelsVersion] = useState(0);
+  useEffect(() => subscribeComposerModelPrefs(() => {
+    setComposerCustomModelsVersion((version) => version + 1);
+  }), []);
+  const collectCustomModelIds = useCallback((agentId: string, presets: AgentModelPreset[]) => {
+    // Touch the version so pref writes recreate this callback and invalidate
+    // memos that read custom ids.
+    void composerCustomModelsVersion;
+    return resolveComposerCustomModelIds({
+      prefs: readComposerModelPrefs(agentId),
+      presets,
+    });
+  }, [composerCustomModelsVersion]);
 
   const buildExternalAgentRuntimeModelTarget = useCallback((agent: ExternalAgentConfig | undefined): SdkRuntimeModelTarget | null => {
     if (!agent) return null;
@@ -860,51 +1276,75 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   externalAgentsRef.current = externalAgents;
 
   const applySdkRuntimeModelCatalog = useCallback((
-    agentId: string,
+    target: SdkRuntimeModelTarget,
     catalog: SdkRuntimeModelCatalog,
     options: { adoptCurrentModel?: boolean } = {},
   ) => {
-    const agent = externalAgentsRef.current.find((item) => item.id === agentId);
-    const runtimePresets = mergeFallbackThinkingLevels(
+    const agent = externalAgentsRef.current.find((item) => item.id === target.agentId);
+    if (buildExternalAgentRuntimeModelTarget(agent)?.cacheKey !== target.cacheKey) return;
+    const agentId = target.agentId;
+    // Record the catalog provenance for the picker's status chip. An absent
+    // source (older main without the marker) displays as a live catalog.
+    setRuntimeModelCatalogMeta((prev) => ({
+      ...prev,
+      [agentId]: {
+        cacheKey: target.cacheKey,
+        source: catalog.source ?? 'live',
+        ...(catalog.fetchedAt ? { fetchedAt: catalog.fetchedAt } : {}),
+      },
+    }));
+    const catalogPresets = mergeFallbackThinkingLevels(
       normalizeSdkRuntimeModelPresets(catalog.models, catalog.currentModelId),
       getAgentModelPresets(agent?.command, getExternalAgentSdkBackend(agent)),
     );
-    const storedModelId = agentModelMapRef.current[agentId];
-    if (runtimePresets.length === 0) {
-      setRuntimeAgentModelPresets((prev) => {
-        if (!(agentId in prev)) return prev;
-        const { [agentId]: _removed, ...rest } = prev;
-        return rest;
-      });
-    } else {
-      setRuntimeAgentModelPresets((prev) => (
-        agentModelPresetsShallowEqual(prev[agentId], runtimePresets)
-          ? prev
-          : { ...prev, [agentId]: runtimePresets }
-      ));
-    }
+    const runtimePresets = retainStoredModelPresetForCatalog(
+      catalogPresets,
+      appendComposerCustomModelPresets(
+        catalogPresets,
+        collectCustomModelIds(agentId, catalogPresets),
+      ),
+      agentModelMapRef.current[agentId],
+      agent,
+      Boolean(catalog.warning),
+    );
+    setRuntimeAgentModelPresets((prev) => (
+      prev[agentId]?.cacheKey === target.cacheKey
+        && prev[agentId].catalogUnavailable === Boolean(catalog.warning)
+        && agentModelPresetsShallowEqual(prev[agentId].models, catalogPresets)
+        ? prev
+        : { ...prev, [agentId]: { cacheKey: target.cacheKey, models: catalogPresets, catalogUnavailable: Boolean(catalog.warning) } }
+    ));
+    // Another path (e.g. send preflight or picker open) applied the catalog
+    // before the deferred idle callback scheduled in the visibility effect:
+    // clear its stale pending flag so the composer stops claiming models are loading.
+    setRuntimeModelLoading((prev) => {
+      if (!prev[agentId] || prev[agentId].cacheKey !== target.cacheKey) return prev;
+      const { [agentId]: _removed, ...rest } = prev;
+      return rest;
+    });
 
     const normalizedStoredModelId = normalizeStoredAgentModelSelection(
-      storedModelId,
+      agentModelMapRef.current[agentId],
       runtimePresets,
     );
-    if (normalizedStoredModelId && normalizedStoredModelId !== storedModelId) {
+    if (normalizedStoredModelId && normalizedStoredModelId !== agentModelMapRef.current[agentId]) {
       setAgentModel(agentId, normalizedStoredModelId);
       return;
     }
 
+    const defaultModelId = resolveSdkRuntimeCatalogDefaultModelId(catalog, agent);
     if (
       options.adoptCurrentModel
-      && catalog.currentModelId
-      && shouldAdoptSdkCurrentModel(catalog.currentModelId, storedModelId, runtimePresets)
+      && defaultModelId
+      && shouldAdoptSdkCurrentModel(defaultModelId, agentModelMapRef.current[agentId], runtimePresets, agent)
     ) {
-      setAgentModel(agentId, catalog.currentModelId);
+      setAgentModel(agentId, defaultModelId);
     }
-  }, [setAgentModel]);
+  }, [setAgentModel, buildExternalAgentRuntimeModelTarget, collectCustomModelIds]);
 
   const loadSdkRuntimeModelCatalog = useCallback((
     target: SdkRuntimeModelTarget,
-    options: { force?: boolean; logErrors?: boolean } = {},
+    options: { force?: boolean; recheck?: boolean; logErrors?: boolean } = {},
   ): Promise<SdkRuntimeModelCatalog | null> => {
     const bridge = getNetcattyBridge();
     if (!bridge?.aiSdkAgentListModels) return Promise.resolve(null);
@@ -920,39 +1360,66 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
           target.agentEnv,
           target.agentCommand,
           target.codexRuntime,
+          // Manual refresh (retry banner / picker button) must bypass the
+          // main-side LKG-first policy and go live.
+          options.force === true,
         );
         if (!result?.ok || !Array.isArray(result.models)) {
           throw new Error(result?.error || 'Failed to load SDK agent models');
         }
         setRuntimeModelWarnings((current) => {
+          const agent = externalAgentsRef.current.find((item) => item.id === target.agentId);
+          if (buildExternalAgentRuntimeModelTarget(agent)?.cacheKey !== target.cacheKey) return current;
           const next = { ...current };
-          if (result.warning && target.codexRuntime === 'app-server') {
-            next[target.agentId] = t('ai.codex.appServer.modelCatalogWarning');
-            console.warn('[AIChatSidePanel] Codex App Server model catalog unavailable:', result.warning);
+          if (result.warning) {
+            next[target.agentId] = {
+              cacheKey: target.cacheKey,
+              message: t('ai.chat.modelCatalogWarning'),
+            };
+            console.warn('[AIChatSidePanel] SDK model catalog unavailable:', result.warning);
           } else {
             delete next[target.agentId];
           }
           return next;
         });
-        return {
-          currentModelId: result.currentModelId ?? null,
-          models: result.models,
-        };
+        return toSdkRuntimeModelCatalog(result);
       },
-      { force: options.force },
-    ).catch((err) => {
-      if (target.codexRuntime === 'app-server') {
-        setRuntimeModelWarnings((current) => ({
-          ...current,
-          [target.agentId]: t('ai.codex.appServer.modelCatalogWarning'),
-        }));
+      { force: options.force || options.recheck },
+    ).then((catalog) => {
+      // A refresh that joined another panel's in-flight load never ran the
+      // loader above, so sync this panel's banner from the shared result.
+      setRuntimeModelWarnings((current) => {
+        const agent = externalAgentsRef.current.find((item) => item.id === target.agentId);
+        if (buildExternalAgentRuntimeModelTarget(agent)?.cacheKey !== target.cacheKey) return current;
+        return reconcileRuntimeModelWarning(
+          current,
+          target.agentId,
+          target.cacheKey,
+          Boolean(catalog.warning),
+          t('ai.chat.modelCatalogWarning'),
+        );
+      });
+      // A clean catalog re-arms a banner the user previously dismissed, so a
+      // later failure for the same config is visible again.
+      if (catalog && !catalog.warning) {
+        rearmModelCatalogWarning(target.cacheKey);
       }
+      return catalog;
+    }).catch((err) => {
+      setRuntimeModelWarnings((current) => {
+        const agent = externalAgentsRef.current.find((item) => item.id === target.agentId);
+        if (buildExternalAgentRuntimeModelTarget(agent)?.cacheKey !== target.cacheKey) return current;
+        return {
+          ...current,
+          [target.agentId]: { cacheKey: target.cacheKey, message: t('ai.chat.modelCatalogWarning') },
+        };
+      });
       if (options.logErrors !== false) {
         console.warn('[AIChatSidePanel] Failed to load SDK agent models:', err);
       }
       return null;
     });
-  }, [t]);
+  }, [t, buildExternalAgentRuntimeModelTarget, rearmModelCatalogWarning]);
 
   useEffect(() => {
     if (!isVisible) return;
@@ -964,7 +1431,20 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
 
     const cached = sdkRuntimeModelCache.read(target.cacheKey);
     if (cached) {
-      applySdkRuntimeModelCatalog(target.agentId, cached);
+      applySdkRuntimeModelCatalog(target, cached);
+      // The cache stores warned (last-known-good) responses too: sync the
+      // banner so another panel or a remount within the TTL does not present
+      // degraded models as live.
+      setRuntimeModelWarnings((current) => reconcileRuntimeModelWarning(
+        current,
+        target.agentId,
+        target.cacheKey,
+        Boolean(cached.warning),
+        t('ai.chat.modelCatalogWarning'),
+      ));
+      if (!cached.warning) {
+        rearmModelCatalogWarning(target.cacheKey);
+      }
     }
 
     // Respect renderer TTL / in-flight coalescing for all SDK agents including
@@ -972,17 +1452,71 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     // even when the user never selected OpenCode (#2184). Manual refresh still
     // passes force via the model selector path. Defer the network refresh so
     // expand → first type does not wait on CLI model listing.
+    const clearRuntimeModelLoading = () => {
+      setRuntimeModelLoading((prev) => {
+        if (!prev[target.agentId] || prev[target.agentId].cacheKey !== target.cacheKey) return prev;
+        const { [target.agentId]: _removed, ...rest } = prev;
+        return rest;
+      });
+    };
     let cancelled = false;
+    let idleFired = false;
+    let loadSettled = false;
+    if (!cached) {
+      // Hydrate persisted choices during the idle delay, including stale
+      // catalogs. This request never starts a runtime query. Only show the
+      // loading indicator when no persisted models exist yet (#3584).
+      void getNetcattyBridge()?.aiSdkAgentListModels?.(
+        target.sdkBackend, undefined, undefined, `models_${target.agentId}`,
+        target.agentEnv, target.agentCommand, target.codexRuntime, false, true,
+      ).then((result) => {
+        if (cancelled || sdkRuntimeModelCache.read(target.cacheKey)) return;
+        if (result?.ok && result.models?.length) {
+          setRuntimeModelWarnings((current) => {
+            const agent = externalAgentsRef.current.find((item) => item.id === target.agentId);
+            if (buildExternalAgentRuntimeModelTarget(agent)?.cacheKey !== target.cacheKey) return current;
+            return reconcileRuntimeModelWarning(
+              current,
+              target.agentId,
+              target.cacheKey,
+              Boolean(result.warning),
+              t('ai.chat.modelCatalogWarning'),
+            );
+          });
+          applySdkRuntimeModelCatalog(target, toSdkRuntimeModelCatalog({
+            ...result, models: result.models,
+          }));
+          return;
+        }
+        if (!loadSettled) {
+          setRuntimeModelLoading((prev) => (
+            prev[target.agentId]?.cacheKey === target.cacheKey ? prev : { ...prev, [target.agentId]: { cacheKey: target.cacheKey } }
+          ));
+        }
+      }).catch((err) => {
+        console.debug('[AIChatSidePanel] Failed to read cached agent models:', err);
+        if (!cancelled && !loadSettled && !sdkRuntimeModelCache.read(target.cacheKey)) {
+          setRuntimeModelLoading((prev) => (
+            prev[target.agentId]?.cacheKey === target.cacheKey ? prev : { ...prev, [target.agentId]: { cacheKey: target.cacheKey } }
+          ));
+        }
+      });
+    }
     const cancelIdle = scheduleWhenAiComposerIdle(() => {
+      idleFired = true;
       void loadSdkRuntimeModelCatalog(target).then((catalog) => {
         if (cancelled || !catalog) return;
-        applySdkRuntimeModelCatalog(target.agentId, catalog, { adoptCurrentModel: true });
+        applySdkRuntimeModelCatalog(target, catalog, { adoptCurrentModel: true });
+      }).finally(() => {
+        loadSettled = true;
+        clearRuntimeModelLoading();
       });
     });
 
     return () => {
       cancelled = true;
       cancelIdle();
+      if (!idleFired) clearRuntimeModelLoading();
     };
   }, [
     isVisible,
@@ -991,38 +1525,95 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     buildExternalAgentRuntimeModelTarget,
     loadSdkRuntimeModelCatalog,
     applySdkRuntimeModelCatalog,
+    rearmModelCatalogWarning,
+    t,
   ]);
+
+  // Uniform status chip inputs: when a runtime catalog is active for the
+  // current agent its recorded provenance wins; otherwise the composer is
+  // showing build-time presets (the renderer-side preset fallback derives
+  // 'presets' here). While a load is pending the picker replaces the chip
+  // with the spinner row.
+  const modelCatalogSource = useMemo((): SdkRuntimeModelCatalogSource | undefined => {
+    // A config-locked Codex picker shows only that configured model, not the
+    // discovered catalog whose provenance is tracked below.
+    if (isCodexManagedAgent && codexConfigModel) return undefined;
+    const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
+    const meta = runtimeModelCatalogMeta[currentAgentId];
+    const runtimeEntry = runtimeAgentModelPresets[currentAgentId];
+    if (meta && target && meta.cacheKey === target.cacheKey
+      && runtimeEntry?.cacheKey === target.cacheKey && runtimeEntry.models.length > 0) {
+      return meta.source;
+    }
+    return 'presets';
+  }, [currentAgentConfig, currentAgentId, runtimeModelCatalogMeta, runtimeAgentModelPresets, buildExternalAgentRuntimeModelTarget, isCodexManagedAgent, codexConfigModel]);
+  const modelCatalogFetchedAt = useMemo((): string | undefined => {
+    const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
+    const meta = runtimeModelCatalogMeta[currentAgentId];
+    if (meta && target && meta.cacheKey === target.cacheKey) return meta.fetchedAt;
+    return undefined;
+  }, [currentAgentConfig, currentAgentId, runtimeModelCatalogMeta, buildExternalAgentRuntimeModelTarget]);
 
   const isCodexAppServer = isCodexManagedAgent && currentAgentConfig?.codexRuntime === 'app-server';
   const canSteerCurrentTurn = Boolean(activeSessionId && isStreaming && isCodexAppServer);
-  const hasCodexCustomConfig = codexCustomConfigResolved && isCodexManagedAgent && !isCodexAppServer;
+  const hasCodexCustomConfig = Boolean(codexConfigModel) && isCodexManagedAgent;
+  // `codexConfigModel` is null both while the config probe is pending and when
+  // the managed Codex config has no locked model. Keep the manual-entry action
+  // hidden until the probe resolves so a pick made in the interim can't be
+  // silently overridden by the config model on send (#3535).
+  const allowCustomModelEntry = !isCodexManagedAgent
+    || (!isCodexConfigModelPending && !hasCodexCustomConfig);
 
   const agentModelPresets = useMemo(() => {
-    const runtimePresets = runtimeAgentModelPresets[currentAgentId];
-    if (hasCodexCustomConfig) {
-      if (runtimePresets) {
-        return runtimePresets;
-      }
-      if (codexConfigModel) {
-        return [{ id: codexConfigModel, name: codexConfigModel }];
-      }
-      return [];
+    const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
+    const runtimeEntry = runtimeAgentModelPresets[currentAgentId];
+    const runtimePresets = runtimeEntry && target && runtimeEntry.cacheKey === target.cacheKey
+      ? runtimeEntry.models
+      : undefined;
+    if (hasCodexCustomConfig && codexConfigModel) {
+      return [{ id: codexConfigModel, name: codexConfigModel }];
     }
-    if (runtimePresets) return runtimePresets;
+    if (runtimePresets?.length) {
+      return appendRetainedStoredModelPreset(
+        appendComposerCustomModelPresets(
+          runtimePresets,
+          collectCustomModelIds(currentAgentId, runtimePresets),
+        ),
+        agentModelMap[currentAgentId],
+        currentAgentConfig,
+        Boolean(runtimeEntry?.catalogUnavailable),
+      );
+    }
     const presets = getAgentModelPresets(
       currentAgentConfig?.command,
       getExternalAgentSdkBackend(currentAgentConfig),
     );
     // BYO Codex CLI: hide GPT-5.6 when CLI < 0.144.0 (stored probe or discovery).
     const cliVersion = resolveAgentCliVersion(currentAgentConfig, discoveredAgents);
-    return filterAgentModelPresetsForCliVersion(presets, cliVersion);
+    const filteredPresets = filterAgentModelPresetsForCliVersion(presets, cliVersion);
+    // Manual model ids typed in the composer (#3534) stay selectable even when
+    // the CLI catalog does not list them yet.
+    return appendRetainedStoredModelPreset(
+      appendComposerCustomModelPresets(
+        filteredPresets,
+        collectCustomModelIds(currentAgentId, filteredPresets),
+      ),
+      agentModelMap[currentAgentId],
+      currentAgentConfig,
+      // Until the initial catalog settles, show the choice a failed
+      // preflight would actually send instead of flashing Auto.
+      !runtimeEntry || !target || runtimeEntry.cacheKey !== target.cacheKey || runtimeEntry.catalogUnavailable,
+    );
   }, [
     currentAgentConfig,
     currentAgentId,
     runtimeAgentModelPresets,
+    agentModelMap,
+    buildExternalAgentRuntimeModelTarget,
     hasCodexCustomConfig,
     codexConfigModel,
     discoveredAgents,
+    collectCustomModelIds,
   ]);
 
   const selectedAgentModel = useMemo(() => {
@@ -1045,13 +1636,58 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
 
   const inputAgentId = activeSession?.agentId ?? currentDraft?.agentId ?? currentAgentId;
   const canSendCurrentAgent = useMemo(
-    () => !isSending && canSendWithAgent(inputAgentId, externalAgents),
-    [inputAgentId, externalAgents, isSending],
+    () => !isSending && !isUndoingLastTurn && canSendWithAgent(inputAgentId, externalAgents),
+    [inputAgentId, externalAgents, isSending, isUndoingLastTurn],
   );
 
   const handleAgentModelSelect = useCallback((modelId: string) => {
     setAgentModel(currentAgentId, modelId);
   }, [currentAgentId, setAgentModel]);
+
+  const handleOpenSdkModelPicker = useCallback(() => {
+    if (hasCodexCustomConfig) return;
+    const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
+    if (!target) return;
+    // Check freshness in the main process even if the renderer cache is warm.
+    // Keep the existing choices usable while a stale catalog revalidates.
+    void loadSdkRuntimeModelCatalog(target, { recheck: true }).then((catalog) => {
+      if (catalog) applySdkRuntimeModelCatalog(target, catalog, { adoptCurrentModel: true });
+    });
+  }, [hasCodexCustomConfig, currentAgentConfig, buildExternalAgentRuntimeModelTarget,
+    loadSdkRuntimeModelCatalog, applySdkRuntimeModelCatalog]);
+
+  // Retry a failed SDK runtime model catalog load (composer warning banner).
+  // Failures are never cached, so a forced refresh re-queries the CLI/daemon.
+  const handleRetrySdkModelCatalog = useCallback(() => {
+    const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
+    if (!target) return;
+    setRuntimeModelLoading((prev) => (
+      prev[target.agentId]?.cacheKey === target.cacheKey ? prev : { ...prev, [target.agentId]: { cacheKey: target.cacheKey } }
+    ));
+    void loadSdkRuntimeModelCatalog(target, { force: true }).then((catalog) => {
+      if (!catalog) return;
+      applySdkRuntimeModelCatalog(target, catalog, { adoptCurrentModel: true });
+    }).finally(() => {
+      setRuntimeModelLoading((prev) => {
+        if (!prev[target.agentId] || prev[target.agentId].cacheKey !== target.cacheKey) return prev;
+        const { [target.agentId]: _removed, ...rest } = prev;
+        return rest;
+      });
+    });
+  }, [
+    currentAgentConfig,
+    buildExternalAgentRuntimeModelTarget,
+    loadSdkRuntimeModelCatalog,
+    applySdkRuntimeModelCatalog,
+  ]);
+
+  // Hide the composer warning banner for this config until a clean catalog
+  // re-arms it. The underlying warning stays active so the model picker keeps
+  // its manual refresh action.
+  const handleDismissModelCatalogWarning = useCallback(() => {
+    const target = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
+    dismissModelCatalogWarning(target?.cacheKey);
+  }, [currentAgentConfig, buildExternalAgentRuntimeModelTarget, dismissModelCatalogWarning]);
 
   const selectedCattyThinking = agentThinkingMap.catty;
   const handleCattyThinkingSelect = useCallback((level: string) => {
@@ -1077,20 +1713,12 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   }, [openSettingsWindow]);
 
 
-  /** Ref to always access latest sessions (avoids stale closure in autoTitleSession). */
+  /** Ref to always access latest sessions inside async send callbacks. */
   const sessionsRef = useRef(sessions);
   sessionsRef.current = sessions;
 
-  /** Auto-title a session from the first user message if untitled. */
-  const autoTitleSession = useCallback((sessionId: string, text: string) => {
-    const s = sessionsRef.current.find(x => x.id === sessionId);
-    if (s && (!s.title || s.title === 'New Chat')) {
-      updateSessionTitle(sessionId, text.length > 50 ? text.slice(0, 50) + '...' : text);
-    }
-  }, [updateSessionTitle]);
-
   const buildExecutorContextForScope = useCallback((scope: {
-    type: 'terminal' | 'workspace';
+    type: 'terminal' | 'workspace' | 'global';
     targetId?: string;
     label?: string;
   }): ExecutorContext => {
@@ -1137,35 +1765,58 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
   }, [currentAgentId, enterScopeDraftMode, updateScopeDraft]);
 
 
-  const handleSend = useCallback(async () => {
+  const handleSend = useCallback(async (
+    textOverride?: string,
+    options?: { includeDraftAttachments?: boolean; chooseGrokMode?: boolean },
+  ) => {
     const draft = currentDraftRef.current;
     const currentPanelView = panelViewRef.current;
     const currentSessionView = activeSessionRef.current;
-    const trimmed = draft?.text.trim() ?? '';
+    const useDraftAttachments = textOverride === undefined || options?.includeDraftAttachments === true;
+    if (useDraftAttachments && !validateNoteMentions(draft?.attachments ?? [])) return;
+    const trimmed = (textOverride ?? draft?.text ?? '').trim();
     const sendScopeKey = scopeKey;
-    const attachments = (draft?.attachments ?? []).map((file) => ({
+    const attachments = (useDraftAttachments ? draft?.attachments ?? [] : []).map((file) => ({
       base64Data: file.base64Data,
       mediaType: file.mediaType,
       filename: file.filename,
       filePath: file.filePath,
       terminalSelection: file.terminalSelection,
+      vaultNoteId: file.vaultNoteId,
+      vaultNoteTitle: file.vaultNoteTitle,
       previewText: file.previewText,
       lineCount: file.lineCount,
     }));
-    const hasTerminalSelectionAttachments = attachments.some(isTerminalSelectionAttachment);
-    if ((!trimmed && !hasTerminalSelectionAttachments) || isStreaming) return;
+    const hasInlineTextAttachments = attachments.some(isInlineTextAttachment);
+    const hasImageAttachments = attachments.some((attachment) => attachment.mediaType.startsWith('image/'));
+    if ((!trimmed && !hasInlineTextAttachments && !hasImageAttachments) || isStreaming) return;
+    // While undo-last-turn is creating the branch, the target is still the source; a
+    // turn submitted now would run in the soon-hidden source session, so
+    // block it until the branch settles.
+    if (isUndoingLastTurn) return;
+    // Note-only / image-only sends (empty text + attachment) still need a usable
+    // session title: fall back to the note title or image filename so these
+    // conversations don't all show up as "Untitled" in history.
+    const noteOnlyTitle = attachments.find(
+      (attachment) => isVaultNoteAttachment(attachment) && attachment.vaultNoteTitle,
+    )?.vaultNoteTitle ?? '';
+    const imageOnlyTitle = attachments.find(
+      (attachment) => attachment.mediaType.startsWith('image/') && attachment.filename,
+    )?.filename ?? '';
+    const titleText = trimmed || noteOnlyTitle.trim() || imageOnlyTitle.trim();
     const sendAgentId = currentSessionView?.agentId ?? draft?.agentId ?? currentAgentId;
     const agentConfig = sendAgentId !== 'catty' ? findEnabledExternalAgent(externalAgents, sendAgentId) : undefined;
     if (sendAgentId !== 'catty' && !agentConfig) return;
 
-    const selectedSkillSlugs = draft?.selectedUserSkillSlugs ?? [];
+    const selectedSkillSlugs = useDraftAttachments ? draft?.selectedUserSkillSlugs ?? [] : [];
     const modelPrompt = buildPromptWithTerminalSelectionAttachments(trimmed, attachments);
-    const modelAttachments = attachments.filter((attachment) => !isTerminalSelectionAttachment(attachment));
+    const modelAttachments = attachments.filter((attachment) => !isInlineTextAttachment(attachment));
     const isDraftMode = currentPanelView.mode === 'draft';
 
-    flushDraftText();
+    if (useDraftAttachments) flushDraftText();
     const submittedText = draft?.text ?? '';
     const keepPendingAfterSend = () => {
+      if (options?.includeDraftAttachments) return false;
       const pending = pendingComposerTextRef.current;
       return pending != null && pending !== submittedText;
     };
@@ -1186,27 +1837,41 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       if (sendBridge?.aiSyncWebSearch) {
         await sendBridge.aiSyncWebSearch(webSearchConfig?.apiHost || null, webSearchConfig?.apiKey || null);
       }
-      let sendSelectedAgentModel = selectedAgentModel;
-      if (currentAgentConfig && shouldLoadSdkRuntimeModels(currentAgentConfig)) {
+      // A quick send must await the same config probe as the picker. Its model
+      // also takes precedence over App Server's built-in model catalog.
+      const configModel = await loadCodexConfigModel();
+      let sendSelectedAgentModel = configModel ?? selectedAgentModel;
+      if (!configModel && currentAgentConfig && shouldLoadSdkRuntimeModels(currentAgentConfig)) {
         const runtimeTarget = buildExternalAgentRuntimeModelTarget(currentAgentConfig);
         if (runtimeTarget) {
           const catalog = await loadSdkRuntimeModelCatalog(runtimeTarget);
           if (catalog) {
-            applySdkRuntimeModelCatalog(runtimeTarget.agentId, catalog, { adoptCurrentModel: true });
-            const runtimePresets = mergeFallbackThinkingLevels(
+            applySdkRuntimeModelCatalog(runtimeTarget, catalog, { adoptCurrentModel: true });
+            const catalogPresets = mergeFallbackThinkingLevels(
               normalizeSdkRuntimeModelPresets(catalog.models, catalog.currentModelId),
               getAgentModelPresets(
                 currentAgentConfig.command,
                 getExternalAgentSdkBackend(currentAgentConfig),
               ),
             );
+            const runtimePresets = retainStoredModelPresetForCatalog(
+              catalogPresets,
+              appendComposerCustomModelPresets(
+                catalogPresets,
+                collectCustomModelIds(sendAgentId, catalogPresets),
+              ),
+              agentModelMapRef.current[sendAgentId],
+              currentAgentConfig,
+              Boolean(catalog.warning),
+            );
             const storedModelId = agentModelMapRef.current[sendAgentId];
+            const defaultModelId = resolveSdkRuntimeCatalogDefaultModelId(catalog, currentAgentConfig);
             if (
-              catalog.currentModelId
-              && shouldAdoptSdkCurrentModel(catalog.currentModelId, storedModelId, runtimePresets)
+              defaultModelId
+              && shouldAdoptSdkCurrentModel(defaultModelId, storedModelId, runtimePresets, currentAgentConfig)
             ) {
-              sendSelectedAgentModel = catalog.currentModelId;
-            } else if (shouldUseStoredAgentModel(storedModelId, runtimePresets)) {
+              sendSelectedAgentModel = defaultModelId;
+            } else if (shouldUseStoredAgentModel(storedModelId, runtimePresets, currentAgentConfig)) {
               sendSelectedAgentModel = normalizeStoredAgentModelSelection(
                 storedModelId,
                 runtimePresets,
@@ -1235,10 +1900,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       let currentSession = currentSessionView ?? null;
       if (isDraftMode) {
         const scope: AISessionScope = { type: scopeType, targetId: scopeTargetId, hostIds: scopeHostIds };
-        const createdSession = createSession(scope, sendAgentId);
+        const createdSession = createSession(scope, sendAgentId, scopeLabel, scopeLabel);
         sessionId = createdSession.id;
         currentSession = createdSession;
-        clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
+        if (useDraftAttachments) clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
         showScopeSessionView(createdSession.id);
         setActiveSessionId(createdSession.id);
         sessionSendGateKey = sessionId;
@@ -1264,11 +1929,12 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         addMessageToSession(sessionId, {
           id: generateId(), role: 'user', content: trimmed,
           ...(attachments.length > 0 ? { attachments } : {}),
+          ...(selectedSkillSlugs.length > 0 ? { selectedUserSkillSlugs: selectedSkillSlugs } : {}),
           timestamp: Date.now(),
         });
         addMessageToSession(sessionId, { id: generateId(), role: 'assistant', content: t('ai.chat.noProvider'), timestamp: Date.now() });
         if (currentPanelView.mode === 'session') {
-          clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
+          if (useDraftAttachments) clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
           showScopeSessionView(sessionId);
         }
         return;
@@ -1278,11 +1944,12 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         addMessageToSession(sessionId, {
           id: generateId(), role: 'user', content: trimmed,
           ...(attachments.length > 0 ? { attachments } : {}),
+          ...(selectedSkillSlugs.length > 0 ? { selectedUserSkillSlugs: selectedSkillSlugs } : {}),
           timestamp: Date.now(),
         });
         addMessageToSession(sessionId, { id: generateId(), role: 'assistant', content: t('ai.chat.noProviderModel'), timestamp: Date.now() });
         if (currentPanelView.mode === 'session') {
-          clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
+          if (useDraftAttachments) clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
           showScopeSessionView(sessionId);
         }
         return;
@@ -1291,9 +1958,11 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       addMessageToSession(sessionId, {
         id: generateId(), role: 'user', content: trimmed,
         ...(attachments.length > 0 ? { attachments } : {}),
+        // Kept on the user message so undo last turn can restore the pills.
+        ...(selectedSkillSlugs.length > 0 ? { selectedUserSkillSlugs: selectedSkillSlugs } : {}),
         timestamp: Date.now(),
       });
-      clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
+      if (useDraftAttachments) clearScopeDraft({ keepPendingText: keepPendingAfterSend() });
       showScopeSessionView(sessionId);
       setActiveSessionId(sessionId);
       setStreamingForScope(sessionId, true);
@@ -1320,7 +1989,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         try {
           const existingExternalSessionId = currentSession?.externalSessionId;
           await sendToExternalAgent(sessionId, assistantMsgId, modelPrompt, agentConfig, abortController, modelAttachments, {
+            scopeType,
+            scopeTargetId,
             existingSessionId: existingExternalSessionId,
+            chooseGrokMode: options?.chooseGrokMode,
             updateExternalSessionId: updateSessionExternalSessionId,
             historyMessages: buildExternalAgentHistoryMessagesForBridge(currentSession?.messages ?? [], existingExternalSessionId),
             terminalSessions,
@@ -1337,7 +2009,6 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         updateLastMessage(sessionId, msg => msg.statusText ? { ...msg, statusText: '' } : msg);
         setStreamingForScope(sessionId, false);
         abortControllersRef.current.delete(sessionId);
-        autoTitleSession(sessionId, trimmed);
       } else {
         const toolScope = {
           type: scopeType,
@@ -1355,13 +2026,26 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
           commandBlocklist,
           commandTimeout,
           responseIdleTimeout,
+          toolOutputMaxChars,
           terminalSessions,
           webSearchConfig,
           getExecutorContext: () => buildExecutorContextForScope(toolScope),
-          autoTitleSession,
+          // Title generation is triggered once, below, for both agent branches.
+          autoTitleSession: () => {},
           selectedUserSkillSlugs: selectedSkillSlugs,
-          titleText: trimmed,
+          titleText,
+          pluginContext,
         }, modelAttachments.length > 0 ? modelAttachments : undefined);
+      }
+      // Single title-generation trigger for both agent branches. Pass the
+      // signal explicitly: sendToCattyAgent's finally removes its controller.
+      if (autoTitleSession) {
+        void autoTitleSession(sessionId, titleText, abortController.signal);
+      } else {
+        const current = sessionsRef.current.find((s) => s.id === sessionId);
+        if (canAutoTitleSession(current)) {
+          updateSessionTitle(sessionId, buildFallbackTitle(titleText), 'automatic');
+        }
       }
     } finally {
       setIsSending(false);
@@ -1371,17 +2055,19 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       }
     }
   }, [
-    isStreaming, activeProvider, effectiveActiveProvider, effectiveActiveModelId, selectedCattyThinking, scopeKey, currentAgentId,
+    validateNoteMentions, loadCodexConfigModel,
+    isStreaming, isUndoingLastTurn, activeProvider, effectiveActiveProvider, effectiveActiveModelId, selectedCattyThinking, scopeKey, currentAgentId,
     activeModelId, externalAgents,
-    createSession, addMessageToSession, updateMessageById, updateLastMessage,
+    createSession, addMessageToSession, updateMessageById, updateLastMessage, updateSessionTitle,
     setStreamingForScope,
     sendToExternalAgent, sendToCattyAgent, reportStreamError, autoTitleSession, t,
     abortControllersRef, terminalSessions, defaultTargetSession, providers, selectedAgentModel, updateSessionExternalSessionId,
-    scopeType, scopeTargetId, scopeHostIds, scopeLabel, commandBlocklist, commandTimeout, responseIdleTimeout, webSearchConfig, buildExecutorContextForScope,
+    scopeType, scopeTargetId, scopeHostIds, scopeLabel, commandBlocklist, commandTimeout, responseIdleTimeout, toolOutputMaxChars, webSearchConfig, buildExecutorContextForScope,
     toolIntegrationMode,
     clearScopeDraft, showScopeSessionView, setActiveSessionId,
     flushDraftText, currentAgentConfig, buildExternalAgentRuntimeModelTarget,
-    loadSdkRuntimeModelCatalog, applySdkRuntimeModelCatalog,
+    loadSdkRuntimeModelCatalog, applySdkRuntimeModelCatalog, collectCustomModelIds,
+    pluginContext,
   ]);
 
   const handleCompact = useCallback(async () => {
@@ -1421,6 +2107,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
           commandBlocklist,
           commandTimeout,
           responseIdleTimeout,
+          toolOutputMaxChars,
           terminalSessions,
           webSearchConfig,
           getExecutorContext: () => buildExecutorContextForScope({
@@ -1431,6 +2118,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
           autoTitleSession: () => {},
           selectedUserSkillSlugs: [],
           forceCompaction: true,
+          pluginContext,
         },
       );
     } finally {
@@ -1446,12 +2134,14 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     commandBlocklist,
     commandTimeout,
     responseIdleTimeout,
+    toolOutputMaxChars,
     currentAgentId,
     effectiveActiveModelId,
     effectiveActiveProvider,
     selectedCattyThinking,
     globalPermissionMode,
     isStreaming,
+    pluginContext,
     scopeKey,
     scopeLabel,
     scopeTargetId,
@@ -1467,22 +2157,27 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     const draft = currentDraftRef.current;
     if (!sessionId || !draft || steeringSessionId || !canSteerCurrentTurn) return;
 
-    const trimmed = draft.text.trim();
+    if (!validateNoteMentions(draft.attachments)) return;
+    const submittedText = draft.text;
+    const draftGeneration = draftGenerationRef.current;
+    const trimmed = submittedText.trim();
     const attachments = draft.attachments.map((file) => ({
       base64Data: file.base64Data,
       mediaType: file.mediaType,
       filename: file.filename,
       filePath: file.filePath,
       terminalSelection: file.terminalSelection,
+      vaultNoteId: file.vaultNoteId,
+      vaultNoteTitle: file.vaultNoteTitle,
       previewText: file.previewText,
       lineCount: file.lineCount,
     }));
-    const hasTerminalSelectionAttachments = attachments.some(isTerminalSelectionAttachment);
-    if (!trimmed && !hasTerminalSelectionAttachments) return;
+    const hasInlineTextAttachments = attachments.some(isInlineTextAttachment);
+    if (!trimmed && !hasInlineTextAttachments) return;
 
     const userMessageId = generateId();
     const modelPrompt = buildPromptWithTerminalSelectionAttachments(trimmed, attachments);
-    const modelAttachments = attachments.filter((attachment) => !isTerminalSelectionAttachment(attachment));
+    const modelAttachments = attachments.filter((attachment) => !isInlineTextAttachment(attachment));
     setSteerWarnings(current => {
       const next = { ...current };
       delete next[sessionId];
@@ -1499,7 +2194,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         attachedImages: modelAttachments,
       });
       if (result.status === 'accepted') {
-        if (currentDraftRef.current === draft) clearScopeDraft();
+        if (draftGenerationRef.current !== draftGeneration || activeSessionRef.current?.id !== sessionId) return;
+        const pending = pendingComposerTextRef.current;
+        const keepPendingText = pending != null && pending !== submittedText;
+        clearScopeDraft({ keepPendingText });
         return;
       }
       if (result.status !== 'cancelled') {
@@ -1511,33 +2209,22 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     } finally {
       setSteeringSessionId(current => current === sessionId ? null : current);
     }
-  }, [canSteerCurrentTurn, clearScopeDraft, steerExternalAgent, steeringSessionId]);
-
-  const stopStreamingForSession = useCallback(async (sessionId: string) => {
-    const controller = abortControllersRef.current.get(sessionId);
-    setStreamingForScope(sessionId, false);
-    updateLastMessage(sessionId, (msg) => ({
-      ...msg,
-      statusText: '',
-      executionStatus: msg.executionStatus === 'running' ? 'cancelled' : msg.executionStatus,
-    }));
-    await stopAgentTurn({
-      chatSessionId: sessionId,
-      abortController: controller,
-      bridge: getNetcattyBridge(),
-      reason: 'user',
-    });
-    await getAgentRuntime().waitForActiveTurn(sessionId);
-    if (controller && abortControllersRef.current.get(sessionId) === controller) {
-      abortControllersRef.current.delete(sessionId);
-    }
-  }, [setStreamingForScope, updateLastMessage, abortControllersRef]);
+  }, [
+    validateNoteMentions, canSteerCurrentTurn, clearScopeDraft, steerExternalAgent, steeringSessionId]);
 
   const { addGrant } = useAIPermissionGrantsState();
 
   useEffect(() => {
     return registerGrantPersister((rule) => { addGrant(rule); });
   }, [addGrant]);
+
+  const handleSendWithGrokMode = useCallback((text: string) => {
+    void handleSend(text, { includeDraftAttachments: true, chooseGrokMode: true });
+  }, [handleSend]);
+
+  const handleSendQuickPrompt = useCallback((promptText: string) => {
+    void handleSend(promptText, { includeDraftAttachments: true });
+  }, [handleSend]);
 
   const handleStop = useCallback(() => {
     if (!activeSessionId) return;
@@ -1588,6 +2275,36 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     [setActiveSessionId, showScopeSessionView],
   );
 
+  // "Fork from here": copy the viewed conversation up to a completed assistant
+  // response into a new session, switch to it, and confirm via toast. The
+  // original stays in history. Boundary validation is re-run by the state
+  // hook; a null result means the fork was refused (already hidden in the UI).
+  // This panel's scope is passed so the branch is created in the scope viewing
+  // it, even when the source session's own scope went stale (e.g. a terminal
+  // chat resumed after reconnecting under a new terminal id).
+  const handleForkFromMessage = useCallback(async (messageId: string) => {
+    const sourceSessionId = activeSessionRef.current?.id ?? activeSessionId;
+    if (!sourceSessionId) return;
+    // Reject a double-click while the new session is being selected so one
+    // interaction cannot create two forks.
+    if (!tryBeginSendForKey(`fork:${sourceSessionId}`)) return;
+    try {
+      const fork = await forkSessionFromMessage?.(sourceSessionId, messageId, {
+        type: scopeType,
+        targetId: scopeTargetId,
+      });
+      if (!fork) return;
+      applyHistorySessionSelection(fork.id, {
+        showSessionView: showScopeSessionView,
+        setActiveSessionId,
+        closeHistory: () => setShowHistory(false),
+      });
+      toast.success(t('ai.chat.forkCreated'));
+    } finally {
+      endSendForKey(`fork:${sourceSessionId}`);
+    }
+  }, [activeSessionId, forkSessionFromMessage, scopeTargetId, scopeType, setActiveSessionId, showScopeSessionView, t]);
+
   const handleDeleteSession = useCallback(
     async (e: React.MouseEvent, sessionId: string) => {
       e.stopPropagation();
@@ -1630,6 +2347,228 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     ],
   );
 
+  // ── Global AI session manager (issue #4098 phases 4-5) ──
+  // App-wide open terminals (all tabs) feed the manager's scope resolution
+  // and rebind picker; fall back to this tab's terminals when absent.
+  const managerTerminalInfos = useMemo(
+    () => appTerminalSessions ?? terminalSessions,
+    [appTerminalSessions, terminalSessions],
+  );
+
+  const managerRebindTargets = useMemo<GlobalManagerScopeTarget[]>(
+    () => buildGlobalManagerRebindTargets(workspaces, managerTerminalInfos),
+    [managerTerminalInfos, workspaces],
+  );
+
+  // Clicking any chat in the All Chats tab opens it directly in this panel.
+  // Chats already belonging to this scope switch immediately; past/closed or
+  // other-scope chats attach to this panel transparently before closing the
+  // drawer so users never have to perform a manual two-step rebind.
+  const handleManagerActivate = useCallback(async (sessionId: string) => {
+    const session = sessions.find((item) => item.id === sessionId);
+    if (!session) return;
+    const isAlreadyInScope = Boolean(
+      scopeTargetId
+      && !session.scopeDangling
+      && session.scope.type === scopeType
+      && session.scope.targetId === scopeTargetId,
+    );
+    if (isAlreadyInScope || !scopeTargetId || !rebindSessionScope || scopeType === 'global') {
+      handleSelectSession(sessionId);
+      return;
+    }
+    await stopActiveTurnBeforeScopeRebind(sessionId, {
+      abortControllersRef,
+      streamingSessionIds,
+      stopStreamingForSession,
+    });
+    const destinationHostIds = scopeHostIds && scopeHostIds.length > 0
+      ? [...scopeHostIds]
+      : undefined;
+    rebindSessionScope(sessionId, {
+      type: scopeType,
+      targetId: scopeTargetId,
+      hostIds: destinationHostIds,
+    });
+    syncWorkspaceAnchorsForScopeRebind(
+      sessionId,
+      {
+        type: scopeType,
+        targetId: scopeTargetId,
+        label: '',
+        hostIds: destinationHostIds,
+      },
+      workspaces,
+      onSetWorkspaceAnchorChat,
+    );
+    setShowHistory(false);
+  }, [
+    abortControllersRef,
+    handleSelectSession,
+    onSetWorkspaceAnchorChat,
+    rebindSessionScope,
+    scopeHostIds,
+    scopeTargetId,
+    scopeType,
+    sessions,
+    stopStreamingForSession,
+    streamingSessionIds,
+    workspaces,
+  ]);
+
+  const handleManagerFocusScope = useCallback((target: {
+    type: 'terminal' | 'workspace';
+    targetId: string;
+  }): boolean => {
+    const focused = onFocusAIScopeTarget?.(target) ?? false;
+    if (focused) {
+      setShowHistory(false);
+    }
+    return focused;
+  }, [onFocusAIScopeTarget]);
+
+  const handleManagerRebind = useCallback(async (sessionId: string, target: GlobalManagerScopeTarget) => {
+    if (!rebindSessionScope) return;
+    // A rebinding while a turn streams into the chat corrupts streaming state
+    // (the stream targets the old scope while the active map/pointer move).
+    // Await the stop instead of rejecting: stopStreamingForSession cleanly
+    // awaits termination, so the user's rebind intent is preserved.
+    await stopActiveTurnBeforeScopeRebind(sessionId, {
+      abortControllersRef,
+      streamingSessionIds,
+      stopStreamingForSession,
+    });
+    rebindSessionScope(sessionId, {
+      type: target.type,
+      targetId: target.targetId,
+      hostIds: target.hostIds,
+    });
+    syncWorkspaceAnchorsForScopeRebind(
+      sessionId,
+      target,
+      workspaces,
+      onSetWorkspaceAnchorChat,
+    );
+    if (target.type === scopeType && target.targetId === scopeTargetId) setShowHistory(false);
+    const session = sessions.find((item) => item.id === sessionId);
+    toast.success(
+      t('ai.chat.managerRebindDone')
+        .replace('{title}', session?.title || t('ai.chat.untitled'))
+        .replace('{target}', target.label
+          || (target.type === 'workspace'
+            ? t('ai.chat.chatsScopeWorkspace')
+            : t('ai.chat.chatsScopeTerminal'))),
+    );
+  }, [abortControllersRef, onSetWorkspaceAnchorChat, rebindSessionScope, scopeTargetId, scopeType, sessions, stopStreamingForSession, streamingSessionIds, t, workspaces]);
+
+  const handleManagerDelete = useCallback(async (sessionId: string) => {
+    if (abortControllersRef.current.has(sessionId) || streamingSessionIds.has(sessionId)) {
+      await stopStreamingForSession(sessionId);
+    }
+    // No scopeKey: this is a cross-scope surface, so the deleting panel is
+    // not necessarily the chat's owning panel. Stale active pointers of ANY
+    // panel are nulled by the #4125 validation effect in useAIState (it runs
+    // against the post-delete session set) and matching stale panel views are
+    // pruned alongside. Deleting the last chat is safe against resurrection:
+    // writeSessionsForStorage records the id as intentionally deleted and the
+    // #4125 migrationCompleted marker keeps the legacy localStorage key from
+    // re-seeding an empty IndexedDB store on the next boot.
+    deleteSession(sessionId);
+  }, [abortControllersRef, deleteSession, stopStreamingForSession, streamingSessionIds]);
+
+  // The history manager is reachable from several transient sidebars.
+  const titleRegenerationProgress = useSyncExternalStore(
+    titleRegenerationStore.subscribe, titleRegenerationStore.getSnapshot, titleRegenerationStore.getSnapshot,
+  );
+  const handleManagerRegenerateTitles = useCallback(async (sessionIds: string[], approvals?: ReadonlyMap<string, UserTitleApproval>) => {
+    if (!regenerateSessionTitle || sessionIds.length === 0) return;
+    const expectedTitles = new Map(sessionsRef.current.map(session => [session.id, session.title]));
+    await titleRegenerationStore.start(
+      sessionIds,
+      expectedTitles,
+      (id, expectedTitle, observe) => {
+        const approval = approvals?.get(id);
+        return regenerateSessionTitle(id, approval?.title ?? expectedTitle, approval, observe);
+      },
+      recordTitleDiagnostic,
+    );
+  }, [regenerateSessionTitle]);
+
+  const handleManagerDeleteMany = useCallback(async (sessionIds: string[]) => {
+    for (const sessionId of sessionIds) {
+      if (abortControllersRef.current.has(sessionId) || streamingSessionIds.has(sessionId)) {
+        await stopStreamingForSession(sessionId);
+      }
+      // Each delete records an intentional tombstone so sync can propagate
+      // the removal (the "decrease" side of session-history sync).
+      deleteSession(sessionId);
+    }
+  }, [abortControllersRef, deleteSession, stopStreamingForSession, streamingSessionIds]);
+
+  const handleManagerExport = useCallback((sessionId: string) => {
+    void exportSessionsBackup?.([sessionId]).then((filePath) => {
+      if (filePath == null) {
+        toast.warning(t('ai.chat.exportUnavailable'));
+        return;
+      }
+      toast.success(
+        filePath
+          ? t('ai.chat.exportDone').replace('{path}', filePath)
+          : t('ai.chat.exportDoneNoPath'),
+      );
+    });
+  }, [exportSessionsBackup, t]);
+
+  const globalManagerNode = useMemo(() => (
+    scopeType === 'global'
+      ? undefined
+      : (
+          <GlobalAIChatSessionManager
+            sessions={sessions}
+            activeSessionIdMap={activeSessionIdMap}
+            currentScopeType={scopeType}
+            currentScopeTargetId={scopeTargetId}
+            currentScopeHostIds={scopeHostIds}
+            workspaces={workspaces}
+            terminalInfos={managerTerminalInfos}
+            hosts={hosts}
+            externalAgents={externalAgents}
+            rebindTargets={managerRebindTargets}
+            onSelect={(sessionId) => { void handleManagerActivate(sessionId); }}
+            onFocusScope={onFocusAIScopeTarget ? handleManagerFocusScope : undefined}
+            onRebind={handleManagerRebind}
+            onRename={handleRenameSession}
+            onDelete={(sessionId) => { void handleManagerDelete(sessionId); }}
+            onDeleteMany={(ids) => { void handleManagerDeleteMany(ids); }}
+            onRegenerateTitles={regenerateSessionTitle ? handleManagerRegenerateTitles : undefined}
+            titleRegenerationProgress={titleRegenerationProgress}
+            onExport={handleManagerExport}
+          />
+        )
+  ), [
+    sessions,
+    activeSessionIdMap,
+    scopeType,
+    scopeTargetId,
+    scopeHostIds,
+    workspaces,
+    managerTerminalInfos,
+    hosts,
+    externalAgents,
+    managerRebindTargets,
+    handleManagerActivate,
+    handleManagerFocusScope,
+    handleManagerRebind,
+    handleRenameSession,
+    handleManagerDelete,
+    handleManagerDeleteMany,
+    handleManagerRegenerateTitles,
+    regenerateSessionTitle,
+    titleRegenerationProgress,
+    handleManagerExport,
+    onFocusAIScopeTarget,
+  ]);
+
   const handleAgentChange = useCallback((agentId: string) => {
     showScopeDraftView();
     ensureScopeDraft(agentId);
@@ -1643,6 +2582,22 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
     setShowHistory(false);
   }, [ensureScopeDraft, showScopeDraftView, updateScopeDraft]);
 
+  const consumedPluginPromptIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (!pendingPluginPrompt) return;
+    if (consumedPluginPromptIdRef.current === pendingPluginPrompt.id) return;
+    consumedPluginPromptIdRef.current = pendingPluginPrompt.id;
+    onPendingPluginPromptConsumed?.(pendingPluginPrompt.id);
+    const trimmedPrompt = pendingPluginPrompt.prompt.trim();
+    if (!trimmedPrompt) return;
+    setShowHistory(false);
+    if (pendingPluginPrompt.autoSend && !isStreaming) {
+      void handleSend(trimmedPrompt);
+    } else {
+      setInputValue(trimmedPrompt);
+    }
+  }, [handleSend, isStreaming, onPendingPluginPromptConsumed, pendingPluginPrompt, setInputValue]);
+
   // Hidden retained panels keep the composer mounted (parent is `hidden` +
   // inert) so reopen does not remount ChatInput. Skip the message list.
   return (
@@ -1655,7 +2610,7 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
       >
       <AIChatPanelContent
         parked={!isVisible}
-        sending={isSending}
+        sending={isSending || isUndoingLastTurn}
         t={t}
         currentAgentId={currentAgentId}
         externalAgents={externalAgents}
@@ -1674,17 +2629,30 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         activeSessionId={activeSessionId}
         handleSelectSession={handleSelectSession}
         handleDeleteSession={handleDeleteSession}
+        onForkFromMessage={handleForkFromMessage}
         messages={messages}
         isStreaming={isStreaming}
-        activeCompaction={
-          activeCompaction?.sessionId === activeSessionId ? activeCompaction : null
-        }
+        activeCompaction={activeCompaction}
         contextUsage={contextUsage}
         canCompact={canCompact}
         inputValue={inputValue}
+        inputValueRevision={composerValueRevision}
         setInputValue={setInputValue}
         handleSend={handleSend}
+        handleSendQuickPrompt={handleSendQuickPrompt}
+        onSendWithGrokMode={getExternalAgentSdkBackend(currentAgentConfig ?? undefined) === 'grok' && currentAgentConfig?.grokRuntime !== 'streaming-json' ? handleSendWithGrokMode : undefined}
         handleCompact={handleCompact}
+        onRenameSession={handleRenameSession}
+        onRenameActiveChat={handleRenameSlashCommand}
+        onListChats={handleListChats}
+        onRebindChat={handleRebindChat}
+        panelCommandNote={panelCommandNote}
+        onDismissPanelCommandNote={() => setPanelCommandNote(null)}
+        onExportSessions={handleExportSessions}
+        onImportSessions={handleImportSessions}
+        globalManagerNode={globalManagerNode}
+        canUndoLastTurn={canUndoLastTurn}
+        handleUndoLastTurn={undoLastTurnInSession ? handleUndoLastTurn : undefined}
         handleSteer={handleSteer}
         handleStop={handleStop}
         canSteer={canSteerCurrentTurn}
@@ -1694,19 +2662,51 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         canSendCurrentAgent={canSendCurrentAgent}
         providerDisplayName={providerDisplayName}
         modelDisplayName={modelDisplayName}
-        modelCatalogWarning={runtimeModelWarnings[currentAgentId]}
+        modelCatalogWarning={!hasCodexCustomConfig
+          && runtimeModelWarnings[currentAgentId]
+          && runtimeModelWarnings[currentAgentId].cacheKey === buildExternalAgentRuntimeModelTarget(currentAgentConfig)?.cacheKey
+          ? runtimeModelWarnings[currentAgentId].message
+          : undefined}
+        modelCatalogWarningDismissed={!hasCodexCustomConfig
+          && Boolean(
+            runtimeModelWarnings[currentAgentId]
+            && runtimeModelWarnings[currentAgentId].cacheKey === buildExternalAgentRuntimeModelTarget(currentAgentConfig)?.cacheKey
+            && !isModelCatalogWarningVisible(
+              runtimeModelWarnings[currentAgentId],
+              buildExternalAgentRuntimeModelTarget(currentAgentConfig)?.cacheKey,
+              dismissedModelCatalogKeys,
+            ),
+          )}
+        handleModelCatalogDismiss={handleDismissModelCatalogWarning}
+        modelCatalogLoading={
+          !hasCodexCustomConfig
+          && Boolean(runtimeModelLoading[currentAgentId])
+          && runtimeModelLoading[currentAgentId]?.cacheKey === buildExternalAgentRuntimeModelTarget(currentAgentConfig)?.cacheKey
+        }
+        modelCatalogSource={modelCatalogSource}
+        modelCatalogFetchedAt={modelCatalogFetchedAt}
+        handleModelCatalogRetry={handleRetrySdkModelCatalog}
+        handleModelPickerOpen={!hasCodexCustomConfig && currentAgentConfig
+          && (shouldLoadSdkRuntimeModels(currentAgentConfig) || isCodexManagedAgent)
+          ? handleOpenSdkModelPicker
+          : undefined}
         agentModelPresets={agentModelPresets}
+        // A managed Codex config's `model` field overrides every selection on
+        // send, so the manual-entry action would be a silent no-op.
+        allowCustomModelEntry={allowCustomModelEntry}
         selectedAgentModel={selectedAgentModel}
         handleAgentModelSelect={handleAgentModelSelect}
         cattyConfiguredProviders={cattyConfiguredProviders}
         effectiveActiveProvider={effectiveActiveProvider}
         effectiveActiveModelId={effectiveActiveModelId}
         handleAgentProviderModelSelect={handleAgentProviderModelSelect}
+        handleModelContextWindow={handleModelContextWindow}
         selectedCattyThinking={selectedCattyThinking}
         handleCattyThinkingSelect={handleCattyThinkingSelect}
         files={files}
         addFiles={addFiles}
         removeFile={removeFile}
+        onMentionNote={canMentionNotes ? mentionNote : undefined}
         terminalSessions={terminalSessions}
         selectedUserSkills={selectedUserSkills}
         userSkillOptions={userSkillOptions}
@@ -1722,6 +2722,10 @@ const AIChatSidePanelActive: React.FC<AIChatSidePanelProps> = ({
         onOpenVaultHost={onOpenVaultHost}
         onOpenVaultSnippet={onOpenVaultSnippet}
         onOpenVaultSection={onOpenVaultSection}
+        pluginContext={pluginContext}
+        pluginSuggestedPrompts={pluginSuggestedPrompts}
+        onClosePanel={onClosePanel}
+        borderlessChrome={borderlessChrome}
       />
       </div>
     </React.Profiler>
@@ -1745,11 +2749,17 @@ const AI_CHAT_SIDE_PANEL_AI_STATE_KEYS = [
   'createSession',
   'deleteSession',
   'updateSessionTitle',
+  'autoTitleSession',
+  'regenerateSessionTitle',
+  'rebindSessionScope',
+  'exportSessionsBackup',
+  'importSessionsBackup',
   'updateSessionExternalSessionId',
   'addMessageToSession',
   'updateLastMessage',
   'updateMessageById',
   'persistContextCompaction',
+  'forkSessionFromMessage',
   'providers',
   'activeProviderId',
   'activeModelId',
@@ -1770,6 +2780,7 @@ const AI_CHAT_SIDE_PANEL_AI_STATE_KEYS = [
   'commandTimeout',
   'responseIdleTimeout',
   'maxIterations',
+  'toolOutputMaxChars',
   'webSearchConfig',
   'quickMessages',
 ] as const satisfies readonly (keyof AIChatSidePanelProps)[];
@@ -1794,6 +2805,9 @@ export function aiChatSidePanelPropsAreEqual(
   if ((prev.isVisible ?? true) !== (next.isVisible ?? true)) return false;
   if (prev.scopeHostIds !== next.scopeHostIds) return false;
   if (prev.terminalSessions !== next.terminalSessions) return false;
+  if (prev.appTerminalSessions !== next.appTerminalSessions) return false;
+  if (prev.liveScopeTargetIds !== next.liveScopeTargetIds) return false;
+  if (prev.workspaces !== next.workspaces) return false;
   if (prev.resolveExecutorContext !== next.resolveExecutorContext) return false;
   if (prev.notes !== next.notes) return false;
   if (prev.hosts !== next.hosts) return false;
@@ -1802,6 +2816,13 @@ export function aiChatSidePanelPropsAreEqual(
   if (prev.onOpenVaultHost !== next.onOpenVaultHost) return false;
   if (prev.onOpenVaultSnippet !== next.onOpenVaultSnippet) return false;
   if (prev.onOpenVaultSection !== next.onOpenVaultSection) return false;
+  if (prev.onFocusAIScopeTarget !== next.onFocusAIScopeTarget) return false;
+  if (prev.pluginContext !== next.pluginContext) return false;
+  if (prev.pluginSuggestedPrompts !== next.pluginSuggestedPrompts) return false;
+  if (prev.pendingPluginPrompt !== next.pendingPluginPrompt) return false;
+  if (prev.onPendingPluginPromptConsumed !== next.onPendingPluginPromptConsumed) return false;
+  if (prev.onClosePanel !== next.onClosePanel) return false;
+  if (prev.borderlessChrome !== next.borderlessChrome) return false;
 
   const scopeKey = `${prev.scopeType}:${prev.scopeTargetId ?? ''}`;
   if (

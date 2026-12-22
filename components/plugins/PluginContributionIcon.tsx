@@ -3,18 +3,24 @@ import {
   Box,
   Code,
   Command,
+  Database,
   FileText,
   Folder,
+  Gauge,
   Globe,
+  HardDrive,
   Key,
+  Layers,
   LayoutPanelLeft,
   List,
   Network,
   Palette,
   Play,
   Puzzle,
+  Server,
   Settings,
   Shield,
+  Sparkles,
   Table,
   Terminal,
   Wrench,
@@ -30,17 +36,23 @@ const THEME_ICONS: Readonly<Record<string, LucideIcon>> = Object.freeze({
   box: Box,
   code: Code,
   command: Command,
+  database: Database,
   file: FileText,
   folder: Folder,
+  gauge: Gauge,
   globe: Globe,
+  'hard-drive': HardDrive,
   key: Key,
+  layers: Layers,
   'layout-panel': LayoutPanelLeft,
   list: List,
   network: Network,
   palette: Palette,
   play: Play,
+  server: Server,
   settings: Settings,
   shield: Shield,
+  sparkles: Sparkles,
   table: Table,
   terminal: Terminal,
   wrench: Wrench,
@@ -60,7 +72,7 @@ export function PluginContributionIcon({
   const packageIcon = usePluginContributionIcon(pluginId, icon);
 
   if (icon?.kind === 'theme') {
-    const Icon = THEME_ICONS[icon.name] ?? Puzzle;
+    const Icon = Object.hasOwn(THEME_ICONS, icon.name) ? THEME_ICONS[icon.name] : Puzzle;
     return <Icon size={size} className={className} aria-hidden="true" data-plugin-icon-kind="theme" />;
   }
   if (packageIcon) {

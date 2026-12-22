@@ -6,33 +6,26 @@ const { assertPluginContextKey, evaluateContextKeyExpression } = require("./cont
 const { assertPluginJsonValue } = require("./jsonBoundary.cjs");
 const { compileRestrictedJsonSchema } = require("./restrictedJsonSchema.cjs");
 const { PluginRpcError, RPC_ERRORS } = require("./rpcRouter.cjs");
+const { invalidArgument, freezeJson } = require("./validationUtils.cjs");
+const { InteractiveCommandFeature, InteractiveCommandLimits } = require("./generated/plugin-contract.schema.json").$defs;
 
 const MAX_SETTING_BYTES = 128 * 1024;
+// Host-drawn view updates may carry up to MAX_BATCH_BYTES (1 MiB) of remote DOM
+// mutations plus MAX_CSS_LENGTH (128 KiB) of stylesheet text and JSON escaping
+// overhead; keep a dedicated view-message cap aligned with those downstream
+// policies instead of reusing the 128 KiB setting cap.
+const MAX_VIEW_MESSAGE_BYTES = 2 * 1024 * 1024;
 const MAX_PATTERN_LENGTH = 512;
 const MAX_PATTERN_VALUE_LENGTH = 4_096;
 const MAX_SCOPE_ID_LENGTH = 256;
 const SETTINGS_SCOPES = new Set(["application", "workspace", "host", "session", "device"]);
 
-function invalidArgument(message) {
-  return new PluginRpcError(RPC_ERRORS.invalidArgument, message);
-}
-
 function notFound(message) {
   return new PluginRpcError(RPC_ERRORS.notFound, message);
 }
 
-function freezeJson(value) {
-  const clone = structuredClone(value);
-  const freeze = (item) => {
-    if (!item || typeof item !== "object" || Object.isFrozen(item)) return item;
-    for (const child of Array.isArray(item) ? item : Object.values(item)) freeze(child);
-    return Object.freeze(item);
-  };
-  return freeze(clone);
-}
-
-function assertJsonValue(value, label = "value") {
-  try { assertPluginJsonValue(value, { maxBytes: MAX_SETTING_BYTES }); }
+function assertJsonValue(value, label = "value", maxBytes = MAX_SETTING_BYTES) {
+  try { assertPluginJsonValue(value, { maxBytes }); }
   catch (error) {
     throw invalidArgument(`Plugin ${label} must be a bounded JSON value: ${error?.message ?? error}`);
   }
@@ -149,6 +142,8 @@ class PluginContributionService {
   constructor(options) {
     this.database = options.database;
     this.runtimeSupervisor = options.runtimeSupervisor;
+    this.onCommandFinished = options.onCommandFinished;
+    this.activeCommandCalls = new Map();
     this.secretStore = options.secretStore;
     this.getLocale = options.getLocale ?? (() => "en");
     this.contextKeys = new Map();
@@ -211,7 +206,15 @@ class PluginContributionService {
     });
     registry.registerNotification("views.postMessage", (params, context) => {
       const view = this.#assertOwnedContribution(context.manifest, "views", params?.viewId, context.pluginId);
-      assertJsonValue(params?.message, "view message");
+      const isHostUiUpdate = params?.message
+        && typeof params.message === "object"
+        && !Array.isArray(params.message)
+        && (params.message.kind === "host-ui.update" || params.message.kind === "host-ui.v2.update");
+      assertJsonValue(
+        params?.message,
+        "view message",
+        isHostUiUpdate ? MAX_VIEW_MESSAGE_BYTES : MAX_SETTING_BYTES,
+      );
       const event = freezeJson({ pluginId: context.pluginId, viewId: view.id, message: params.message });
       for (const listener of [...this.viewMessageListeners]) {
         try { listener(event); } catch {}
@@ -262,6 +265,11 @@ class PluginContributionService {
   onPluginDisabled(pluginId) {
     this.#clearRuntimeOwnedState(pluginId);
     this.#emitChange("plugin-disabled", pluginId);
+  }
+
+  onPluginUninstalled(pluginId) {
+    this.#clearRuntimeOwnedState(pluginId);
+    this.#emitChange("plugin-uninstalled", pluginId);
   }
 
   onRuntimeStateChanged(event) {
@@ -336,12 +344,31 @@ class PluginContributionService {
       throw new PluginRpcError(RPC_ERRORS.failedPrecondition, `Plugin command is disabled: ${commandId}`);
     }
     assertJsonValue(args ?? null, "command arguments");
-    await this.#ensureActivated(plugin, `onCommand:${commandId}`);
-    return this.runtimeSupervisor.request(plugin.id, "plugin.command.execute", {
-      command: commandId,
-      ...(args === undefined ? {} : { args }),
-      invocation: freezeJson({ source: invocation.source ?? "host", context: invocation.context ?? {} }),
-    });
+    if (contribution.interactive && !plugin.manifest.features?.required?.includes(InteractiveCommandFeature.const)) {
+      throw new PluginRpcError(RPC_ERRORS.failedPrecondition, "Interactive command feature is required");
+    }
+    const identity = await this.#ensureActivated(plugin, `onCommand:${commandId}`);
+    const runtimeId = identity?.runtimeId;
+    if (runtimeId) this.activeCommandCalls.set(runtimeId, (this.activeCommandCalls.get(runtimeId) ?? 0) + 1);
+    let failed = true;
+    try {
+      const result = await this.runtimeSupervisor.request(plugin.id, "plugin.command.execute", {
+        command: commandId,
+        ...(args === undefined ? {} : { args }),
+        invocation: freezeJson({ source: invocation.source ?? "host", context: invocation.context ?? {} }),
+      }, { expectedIdentity: identity, ...(contribution.interactive ? { timeoutMs: InteractiveCommandLimits.const.timeoutMs } : {}) });
+      failed = false;
+      return result;
+    } finally {
+      if (runtimeId) {
+        const remaining = Math.max(0, (this.activeCommandCalls.get(runtimeId) ?? 1) - 1);
+        if (remaining) this.activeCommandCalls.set(runtimeId, remaining);
+        else this.activeCommandCalls.delete(runtimeId);
+        // A failed command must not leave a live native consent prompt. On
+        // success wait for other concurrent commands before closing orphans.
+        if (failed || remaining === 0) this.onCommandFinished?.(runtimeId);
+      }
+    }
   }
 
   async activateView(viewId, params = {}) {
@@ -545,6 +572,7 @@ class PluginContributionService {
         return {
           ...setting,
           label: localize(setting.label),
+          group: setting.group == null ? undefined : localize(setting.group),
           description: setting.description == null ? undefined : localize(setting.description),
           placeholder: setting.placeholder == null ? undefined : localize(setting.placeholder),
           options: setting.options?.map((option) => ({
@@ -601,6 +629,7 @@ class PluginContributionService {
 
 module.exports = {
   MAX_SETTING_BYTES,
+  MAX_VIEW_MESSAGE_BYTES,
   MAX_PATTERN_VALUE_LENGTH,
   PluginContributionService,
   assertJsonValue,

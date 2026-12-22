@@ -188,6 +188,7 @@ test("import format step keeps destination settings off the main card grid", asy
   );
   assert.match(source, /data-import-destination-settings="true"/);
   assert.match(source, /data-import-session-source-prompt="true"/);
+  assert.match(source, /data-import-source-prompt=\{sessionSourceFormat\}/);
   assert.match(source, /step === "destination"/);
   assert.match(source, /FolderTree/);
   assert.doesNotMatch(

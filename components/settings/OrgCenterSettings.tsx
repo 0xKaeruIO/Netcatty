@@ -11,7 +11,10 @@ import { Button } from "../ui/button";
 import { Input } from "../ui/input";
 import { SectionHeader, SettingCard, SettingHint } from "./settings-ui";
 
-function formatSyncedAt(timestamp: number | undefined, t: (key: string) => string): string {
+function formatSyncedAt(
+  timestamp: number | undefined,
+  t: (key: string, values?: Record<string, string>) => string,
+): string {
   if (!timestamp) return t("settings.orgCenter.neverSynced");
   return t("settings.orgCenter.lastSynced", { time: new Date(timestamp).toLocaleString() });
 }

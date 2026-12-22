@@ -5,11 +5,15 @@ import {
   isMcpClientToolName,
 } from '../../../domain/mcpClientConfig';
 import type { NetcattyBridge } from '../cattyAgent/executor';
-import type { CattyToolsBundle } from './capabilityTools';
 import { fitLargeToolResultForModel } from './toolResultFitting';
 import type { ToolOutputStore } from './toolOutputStore';
 
 export { isMcpClientToolName };
+
+export type McpClientToolsBundle = {
+  tools: Record<string, ReturnType<typeof createMcpClientTool>>;
+  serverNames: string[];
+};
 
 export type McpClientToolSpec = {
   serverName: string;
@@ -61,7 +65,7 @@ export function createMcpClientTool(
     chatSessionId?: string;
     toolOutputStore?: ToolOutputStore;
   },
-): ReturnType<typeof tool> {
+) {
   return tool({
     description: describeMcpTool(spec),
     inputSchema: jsonSchemaToZod(spec.inputSchema),
@@ -93,13 +97,13 @@ export async function createMcpClientTools(
     chatSessionId?: string;
     toolOutputStore?: ToolOutputStore;
   },
-): Promise<CattyToolsBundle & { serverNames: string[] }> {
-  const empty = { tools: {}, toolsContext: {}, serverNames: [] as string[] };
+): Promise<McpClientToolsBundle> {
+  const empty: McpClientToolsBundle = { tools: {}, serverNames: [] };
   if (!bridge.aiMcpClientListTools) return empty;
   try {
     const listed = await bridge.aiMcpClientListTools();
     if (!listed?.ok || !Array.isArray(listed.tools)) return empty;
-    const tools: CattyToolsBundle['tools'] = {};
+    const tools: McpClientToolsBundle['tools'] = {};
     const serverNames = new Set<string>();
     for (const spec of listed.tools) {
       if (!spec?.serverName || !spec?.toolName) continue;
@@ -107,7 +111,7 @@ export async function createMcpClientTools(
       tools[toolName] = createMcpClientTool(spec, bridge, options);
       serverNames.add(spec.serverName);
     }
-    return { tools, toolsContext: {}, serverNames: [...serverNames] };
+    return { tools, serverNames: [...serverNames] };
   } catch {
     return empty;
   }

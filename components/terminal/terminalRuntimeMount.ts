@@ -20,6 +20,7 @@ import {
   applyTerminalKeywordHighlightRules,
   type AdditionalTerminalKeywordHighlightRule,
 } from "./terminalKeywordHighlightRules";
+import { notifyTerminalRuntimeChanged } from "./runtime/terminalRuntimeChange";
 
 export { applyTerminalKeywordHighlightRules } from "./terminalKeywordHighlightRules";
 
@@ -38,6 +39,7 @@ export function assignTerminalRuntimeRefs(
 ): void {
   refs.xtermRuntimeRef.current = runtime;
   refs.termRef.current = runtime.term;
+  notifyTerminalRuntimeChanged(refs.termRef);
   refs.fitAddonRef.current = runtime.fitAddon;
   refs.serializeAddonRef.current = runtime.serializeAddon;
   refs.searchAddonRef.current = runtime.searchAddon;
@@ -88,7 +90,7 @@ export type WakeTerminalFromHibernateOptions = {
   safeFit: (options?: { force?: boolean; requireVisible?: boolean }) => void;
   resizeSession: () => void;
   forceSyncRenderAfterResize: (term: XTerm) => void;
-  lastFittedSizeRef: MutableRefObject<{ width: number; height: number } | null>;
+  lastFittedSizeRef: MutableRefObject<{ width: number; height: number; dpr?: number } | null>;
   isBootActiveRef: MutableRefObject<boolean>;
   sessionId: string;
   updateStatus: (status: "connected") => void;

@@ -94,6 +94,7 @@ test("worker-backed compressed pause and resume publish ordered lifecycle", asyn
   const handlers = new Map();
   const events = [];
   let finishStart;
+  let resumeGate;
   const startGate = new Promise((resolve) => { finishStart = resolve; });
   compressUploadBridge.init({
     sftpClients: new Map(),
@@ -112,6 +113,7 @@ test("worker-backed compressed pause and resume publish ordered lifecycle", asyn
         if (channel === "netcatty:compress:pause") {
           return { success: true, deferred: false };
         }
+        if (resumeGate) return resumeGate;
         return { success: true };
       },
     },
@@ -150,6 +152,17 @@ test("worker-backed compressed pause and resume publish ordered lifecycle", asyn
       lifecycleState: "transferring",
     },
   ]);
+  const payload = { compressionId: "compressed-worker" };
+  const sender = { sender: { id: 1 } };
+  await handlers.get("netcatty:compress:pause")(sender, payload);
+  let finishResume;
+  resumeGate = new Promise((resolve) => { finishResume = resolve; });
+  const pending = handlers.get("netcatty:compress:resume")(sender, payload);
+  await handlers.get("netcatty:compress:pause")(sender, payload);
+  finishResume({ success: true });
+  assert.equal((await pending).superseded, true);
+  assert.equal(events.at(-1).type, "paused");
+
   finishStart({ compressionId: "compressed-worker", success: true });
   await starting;
   assert.equal(compressUploadBridge._getWorkerCompressionLifecycleEpochCountForTests(), 0);
@@ -405,7 +418,7 @@ test("compressed upload never deletes AppleDouble files across the target parent
   );
 });
 
-function createSuccessfulCompressionHarness(t, { onRemoteCommand, onUpload } = {}) {
+function createSuccessfulCompressionHarness(t, { onRemoteCommand, onUpload, pauseTransfer } = {}) {
   const handlers = new Map();
   const events = [];
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "netcatty-compress-harness-"));
@@ -439,6 +452,7 @@ function createSuccessfulCompressionHarness(t, { onRemoteCommand, onUpload } = {
       acquireTransferSessionLeases(_leaseId, payload) { return [payload.targetSftpId]; },
       releaseTransferSessionLeases() {},
       broadcastGlobalTransferEvent(event) { events.push(event); },
+      pauseTransfer,
       async startInternalTransfer(_event, payload) {
         onUpload?.(payload);
         return { success: true };
@@ -449,6 +463,32 @@ function createSuccessfulCompressionHarness(t, { onRemoteCommand, onUpload } = {
   compressUploadBridge.registerHandlers({ handle(channel, handler) { handlers.set(channel, handler); } });
   return { handlers, events, folderPath, sender: { id: 1, send() {} } };
 }
+
+test("repeated pause at the pre-upload gate keeps the stream stopped", async (t) => {
+  let uploads = 0;
+  const { handlers, sender, folderPath } = createSuccessfulCompressionHarness(t, {
+    onUpload() { uploads++; },
+    async pauseTransfer() { return { success: false, reason: "Transfer is no longer active" }; },
+  });
+  const payload = { compressionId: "pre-upload-pause", folderPath, targetPath: "/tmp",
+    sftpId: "sftp-harness", folderName: "folder", totalBytes: 7 };
+  const control = (action) => handlers.get("netcatty:compress:" + action)({ sender }, payload);
+  let paused;
+  const gate = new Promise((resolve) => { paused = resolve; });
+  sender.send = (channel, progress) => {
+    if (channel === "netcatty:compress:progress" && progress.phase === "compressing"
+      && progress.transferred === 30) paused(control("pause"));
+  };
+  const starting = control("start");
+  assert.equal((await Promise.race([gate, starting])).success, true);
+  const repeated = await control("pause");
+  const beforeResume = uploads;
+  await control("resume");
+  assert.equal((await starting).success, true);
+  assert.equal(repeated.success, true);
+  assert.equal(beforeResume, 0);
+  assert.equal(uploads, 1);
+});
 
 test("support preflight is reused by the immediately following compressed start", async (t) => {
   let remoteProbeCalls = 0;
@@ -529,4 +569,192 @@ test("a late cancel after completion cannot overwrite the completed terminal eve
     && ["completed", "cancelled", "failed"].includes(event.type)
   ));
   assert.deepEqual(terminalAfter.map((event) => event.type), ["completed"]);
+});
+
+test("cancelling a settled compression that left the registry reports success", async (t) => {
+  const harness = createSuccessfulCompressionHarness(t);
+  await harness.handlers.get("netcatty:compress:start")({ sender: harness.sender }, {
+    compressionId: "settled-before-cancel",
+    folderPath: harness.folderPath,
+    targetPath: "/tmp",
+    sftpId: "sftp-harness",
+    folderName: "folder",
+    totalBytes: 7,
+  });
+
+  const result = await harness.handlers.get("netcatty:compress:cancel")({ sender: harness.sender }, {
+    compressionId: "settled-before-cancel",
+  });
+  assert.equal(result.success, true);
+  assert.equal(result.inactive, true);
+
+  const resultUnknownId = await harness.handlers.get("netcatty:compress:cancel")({ sender: harness.sender }, {
+    compressionId: "never-started",
+  });
+  assert.equal(resultUnknownId.success, true);
+  assert.equal(resultUnknownId.inactive, true);
+});
+
+test("compressed upload skips remote tar exec on single-channel SSH", async () => {
+  let execCalls = 0;
+  compressUploadBridge._resetCompressionSupportCacheForTests();
+  compressUploadBridge.init({
+    sftpClients: new Map([
+      ["sftp-1", {
+        __netcattySingleChannelSsh: true,
+        client: {
+          exec() {
+            execCalls += 1;
+            throw new Error("must not exec on single-channel SSH");
+          },
+        },
+      }],
+    ]),
+    transferBridge: {},
+  });
+
+  const result = await compressUploadBridge._checkCompressedUploadSupportForTests(null, {
+    sftpId: "sftp-1",
+  });
+
+  assert.equal(result.supported, false);
+  assert.equal(result.remoteTar, false);
+  assert.equal(execCalls, 0);
+});
+
+test("single-channel compressed upload stays on per-file SFTP even when the terminal is idle", async () => {
+  let execCalls = 0;
+  const prompt = "[dev@host ~]$ ";
+  compressUploadBridge._resetCompressionSupportCacheForTests();
+  compressUploadBridge.init({
+    sftpClients: new Map([
+      ["sftp-shell", {
+        __netcattySingleChannelSsh: true,
+        __netcattyEndpointKey: "ep-shell",
+        client: {
+          exec() {
+            execCalls += 1;
+            throw new Error("must not exec on single-channel SSH");
+          },
+        },
+      }],
+    ]),
+    sessions: new Map([
+      ["term-shell", {
+        singleChannelSsh: true,
+        connRef: { endpointKey: "ep-shell" },
+        _promptTrackTail: prompt,
+        stream: { writable: true, write() {}, on() {}, removeListener() {} },
+      }],
+    ]),
+    transferBridge: {},
+  });
+
+  const result = await compressUploadBridge._checkCompressedUploadSupportForTests(null, {
+    sftpId: "sftp-shell",
+  });
+
+  assert.equal(result.supported, false);
+  assert.equal(result.remoteTar, false);
+  assert.equal(execCalls, 0);
+});
+
+test("single-channel compressed upload falls back while the terminal line is busy", async () => {
+  let execCalls = 0;
+  compressUploadBridge._resetCompressionSupportCacheForTests();
+  compressUploadBridge.init({
+    sftpClients: new Map([
+      ["sftp-busy", {
+        __netcattySingleChannelSsh: true,
+        __netcattyEndpointKey: "ep-busy",
+        client: { exec() { execCalls += 1; throw new Error("must not exec"); } },
+      }],
+    ]),
+    sessions: new Map([
+      ["term-busy", {
+        singleChannelSsh: true,
+        connRef: { endpointKey: "ep-busy" },
+        _promptTrackTail: "[dev@host ~]$ ll ",
+        stream: { writable: true, write() {}, on() {}, removeListener() {} },
+      }],
+    ]),
+    transferBridge: {},
+  });
+
+  const result = await compressUploadBridge._checkCompressedUploadSupportForTests(null, {
+    sftpId: "sftp-busy",
+  });
+
+  assert.equal(result.remoteTar, false);
+  assert.equal(execCalls, 0);
+});
+
+test("single-channel compressed upload does not extract through the terminal", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "netcatty-compress-shell-"));
+  const folderPath = path.join(root, "folder");
+  fs.mkdirSync(folderPath);
+  fs.writeFileSync(path.join(folderPath, "file.txt"), "payload");
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+
+  let execCalls = 0;
+  const writes = [];
+  const stream = new EventEmitter();
+  stream.writable = true;
+  stream.write = (line) => {
+    writes.push(String(line));
+    const marker = String(line).match(/NETCATTY_EXTRACT_[a-z0-9_]+/i);
+    if (!marker) return true;
+    process.nextTick(() => stream.emit("data", Buffer.from("\n" + marker[0] + " 0\n")));
+    return true;
+  };
+
+  const handlers = new Map();
+  compressUploadBridge._resetCompressionSupportCacheForTests();
+  compressUploadBridge.init({
+    sftpClients: new Map([
+      ["sftp-extract", {
+        __netcattySingleChannelSsh: true,
+        __netcattyEndpointKey: "ep-extract",
+        client: {
+          writable: true,
+          exec() {
+            execCalls += 1;
+            throw new Error("must not exec on single-channel SSH");
+          },
+        },
+      }],
+    ]),
+    sessions: new Map([
+      ["term-extract", {
+        singleChannelSsh: true,
+        connRef: { endpointKey: "ep-extract" },
+        _promptTrackTail: "[dev@host ~]$ ",
+        stream,
+      }],
+    ]),
+    transferBridge: {
+      acquireTransferSessionLeases() { return ["sftp-extract"]; },
+      releaseTransferSessionLeases() {},
+      async startInternalTransfer() { return { success: true }; },
+      async cancelTransfer() { return { success: true }; },
+      broadcastGlobalTransferEvent() {},
+    },
+  });
+  compressUploadBridge.registerHandlers({
+    handle(channel, handler) { handlers.set(channel, handler); },
+  });
+
+  const result = await handlers.get("netcatty:compress:start")({ sender: { id: 1, send() {} } }, {
+    compressionId: "shell-extract",
+    folderPath,
+    targetPath: "/tmp",
+    sftpId: "sftp-extract",
+    folderName: "folder",
+    totalBytes: 7,
+  });
+
+  assert.equal(result.success, undefined);
+  assert.match(result.error, /tar command not available on remote server/);
+  assert.equal(execCalls, 0);
+  assert.equal(writes.length, 0);
 });

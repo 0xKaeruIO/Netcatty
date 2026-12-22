@@ -55,7 +55,7 @@ function makeApi(overrides = {}) {
     },
     NetcattyAgent: overrides.NetcattyAgent || class {},
     buildAlgorithms: overrides.buildAlgorithms || (() => ({ algos: true })),
-    getSshAgentSocket: overrides.getSshAgentSocket || (() => null),
+    getAvailableAgentSocket: overrides.getAvailableAgentSocket || (() => null),
     prepareSystemSshAgentForAuth: overrides.prepareSystemSshAgentForAuth,
     readFileNoFollow: overrides.readFileNoFollow || (async () => null),
     expandIdentityFilePath: overrides.expandIdentityFilePath || ((p) => p),
@@ -251,7 +251,7 @@ test("reads identity files non-interactively when no inline key is present", asy
 test("tries every discovered identity file for automatic stats auth", async () => {
   const { api, sessions } = makeApi({
     readFileNoFollow: async (p) => p.endsWith("id_first") ? "FIRSTKEY" : "SECONDKEY",
-    getSshAgentSocket: () => "/tmp/agent.sock",
+    getAvailableAgentSocket: () => "/tmp/agent.sock",
   });
   const session = {
     moshStatsAuth: {
@@ -320,13 +320,96 @@ test("automatic stats auth keeps local-key fallback with an explicit agent", asy
   ]);
 });
 
+test("sk-* key handle + certificate routes to the prepared hardware-backed agent, not a software cert agent", async () => {
+  let agentConstructions = 0;
+  const { api, sessions } = makeApi({
+    NetcattyAgent: class {
+      constructor() {
+        agentConstructions += 1;
+      }
+    },
+    prepareSystemSshAgentForAuth: async () => "/tmp/prepared-fido-agent.sock",
+  });
+  const session = {
+    moshStatsAuth: {
+      hostname: "h",
+      username: "u",
+      authMethod: "auto",
+      useSshAgent: true,
+      // SK private material parses non-interactively but can never sign
+      // locally — building a software certificate agent around it fails auth
+      // and blocks prepareSystemSshAgentForAuth below.
+      privateKey: "sk-ssh-ed25519@openssh.com AAAA handle test",
+      certificate: "sk-ssh-ed25519-cert-v01@openssh.com AAAA cert test",
+      identityFilePaths: [],
+    },
+  };
+  sessions.set("sid", session);
+
+  api.ensureMoshStatsConnection(session, "sid");
+  await tick();
+  await tick();
+
+  assert.equal(agentConstructions, 0, "software certificate agent must not be built from an SK handle");
+  assert.equal(FakeSSHClient.instances[0].connectOpts.agent, "/tmp/prepared-fido-agent.sock");
+});
+
+test("path-backed sk-* key handles are filtered out of the companion's identity files too", async () => {
+  let agentConstructions = 0;
+  const { api, sessions } = makeApi({
+    NetcattyAgent: class {
+      constructor() {
+        agentConstructions += 1;
+      }
+    },
+    readFileNoFollow: async () => "sk-ecdsa-sha2-nistp256@openssh.com AAAA handle test",
+    prepareSystemSshAgentForAuth: async () => "/tmp/prepared-fido-agent.sock",
+  });
+  const session = {
+    moshStatsAuth: {
+      hostname: "h",
+      username: "u",
+      authMethod: "auto",
+      useSshAgent: true,
+      certificate: "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com AAAA cert test",
+      identityFilePaths: ["~/.ssh/id_sk"],
+    },
+  };
+  sessions.set("sid", session);
+
+  api.ensureMoshStatsConnection(session, "sid");
+  await tick();
+  await tick();
+
+  assert.equal(agentConstructions, 0, "software certificate agent must not be built from a path-backed SK handle");
+  assert.equal(FakeSSHClient.instances[0].connectOpts.agent, "/tmp/prepared-fido-agent.sock");
+});
+
+test("FIDO stats preparation resolves only its requesting live window", async () => {
+  let prepared;
+  let destroyed = false;
+  const sender = { id: 2823, isDestroyed: () => destroyed };
+  const { api, sessions } = makeApi({ prepareSystemSshAgentForAuth: async auth => {
+    prepared = auth;
+    return "/tmp/fido-stats.sock";
+  } });
+  const session = { moshStatsAuth: { hostname: "h", username: "u", useSshAgent: true } };
+  sessions.set("sid", session);
+  api.ensureMoshStatsConnection(session, "sid", sender);
+  await tick();
+  assert.equal(prepared.resolveWebContents(), sender);
+  destroyed = true;
+  assert.equal(prepared.resolveWebContents(), null);
+  FakeSSHClient.instances[0].emit("close");
+});
+
 test("falls back to ssh-agent when a socket is available and no inline creds", async () => {
   // The system ssh used by the Mosh handshake authenticates via the local
   // agent by default, so the companion should too — regardless of the
   // agentForwarding (remote forwarding) setting.
   for (const agentForwarding of [true, false, undefined]) {
     const { api, sessions } = makeApi({
-      getSshAgentSocket: () => "/tmp/agent.sock",
+      getAvailableAgentSocket: () => "/tmp/agent.sock",
     });
     const session = { moshStatsAuth: { hostname: "h", username: "u", agentForwarding } };
     sessions.set("sid", session);
@@ -338,8 +421,31 @@ test("falls back to ssh-agent when a socket is available and no inline creds", a
   }
 });
 
+test("automatic stats auth skips a stale inherited Windows socket", async () => {
+  const { getAvailableAgentSocket } = require("../sshAuthHelper.cjs");
+  const pipe = String.raw`\\.\pipe\openssh-ssh-agent`;
+  const attempts = [];
+  const { api, sessions } = makeApi({
+    getAvailableAgentSocket: (identityAgent) => getAvailableAgentSocket(identityAgent, {
+      platform: "win32",
+      localEnv: { SSH_AUTH_SOCK: "/stale" },
+      cygwinAgentConnectable: async (path) => { attempts.push(path); return false; },
+      windowsPipeConnectable: async (path) => { attempts.push(path); return path === pipe; },
+    }),
+  });
+  const session = { moshStatsAuth: { hostname: "h", username: "u" } };
+  sessions.set("sid", session);
+  const pending = api.ensureMoshStatsConnection(session, "sid");
+  await tick();
+  assert.deepEqual(attempts, ["/stale", pipe]);
+  const client = FakeSSHClient.instances[0];
+  assert.equal(client.connectOpts.agent, pipe);
+  client.emitReady();
+  assert.equal(await pending, client);
+});
+
 test("does not attempt a connection when no agent socket and no inline creds", async () => {
-  const { api } = makeApi({ getSshAgentSocket: () => null });
+  const { api } = makeApi({ getAvailableAgentSocket: () => null });
   const session = { moshStatsAuth: { hostname: "h", username: "u" } };
 
   const result = await api.ensureMoshStatsConnection(session, "sid");
@@ -480,7 +586,7 @@ test("verifier is attached for every auth method; gated authHandler only with a 
   }
   // Agent only -> verifier still attached; no authHandler.
   {
-    const { api, sessions } = makeApi({ getSshAgentSocket: () => "/tmp/agent.sock" });
+    const { api, sessions } = makeApi({ getAvailableAgentSocket: () => "/tmp/agent.sock" });
     const session = { moshStatsAuth: { hostname: "h", username: "u", agentForwarding: true } };
     sessions.set("sid", session);
     api.ensureMoshStatsConnection(session, "sid");
@@ -559,7 +665,7 @@ test("the gated authHandler offers password ONLY when the host key is trusted", 
 });
 
 test("an explicit private key suppresses the ssh-agent fallback", async () => {
-  const { api, sessions } = makeApi({ getSshAgentSocket: () => "/tmp/agent.sock" });
+  const { api, sessions } = makeApi({ getAvailableAgentSocket: () => "/tmp/agent.sock" });
   const session = {
     moshStatsAuth: {
       hostname: "h",
@@ -580,7 +686,7 @@ test("a saved password does NOT suppress agent auth (agent offered alongside pas
   // A public-key host that authenticates via the agent may still carry a
   // stored password; the companion must offer both so agent auth (tried
   // first by ssh2) can succeed instead of failing on password only.
-  const { api, sessions } = makeApi({ getSshAgentSocket: () => "/tmp/agent.sock" });
+  const { api, sessions } = makeApi({ getAvailableAgentSocket: () => "/tmp/agent.sock" });
   const session = { moshStatsAuth: { hostname: "h", username: "u", password: "pw" } };
   sessions.set("sid", session);
 
@@ -684,6 +790,70 @@ test("a connection that becomes ready after the session closed is discarded", as
   assert.equal(FakeSSHClient.instances[0].ended, true);
   assert.equal(session.conn, undefined);
   assert.equal(session.moshStatsConn, undefined);
+});
+
+test("releases FIDO agent resources when the stats companion closes", async () => {
+  let releaseCount = 0;
+  const { api, sessions } = makeApi({
+    prepareSystemSshAgentForAuth: async () => ({
+      _releaseNetcattyFidoAgent: () => { releaseCount += 1; },
+    }),
+  });
+  const session = {
+    moshStatsAuth: {
+      hostname: "h",
+      username: "u",
+      useSshAgent: true,
+    },
+  };
+  sessions.set("sid", session);
+
+  const pending = api.ensureMoshStatsConnection(session, "sid");
+  await tick();
+  await tick();
+  const client = FakeSSHClient.instances[0];
+  assert.ok(client.connectOpts.agent);
+  assert.equal(typeof client.connectOpts._releaseNetcattyFidoAgent, "undefined");
+  client.emitReady();
+  assert.equal(await pending, client);
+  assert.equal(releaseCount, 0);
+
+  client.emit("close");
+  assert.equal(releaseCount, 1);
+  // close/end fan-out must stay one-shot
+  client.emit("close");
+  assert.equal(releaseCount, 1);
+});
+
+test("releases FIDO agent resources when stats connect is abandoned via sessionGone", async () => {
+  let releaseCount = 0;
+  let resolvePrepare;
+  const prepareGate = new Promise((resolve) => { resolvePrepare = resolve; });
+  const { api, sessions } = makeApi({
+    prepareSystemSshAgentForAuth: async () => {
+      await prepareGate;
+      return {
+        _releaseNetcattyFidoAgent: () => { releaseCount += 1; },
+      };
+    },
+  });
+  const session = {
+    moshStatsAuth: {
+      hostname: "h",
+      username: "u",
+      useSshAgent: true,
+    },
+  };
+  sessions.set("sid", session);
+
+  const pending = api.ensureMoshStatsConnection(session, "sid");
+  await tick();
+  session.closed = true;
+  sessions.delete("sid");
+  resolvePrepare();
+  assert.equal(await pending, null);
+  assert.equal(releaseCount, 1);
+  assert.equal(FakeSSHClient.instances.length, 0);
 });
 
 test("honors host algorithm settings via buildAlgorithms", async () => {

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   TERMINAL_AUTO_RECONNECT_DELAY_MS,
+  getTerminalAutoReconnectDelayMs,
   canAttemptTerminalAutoReconnect,
   isTerminalAutoReconnectEnabled,
   shouldAutoReconnectAfterExit,
@@ -16,6 +17,17 @@ const sshHost = {
 
 test("terminal auto reconnect uses a five second retry delay", () => {
   assert.equal(TERMINAL_AUTO_RECONNECT_DELAY_MS, 5000);
+});
+
+test("configured reconnect intervals apply to the timer in milliseconds", () => {
+  assert.equal(getTerminalAutoReconnectDelayMs(undefined), 5000);
+  assert.equal(getTerminalAutoReconnectDelayMs({}), 5000);
+  for (const seconds of [5, 30, 300, 3600]) {
+    assert.equal(getTerminalAutoReconnectDelayMs({ sshAutoReconnectInterval: seconds }), seconds * 1000);
+  }
+  assert.equal(getTerminalAutoReconnectDelayMs({ sshAutoReconnectInterval: 0 }), 5000);
+  assert.equal(getTerminalAutoReconnectDelayMs({ sshAutoReconnectInterval: Infinity }), 5000);
+  assert.equal(getTerminalAutoReconnectDelayMs({ sshAutoReconnectInterval: 7200 }), 3600000);
 });
 
 test("terminal auto reconnect is disabled unless the setting is explicitly true", () => {
@@ -56,6 +68,52 @@ test("normal shell exits do not auto reconnect", () => {
     }),
     false,
   );
+});
+
+test("administrative idle, timeout, and exit-signal disconnects do not auto reconnect", () => {
+  for (const evt of [
+    { reason: "timeout" as const },
+    { reason: "timeout" as const, exitCode: 0 },
+    { reason: "timeout" as const, error: "Connection timeout to example.com" },
+    { reason: "signaled" as const, exitSignal: "SIGHUP" },
+    { reason: "signaled" as const, exitSignal: "SIGTERM" },
+    { reason: "signaled" as const },
+    // A path that still says "closed" but plumbed the exit-signal is the same kick.
+    { reason: "closed" as const, exitSignal: "SIGUSR2" },
+    { reason: "closed" as const, exitSignal: "  SIGHUP  " },
+  ]) {
+    assert.equal(
+      shouldAutoReconnectAfterExit({
+        evt,
+        host: sshHost,
+        terminalSettings: { sshAutoReconnectEnabled: true },
+        hasEverConnected: true,
+      }),
+      false,
+    );
+  }
+});
+
+test("transport drops still auto reconnect", () => {
+  for (const evt of [
+    { reason: "closed" as const },
+    { reason: "error" as const, error: "connection reset" },
+    { reason: "closed" as const, remoteClosedWithoutExitStatus: true },
+    { reason: "closed" as const, exitSignal: "" },
+    { reason: "closed" as const, exitSignal: "   " },
+    { reason: "error" as const, error: "read ECONNRESET", exitSignal: "" },
+    { reason: "error" as const, error: "read ECONNRESET", exitSignal: "SIGHUP" },
+  ]) {
+    assert.equal(
+      shouldAutoReconnectAfterExit({
+        evt,
+        host: sshHost,
+        terminalSettings: { sshAutoReconnectEnabled: true },
+        hasEverConnected: true,
+      }),
+      true,
+    );
+  }
 });
 
 test("auto reconnect ignores protocols that already have different lifecycle semantics", () => {

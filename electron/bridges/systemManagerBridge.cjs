@@ -1,11 +1,20 @@
 "use strict";
 
-const { createExecOnSessionApi } = require("./systemManager/execOnSession.cjs");
-const { createTmuxOpsApi } = require("./systemManager/tmuxOps.cjs");
-const { createDockerOpsApi } = require("./systemManager/dockerOps.cjs");
-const { createGpuOpsApi } = require("./systemManager/gpuOps.cjs");
-const { createPortOpsApi } = require("./systemManager/portOps.cjs");
-const { createServiceOpsApi } = require("./systemManager/serviceOps.cjs");
+const { parseRuntimeProbe } = require("../../domain/systemManager/containerRuntime.shared.cjs");
+
+function nerdctlUsableClause(markCommand) {
+  // Offer nerdctl only when `nerdctl info` works. A socket permission error
+  // still counts: later commands can fall back to sudo. A dead containerd
+  // (rootless not running, connection refused) does not.
+  return [
+    "if command -v nerdctl >/dev/null 2>&1; then ",
+    "_nc_nerdctl_err=$( { if command -v timeout >/dev/null 2>&1; then timeout 3 nerdctl info; else nerdctl info; fi; } 2>&1 >/dev/null ); ",
+    "_nc_nerdctl_code=$?; ",
+    'if [ "$_nc_nerdctl_code" -eq 0 ] || printf "%s\\n" "$_nc_nerdctl_err" | grep -i "permission denied" >/dev/null 2>&1; then ',
+    markCommand,
+    "; fi; fi; ",
+  ].join("");
+}
 
 const CAPABILITY_SCRIPT_POSIX = [
   "exec sh -c ",
@@ -13,6 +22,9 @@ const CAPABILITY_SCRIPT_POSIX = [
   'printf "%s\\n" "__NC_OS__=$(uname -s)"; ',
   'command -v tmux >/dev/null 2>&1 && printf "%s\\n" __NC_TMUX__=1; ',
   'command -v docker >/dev/null 2>&1 && printf "%s\\n" __NC_DOCKER__=1; ',
+  'command -v podman >/dev/null 2>&1 && printf "%s\\n" __NC_PODMAN__=1; ',
+  nerdctlUsableClause('printf "%s\\n" __NC_NERDCTL__=1'),
+  'command -v kubectl >/dev/null 2>&1 && printf "%s\\n" __NC_KUBECTL__=1; ',
   'command -v nvidia-smi >/dev/null 2>&1 && printf "%s\\n" __NC_NVIDIA_SMI__=1; ',
   'command -v npu-smi >/dev/null 2>&1 && printf "%s\\n" __NC_NPU_SMI__=1; ',
   'command -v ss >/dev/null 2>&1 && printf "%s\\n" __NC_SS__=1; ',
@@ -48,7 +60,11 @@ function parseCapabilities(stdout, isLocal, localPlatform) {
   // noisy shells / vendor CLIs that reprint the command text.
   const hasFlag = (name) => new RegExp(`(?:^|\\r?\\n)${name}=1(?:\\r?\\n|$)`).test(text);
   const hasTmux = hasFlag("__NC_TMUX__");
-  const hasDocker = hasFlag("__NC_DOCKER__");
+  const runtimeProbe = parseRuntimeProbe(text);
+  const hasDocker = runtimeProbe.docker;
+  const hasPodman = runtimeProbe.podman;
+  const hasNerdctl = runtimeProbe.nerdctl;
+  const hasKubectl = runtimeProbe.kubernetes;
   const hasNvidiaSmi = hasFlag("__NC_NVIDIA_SMI__");
   const hasNpuSmi = hasFlag("__NC_NPU_SMI__");
   const hasSs = hasFlag("__NC_SS__");
@@ -59,6 +75,9 @@ function parseCapabilities(stdout, isLocal, localPlatform) {
     targetOs,
     hasTmux,
     hasDocker,
+    hasPodman,
+    hasNerdctl,
+    hasKubectl,
     hasNvidiaSmi,
     hasNpuSmi,
     hasSs,
@@ -176,29 +195,39 @@ function createSystemManagerBridge(deps) {
     process,
   } = deps;
 
-  const execApi = createExecOnSessionApi({
+  let _execApi = null;
+  const getExecApi = () => (_execApi ??= require("./systemManager/execOnSession.cjs").createExecOnSessionApi({
     sessions: { get: (id) => getSessions()?.get(id) },
     execOnEtSession,
     ensureMoshStatsConnection,
-  });
+  }));
+  const execOnSession = (...args) => getExecApi().execOnSession(...args);
+  const execOnLocalMachine = (...args) => getExecApi().execOnLocalMachine(...args);
+  const isLocalSession = (...args) => getExecApi().isLocalSession(...args);
+  const getSession = (...args) => getExecApi().getSession(...args);
 
-  const { execOnSession, execOnLocalMachine, isLocalSession, getSession } = execApi;
-
-  const tmuxOps = createTmuxOpsApi({ execOnSession });
-  const dockerOps = createDockerOpsApi({ execOnSession, getSession });
-  const gpuOps = createGpuOpsApi({
+  let _tmuxOps = null;
+  const getTmuxOps = () => (_tmuxOps ??= require("./systemManager/tmuxOps.cjs").createTmuxOpsApi({ execOnSession }));
+  let _dockerOps = null;
+  const getDockerOps = () => (_dockerOps ??= require("./systemManager/dockerOps.cjs").createDockerOpsApi({ execOnSession, getSession }));
+  let _kubectlOps = null;
+  const getKubectlOps = () => (_kubectlOps ??= require("./systemManager/kubectlOps.cjs").createKubectlOpsApi({ execOnSession, isLocalSession, process }));
+  let _gpuOps = null;
+  const getGpuOps = () => (_gpuOps ??= require("./systemManager/gpuOps.cjs").createGpuOpsApi({
     execOnSession,
     execOnLocalMachine,
     isLocalSession,
     process,
-  });
-  const portOps = createPortOpsApi({
+  }));
+  let _portOps = null;
+  const getPortOps = () => (_portOps ??= require("./systemManager/portOps.cjs").createPortOpsApi({
     execOnSession,
     execOnLocalMachine,
     isLocalSession,
     process,
-  });
-  const serviceOps = createServiceOpsApi({ execOnSession, getSession });
+  }));
+  let _serviceOps = null;
+  const getServiceOps = () => (_serviceOps ??= require("./systemManager/serviceOps.cjs").createServiceOpsApi({ execOnSession, getSession }));
 
   async function probeCapabilities(event, payload) {
     const sessionId = payload?.sessionId;
@@ -213,6 +242,9 @@ function createSystemManagerBridge(deps) {
             'Write-Output "__NC_OS__=Windows"; ',
             "if (Get-Command tmux -ErrorAction SilentlyContinue) { Write-Output '__NC_TMUX__=1' }; ",
             "docker info 2>$null; if ($LASTEXITCODE -eq 0) { Write-Output '__NC_DOCKER__=1' }; ",
+            "if (Get-Command podman -ErrorAction SilentlyContinue) { Write-Output '__NC_PODMAN__=1' }; ",
+            "if (Get-Command nerdctl -ErrorAction SilentlyContinue) { nerdctl info 2>$null; if ($LASTEXITCODE -eq 0) { Write-Output '__NC_NERDCTL__=1' } }; ",
+            "if (Get-Command kubectl -ErrorAction SilentlyContinue) { Write-Output '__NC_KUBECTL__=1' }; ",
             "if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) { Write-Output '__NC_NVIDIA_SMI__=1' }; ",
             "if (Get-Command npu-smi -ErrorAction SilentlyContinue) { Write-Output '__NC_NPU_SMI__=1' }; ",
             // Local Windows uses Get-NetTCPConnection; treat as netstat-capable for tab visibility.
@@ -236,6 +268,9 @@ function createSystemManagerBridge(deps) {
             "uname -s; ",
             "command -v tmux; ",
             "command -v docker >/dev/null 2>&1 && echo docker_ok; ",
+            "command -v podman >/dev/null 2>&1 && echo podman_ok; ",
+            nerdctlUsableClause("echo nerdctl_ok"),
+            "command -v kubectl >/dev/null 2>&1 && echo kubectl_ok; ",
             "command -v nvidia-smi >/dev/null 2>&1 && echo nvidia_ok; ",
             "command -v npu-smi >/dev/null 2>&1 && echo npu_ok; ",
             "command -v ss >/dev/null 2>&1 && echo ss_ok; ",
@@ -253,6 +288,9 @@ function createSystemManagerBridge(deps) {
             targetOs: platform === "linux" ? "linux" : platform === "darwin" ? "darwin" : "unknown",
             hasTmux: text.includes("tmux") && !text.includes("not found"),
             hasDocker: text.includes("docker_ok"),
+            hasPodman: text.includes("podman_ok"),
+            hasNerdctl: text.includes("nerdctl_ok"),
+            hasKubectl: text.includes("kubectl_ok"),
             hasNvidiaSmi: text.includes("nvidia_ok"),
             hasNpuSmi: text.includes("npu_ok"),
             hasSs: text.includes("ss_ok"),
@@ -394,27 +432,27 @@ function createSystemManagerBridge(deps) {
   async function listTmuxSessions(event, payload) {
     const sessionId = typeof payload === "string" ? payload : payload?.sessionId;
     if (!sessionId) return { success: false, error: "Missing sessionId" };
-    return tmuxOps.listSessions(event, sessionId);
+    return getTmuxOps().listSessions(event, sessionId);
   }
 
   async function createTmuxSession(event, payload) {
-    return tmuxOps.createSession(event, payload);
+    return getTmuxOps().createSession(event, payload);
   }
 
   async function listTmuxWindows(event, payload) {
-    return tmuxOps.listWindows(event, payload);
+    return getTmuxOps().listWindows(event, payload);
   }
 
   async function listTmuxPanes(event, payload) {
-    return tmuxOps.listPanes(event, payload);
+    return getTmuxOps().listPanes(event, payload);
   }
 
   async function listTmuxClients(event, payload) {
-    return tmuxOps.listClients(event, payload);
+    return getTmuxOps().listClients(event, payload);
   }
 
   async function tmuxAction(event, payload) {
-    const result = await tmuxOps.tmuxAction(event, payload);
+    const result = await getTmuxOps().tmuxAction(event, payload);
     if (result.success === false && result.error) {
       return { success: false, error: result.error || result.stderr };
     }
@@ -427,38 +465,48 @@ function createSystemManagerBridge(deps) {
   async function listDockerContainers(event, payload) {
     const sessionId = payload?.sessionId;
     if (!sessionId) return { success: false, error: "Missing sessionId" };
-    return dockerOps.listContainers(event, sessionId);
+    return getDockerOps().listContainers(event, sessionId, payload?.runtime);
   }
 
   async function listDockerImages(event, payload) {
     const sessionId = payload?.sessionId;
     if (!sessionId) return { success: false, error: "Missing sessionId" };
-    return dockerOps.listImages(event, sessionId);
+    return getDockerOps().listImages(event, sessionId, payload?.runtime);
   }
 
   async function dockerStats(event, payload) {
-    return dockerOps.getStats(event, payload);
+    return getDockerOps().getStats(event, payload);
   }
 
   async function dockerInspect(event, payload) {
-    return dockerOps.inspectContainer(event, payload);
+    return getDockerOps().inspectContainer(event, payload);
   }
 
   async function dockerImageInspect(event, payload) {
-    return dockerOps.inspectImage(event, payload);
+    return getDockerOps().inspectImage(event, payload);
   }
 
   async function dockerAction(event, payload) {
-    const result = await dockerOps.containerAction(event, payload);
+    const result = await getDockerOps().containerAction(event, payload);
     if (result.success === false) {
+      if (result.errorCode === "nerdctlUnreachable") {
+        return { success: false, errorCode: result.errorCode };
+      }
       return { success: false, error: result.error || result.stderr || "docker command failed" };
     }
     return { success: true };
   }
 
+  async function kubectl(event, payload) {
+    return getKubectlOps().run(event, payload);
+  }
+
   async function dockerImageAction(event, payload) {
-    const result = await dockerOps.imageAction(event, payload);
+    const result = await getDockerOps().imageAction(event, payload);
     if (result.success === false) {
+      if (result.errorCode === "nerdctlUnreachable") {
+        return { success: false, errorCode: result.errorCode };
+      }
       return { success: false, error: result.error || result.stderr || "docker command failed" };
     }
     return { success: true, output: result.stdout };
@@ -467,23 +515,23 @@ function createSystemManagerBridge(deps) {
   async function listAccelerators(event, payload) {
     const sessionId = payload?.sessionId;
     if (!sessionId) return { success: false, error: "Missing sessionId" };
-    return gpuOps.listAccelerators(event, sessionId);
+    return getGpuOps().listAccelerators(event, sessionId);
   }
 
   async function listListeningPorts(event, payload) {
     const sessionId = payload?.sessionId;
     if (!sessionId) return { success: false, error: "Missing sessionId" };
-    return portOps.listListeningPorts(event, sessionId);
+    return getPortOps().listListeningPorts(event, sessionId);
   }
 
   async function listSystemServices(event, payload) {
     const sessionId = payload?.sessionId;
     if (!sessionId) return { success: false, error: "Missing sessionId" };
-    return serviceOps.listServices(event, sessionId);
+    return getServiceOps().listServices(event, sessionId);
   }
 
   async function systemServiceAction(event, payload) {
-    return serviceOps.serviceAction(event, payload);
+    return getServiceOps().serviceAction(event, payload);
   }
 
   async function getServerStats(event, payload) {
@@ -512,6 +560,7 @@ function createSystemManagerBridge(deps) {
     "netcatty:system:dockerImageInspect": dockerImageInspect,
     "netcatty:system:dockerAction": dockerAction,
     "netcatty:system:dockerImageAction": dockerImageAction,
+    "netcatty:system:kubectl": kubectl,
     "netcatty:system:listAccelerators": listAccelerators,
     "netcatty:system:listListeningPorts": listListeningPorts,
     "netcatty:system:listSystemServices": listSystemServices,

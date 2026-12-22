@@ -14,6 +14,7 @@ import {
 import path from "node:path";
 import { once } from "node:events";
 
+import { inspectPluginBrandIcon, PLUGIN_BRAND_ICON_MAX_BYTES } from "@netcatty/plugin-contract";
 import type { IconReference, PluginManifest } from "@netcatty/plugin-contract";
 import yauzl, { type Entry, type ZipFile } from "yauzl";
 
@@ -72,6 +73,7 @@ export interface PackageValidationResult {
   readonly fileCount: number;
   readonly uncompressedBytes: number;
   readonly contentSha256: string;
+  readonly fileHashes?: Readonly<Record<string, string>>;
 }
 
 export type PluginDirectoryValidationResult = PackageValidationResult;
@@ -81,6 +83,9 @@ function updateCrc32(current: number, chunk: Buffer): number {
   for (const byte of chunk) crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
   return crc >>> 0;
 }
+
+const SMALL_FILE_READ_LIMIT = 256 * 1024;
+const DIRECTORY_HASH_CONCURRENCY = 16;
 
 async function readRegularFile(
   filePath: string,
@@ -94,6 +99,17 @@ async function readRegularFile(
   try {
     const fileStats = await handle.stat();
     if (!fileStats.isFile()) throw new Error(`Package source is not a regular file: ${filePath}`);
+    if (fileStats.size > maxBytes) {
+      throw new Error(`Package source exceeds ${maxBytes} bytes while reading: ${filePath}`);
+    }
+    if (fileStats.size <= SMALL_FILE_READ_LIMIT) {
+      const buffer = await handle.readFile();
+      if (buffer.byteLength > maxBytes) {
+        throw new Error(`Package source exceeds ${maxBytes} bytes while reading: ${filePath}`);
+      }
+      if (buffer.byteLength > 0) onChunk(buffer);
+      return { size: buffer.byteLength, mode: fileStats.mode };
+    }
     let size = 0;
     const stream = createReadStream(filePath, { fd: handle.fd, autoClose: false });
     for await (const chunk of stream) {
@@ -113,15 +129,17 @@ async function readRegularFile(
 export async function hashFile(
   filePath: string,
   maxBytes: number,
+  options: { computeCrc32?: boolean } = {},
 ): Promise<{ crc32: number; sha256: string; size: number; mode: number }> {
+  const computeCrc32 = options.computeCrc32 !== false;
   const sha256 = createHash("sha256");
   let crc = 0xffffffff;
   const file = await readRegularFile(filePath, maxBytes, (buffer) => {
     sha256.update(buffer);
-    crc = updateCrc32(crc, buffer);
+    if (computeCrc32) crc = updateCrc32(crc, buffer);
   });
   return {
-    crc32: (crc ^ 0xffffffff) >>> 0,
+    crc32: computeCrc32 ? (crc ^ 0xffffffff) >>> 0 : 0,
     sha256: sha256.digest("hex"),
     size: file.size,
     mode: file.mode,
@@ -206,16 +224,22 @@ async function resolveThroughExistingAncestor(targetPath: string): Promise<strin
 async function scanPackageDirectory(
   pluginDirectory: string,
   manifestSource: ValidatedManifestSource,
-  options: { allowIgnoredRootEntries?: boolean } = {},
+  options: { allowIgnoredRootEntries?: boolean; computeCrc32?: boolean } = {},
 ): Promise<ScannedFile[]> {
   const { manifest } = manifestSource;
+  const computeCrc32 = options.computeCrc32 !== false;
   const registry = new PackagePathRegistry();
   const companionPaths = new Map(
     (manifest.companionExecutables ?? []).flatMap((companion) => (
       companion.variants.map((variant) => [variant.path, variant] as const)
     )),
   );
-  const files: ScannedFile[] = [];
+  const discovered: Array<{
+    readonly absolutePath: string;
+    readonly packagePath: string;
+    readonly size: number;
+    readonly mode: number;
+  }> = [];
   let totalBytes = 0;
 
   async function visit(directory: string, relativeDirectory: string): Promise<void> {
@@ -249,7 +273,7 @@ async function scanPackageDirectory(
         throw new Error(`Only regular files are allowed in plugin packages: ${packagePath}`);
       }
       registry.add(packagePath);
-      if (files.length + 1 > PACKAGE_LIMITS.fileCount) {
+      if (discovered.length + 1 > PACKAGE_LIMITS.fileCount) {
         throw new Error(`Plugin package exceeds ${PACKAGE_LIMITS.fileCount} files`);
       }
       if (fileStats.size > PACKAGE_LIMITS.singleFileBytes) {
@@ -261,30 +285,57 @@ async function scanPackageDirectory(
           `Plugin package exceeds ${PACKAGE_LIMITS.uncompressedBytes} uncompressed bytes`,
         );
       }
-      const hashes = await hashFile(absolutePath, PACKAGE_LIMITS.singleFileBytes);
-      if (hashes.size !== fileStats.size || hashes.mode !== fileStats.mode) {
-        throw new Error(`Package source changed while it was being scanned: ${packagePath}`);
-      }
-      const isExecutable = isExecutablePackageFile(packagePath, hashes.mode);
-      if (isExecutable && !companionPaths.has(packagePath)) {
-        throw new Error(`Executable file is not declared as a companion: ${packagePath}`);
-      }
-      const companion = companionPaths.get(packagePath);
-      if (companion && companion.sha256 !== hashes.sha256) {
-        throw new Error(`Companion SHA-256 mismatch: ${packagePath}`);
-      }
-      files.push({
+      discovered.push({
         absolutePath,
         packagePath,
         size: fileStats.size,
-        executable: Boolean(companion),
-        crc32: hashes.crc32,
-        sha256: hashes.sha256,
+        mode: fileStats.mode,
       });
     }
   }
 
   await visit(pluginDirectory, "");
+
+  const files: ScannedFile[] = new Array(discovered.length);
+  let nextIndex = 0;
+  let aborted = false;
+  const workerCount = Math.min(DIRECTORY_HASH_CONCURRENCY, Math.max(1, discovered.length));
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (!aborted) {
+      const current = nextIndex;
+      nextIndex += 1;
+      if (current >= discovered.length) return;
+      try {
+        const entry = discovered[current];
+        const hashes = await hashFile(entry.absolutePath, PACKAGE_LIMITS.singleFileBytes, {
+          computeCrc32,
+        });
+        if (aborted) return;
+        if (hashes.size !== entry.size || hashes.mode !== entry.mode) {
+          throw new Error(`Package source changed while it was being scanned: ${entry.packagePath}`);
+        }
+        const isExecutable = isExecutablePackageFile(entry.packagePath, hashes.mode);
+        if (isExecutable && !companionPaths.has(entry.packagePath)) {
+          throw new Error(`Executable file is not declared as a companion: ${entry.packagePath}`);
+        }
+        const companion = companionPaths.get(entry.packagePath);
+        if (companion && companion.sha256 !== hashes.sha256) {
+          throw new Error(`Companion SHA-256 mismatch: ${entry.packagePath}`);
+        }
+        files[current] = {
+          absolutePath: entry.absolutePath,
+          packagePath: entry.packagePath,
+          size: entry.size,
+          executable: Boolean(companion),
+          crc32: hashes.crc32,
+          sha256: hashes.sha256,
+        };
+      } catch (error) {
+        aborted = true;
+        throw error;
+      }
+    }
+  }));
   assertManifestSnapshotMatches(
     manifestSource,
     files.find(({ packagePath }) => packagePath === "netcatty.plugin.json"),
@@ -292,9 +343,10 @@ async function scanPackageDirectory(
   const packagedPaths = new Set(files.map(({ packagePath }) => packagePath));
   const requiredPaths = [
     "netcatty.plugin.json",
+    ...packageIconPaths(manifest.icon),
     manifest.main.browser,
     manifest.main.node,
-    ...(manifest.contributes?.views ?? []).map(({ entry }) => entry),
+    ...(manifest.contributes?.themes ?? []).map(({ entry }) => entry),
     ...(manifest.contributes?.commands ?? []).flatMap(({ icon }) => packageIconPaths(icon)),
     ...(manifest.contributes?.menus ?? []).flatMap(({ icon }) => packageIconPaths(icon)),
     ...(manifest.contributes?.views ?? []).flatMap(({ icon }) => packageIconPaths(icon)),
@@ -304,6 +356,18 @@ async function scanPackageDirectory(
     if (!packagedPaths.has(requiredPath)) {
       throw new Error(`Manifest references a missing package file: ${requiredPath}`);
     }
+  }
+  for (const iconPath of packageIconPaths(manifest.icon)) {
+    const file = files.find((entry) => entry.packagePath === iconPath)!;
+    if (file.size > PLUGIN_BRAND_ICON_MAX_BYTES) throw new Error('Plugin brand icon exceeds size limit');
+    const handle = await open(file.absolutePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    try {
+      const stats = await handle.stat();
+      if (!stats.isFile() || stats.size !== file.size) throw new Error('Brand icon changed during packaging');
+      const bytes = await handle.readFile();
+      if (createHash('sha256').update(bytes).digest('hex') !== file.sha256) throw new Error('Brand icon changed during packaging');
+      inspectPluginBrandIcon(bytes, iconPath);
+    } finally { await handle.close(); }
   }
   return files.sort(sortPackagePaths);
 }
@@ -481,16 +545,20 @@ export async function validatePluginDirectory(
 ): Promise<PluginDirectoryValidationResult> {
   const sourceDirectory = path.resolve(pluginDirectory);
   const manifestSource = await readValidatedManifestSource(sourceDirectory);
-  const files = await scanPackageDirectory(sourceDirectory, manifestSource, options);
+  const files = await scanPackageDirectory(sourceDirectory, manifestSource, {
+    ...options,
+    computeCrc32: false,
+  });
   return {
     manifest: manifestSource.manifest,
     fileCount: files.length,
     uncompressedBytes: files.reduce((sum, file) => sum + file.size, 0),
     contentSha256: computePackageContentSha256(files),
+    fileHashes: Object.freeze(Object.fromEntries(files.map((file) => [file.packagePath, file.sha256]))),
   };
 }
 
-function openZip(filePath: string): Promise<ZipFile> {
+function openZip(filePath: string, autoClose = true): Promise<ZipFile> {
   return new Promise((resolve, reject) => {
     yauzl.open(
       filePath,
@@ -498,7 +566,7 @@ function openZip(filePath: string): Promise<ZipFile> {
       // AssertByteCountStream that rejects an overflowing chunk before it is
       // forwarded to readEntry(). Combined with the metadata limits below,
       // captured manifest contents cannot exceed PACKAGE_LIMITS.manifestBytes.
-      { lazyEntries: true, decodeStrings: true, strictFileNames: true, validateEntrySizes: true },
+      { lazyEntries: true, autoClose, decodeStrings: true, strictFileNames: true, validateEntrySizes: true },
       (error, zipFile) => {
         if (error || !zipFile) reject(error ?? new Error("Unable to open plugin archive"));
         else resolve(zipFile);
@@ -645,9 +713,11 @@ async function inspectPluginPackage(
   if (archiveStats.size > PACKAGE_LIMITS.archiveBytes) {
     throw new Error(`Plugin archive exceeds ${PACKAGE_LIMITS.archiveBytes} bytes`);
   }
-  const zipFile = await openZip(archivePath);
+  const zipFile = await openZip(archivePath, false);
+  try {
   const registry = new PackagePathRegistry();
   const entries = new Map<string, {
+    zipEntry: Entry;
     contents?: Buffer;
     mode: number;
     sha256: string;
@@ -704,6 +774,7 @@ async function inspectPluginPackage(
             throw new Error(`ZIP entry integrity check failed: ${packagePath}`);
           }
           entries.set(packagePath, {
+            zipEntry: entry,
             contents: result.contents,
             mode,
             sha256: result.sha256,
@@ -733,9 +804,10 @@ async function inspectPluginPackage(
     }
   }
   const requiredPaths = [
+    ...packageIconPaths(manifest.icon),
     manifest.main.browser,
     manifest.main.node,
-    ...(manifest.contributes?.views ?? []).map(({ entry }) => entry),
+    ...(manifest.contributes?.themes ?? []).map(({ entry }) => entry),
     ...(manifest.contributes?.commands ?? []).flatMap(({ icon }) => packageIconPaths(icon)),
     ...(manifest.contributes?.menus ?? []).flatMap(({ icon }) => packageIconPaths(icon)),
     ...(manifest.contributes?.views ?? []).flatMap(({ icon }) => packageIconPaths(icon)),
@@ -744,6 +816,17 @@ async function inspectPluginPackage(
     if (!entries.has(requiredPath)) {
       throw new Error(`Manifest references a missing package file: ${requiredPath}`);
     }
+  }
+  // The manifest may follow its assets in ZIP order. Keep the same verified
+  // descriptor open, then capture only the (at most two) declared brand images.
+  // Non-logo images remain streamed regardless of extension or size.
+  for (const iconPath of new Set(packageIconPaths(manifest.icon))) {
+    const record = entries.get(iconPath);
+    if (!record || record.size > PLUGIN_BRAND_ICON_MAX_BYTES) throw new Error('Brand icon is missing or exceeds size limit');
+    const result = await readEntry(zipFile, record.zipEntry, true);
+    if (!result.contents || result.sha256 !== record.sha256 || result.bytes !== record.size
+      || result.crc32 !== record.zipEntry.crc32) throw new Error('Brand icon changed during archive validation');
+    inspectPluginBrandIcon(result.contents, iconPath);
   }
   for (const [companionPath, companion] of declaredCompanions) {
     const entry = entries.get(companionPath);
@@ -768,7 +851,11 @@ async function inspectPluginPackage(
       executable: declaredCompanions.has(packagePath),
     })),
   );
-  return { manifest, fileCount: entries.size, uncompressedBytes: totalBytes, contentSha256 };
+  const fileHashes = Object.freeze(
+    Object.fromEntries([...entries].map(([packagePath, entry]) => [packagePath, entry.sha256])),
+  );
+  return { manifest, fileCount: entries.size, uncompressedBytes: totalBytes, contentSha256, fileHashes };
+  } finally { zipFile.close(); }
 }
 
 export async function validatePluginPackage(

@@ -52,6 +52,7 @@ import {
 import { buildSshNoteLinkOpenHost } from "../../domain/sshDeepLink";
 import { copyToClipboard } from "../keychain/utils";
 import { toast } from "../ui/toast";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { cn } from "../../lib/utils";
 import { FixedSizeVirtualList, type FixedSizeVirtualListHandle } from "../ui/FixedSizeVirtualList";
 import type { Host } from "../../types";
@@ -60,9 +61,10 @@ import {
   resolveNoteClipboardPaste,
   shouldInsertClipboardTextAsMarkdown,
   shouldInterceptResolvedNotePaste,
-} from "./noteClipboardPaste";
+} from "../../domain/notes/clipboardPaste";
 import { annotateNoteImageSizes } from "./noteImageLayout";
 import { renderNoteMathFormula } from "./noteMathRenderer";
+import { createNoteCodeTooltipExtensions } from "./noteCodeTooltips";
 import {
   EMPTY_ACTIVE_FORMATS,
   type ActiveTextFormats,
@@ -81,7 +83,7 @@ export {
   resolveNoteClipboardPaste,
   shouldInterceptResolvedNotePaste,
   convertClipboardHtmlToMarkdown,
-} from "./noteClipboardPaste";
+} from "../../domain/notes/clipboardPaste";
 
 import { NoteSourceEditor, type NoteSourceEditorHandle } from "./NoteSourceEditor";
 import { NoteFindBar } from "./NoteFindBar";
@@ -947,6 +949,14 @@ export const InlineMarkdownEditor = React.memo(
     });
 
     const containerRef = useRef<HTMLDivElement>(null);
+    // MDXEditor portals .mdxeditor-popup-container to document.body unless
+    // overlayContainer is set. Notes stays mounted and is only CSS-hidden, so a
+    // body portal would leave the link preview toolbar over other pages (#4257).
+    const [overlayContainer, setOverlayContainer] = useState<HTMLElement | null>(null);
+    const setEditorContainer = useCallback((node: HTMLDivElement | null) => {
+      containerRef.current = node;
+      setOverlayContainer((current) => (current === node ? current : node));
+    }, []);
 
     const getSelectedText = useCallback((): string => {
       const container = containerRef.current;
@@ -1219,7 +1229,16 @@ export const InlineMarkdownEditor = React.memo(
     codeBlockPlugin({ defaultCodeBlockLanguage: "" }),
     codeMirrorPlugin({
       codeBlockLanguages: NOTE_CODE_BLOCK_LANGUAGES,
-      codeMirrorExtensions: NOTE_CODE_MIRROR_EXTENSIONS,
+      codeMirrorExtensions: [
+        ...NOTE_CODE_MIRROR_EXTENSIONS,
+        ...createNoteCodeTooltipExtensions(
+          typeof document === "undefined" ? undefined : document.body,
+          // Tooltips escape clipped code blocks via the body parent; bound
+          // their placement to this notes editor so a completion near a pane
+          // edge flips or shrinks instead of rendering over an adjacent pane.
+          () => containerRef.current,
+        ),
+      ],
     }),
     markdownShortcutPlugin(),
     noteEditorDialogBridgePlugin({
@@ -2070,7 +2089,7 @@ export const InlineMarkdownEditor = React.memo(
 
   return (
     <div
-      ref={containerRef}
+      ref={setEditorContainer}
       className="relative flex h-full flex-col"
       data-note-editor="true"
       style={{
@@ -2134,18 +2153,25 @@ export const InlineMarkdownEditor = React.memo(
         onFindPrevious={noteFind.findPrevious}
       />
       {editorMode === "edit" && linkAction && (
-        <button
-          type="button"
-          data-note-link-action="true"
-          title={`打开 ${linkAction.label}`}
-          className="absolute z-40 flex h-7 w-7 items-center justify-center rounded-md bg-popover text-muted-foreground shadow-sm hover:bg-secondary hover:text-foreground"
-          style={{ left: linkAction.left, top: linkAction.top }}
-          onPointerDown={(event) => activateLinkAction(event, linkAction)}
-          onMouseDown={(event) => activateLinkAction(event, linkAction)}
-          onClick={(event) => activateLinkAction(event, linkAction)}
-        >
-          <ExternalLink size={14} />
-        </button>
+        <TooltipProvider delayDuration={300}>
+          <Tooltip>
+            <TooltipTrigger asChild>
+              <button
+                type="button"
+                data-note-link-action="true"
+                aria-label={`打开 ${linkAction.label}`}
+                className="absolute z-40 flex h-7 w-7 items-center justify-center rounded-md bg-popover text-muted-foreground shadow-sm hover:bg-secondary hover:text-foreground"
+                style={{ left: linkAction.left, top: linkAction.top }}
+                onPointerDown={(event) => activateLinkAction(event, linkAction)}
+                onMouseDown={(event) => activateLinkAction(event, linkAction)}
+                onClick={(event) => activateLinkAction(event, linkAction)}
+              >
+                <ExternalLink size={14} />
+              </button>
+            </TooltipTrigger>
+            <TooltipContent side="top">{`打开 ${linkAction.label}`}</TooltipContent>
+          </Tooltip>
+        </TooltipProvider>
       )}
       {hostPicker.open && (
         <div
@@ -2249,6 +2275,7 @@ export const InlineMarkdownEditor = React.memo(
         <MDXEditor
           key={editorMode}
           ref={editorRef}
+          overlayContainer={overlayContainer ?? undefined}
           markdown={
             mdxRetry !== null && value === mdxRetry.staleValue
               ? normalizeNotePublicAssetPaths(mdxRetry.markdown)

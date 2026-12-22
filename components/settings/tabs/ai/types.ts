@@ -175,11 +175,7 @@ export interface ProviderFormState {
   iconDataUrl: string;        // "" means no upload override
 }
 
-export interface FetchedModel {
-  id: string;
-  name?: string;
-  contextWindow?: number;
-}
+export type { DiscoveredModel as FetchedModel } from "../../../../infrastructure/ai/discoveredModelMetadata";
 
 export interface FetchBridge {
   aiFetch?: (url: string, method?: string, headers?: Record<string, string>, body?: string, providerId?: string, skipHostCheck?: boolean, followRedirects?: boolean, skipTLSVerify?: boolean) => Promise<{ ok: boolean; status?: number; data: string; error?: string }>;
@@ -189,13 +185,13 @@ export interface FetchBridge {
 export interface NetcattyAiBridge {
   aiDiscoverAgents?: (options?: { refreshShellEnv?: boolean; apiKeyPresent?: boolean }) => Promise<Array<AgentPathInfo & { command: string }>>;
   aiPrewarmShellEnv?: () => Promise<{ ok: boolean; error?: string }>;
-  aiCodexGetIntegration?: (options?: { refreshShellEnv?: boolean; validateChatGptAuth?: boolean; codexPath?: string }) => Promise<CodexIntegrationStatus>;
-  aiCodexStartLogin?: (options?: { codexPath?: string }) => Promise<{ ok: boolean; session?: CodexLoginSession; error?: string }>;
+  aiCodexGetIntegration?: (options?: { refreshShellEnv?: boolean; validateChatGptAuth?: boolean; codexPath?: string; agentEnv?: Record<string, string> }) => Promise<CodexIntegrationStatus>;
+  aiCodexStartLogin?: (options?: { codexPath?: string; agentEnv?: Record<string, string> }) => Promise<{ ok: boolean; session?: CodexLoginSession; error?: string }>;
   aiCodexGetLoginSession?: (sessionId: string) => Promise<{ ok: boolean; session?: CodexLoginSession; error?: string }>;
   aiCodexCancelLogin?: (sessionId: string) => Promise<{ ok: boolean; found?: boolean; session?: CodexLoginSession; error?: string }>;
-  aiCodexLogout?: (options?: { codexPath?: string }) => Promise<{ ok: boolean; state?: CodexIntegrationState; isConnected?: boolean; rawOutput?: string; logoutOutput?: string; error?: string }>;
+  aiCodexLogout?: (options?: { codexPath?: string; agentEnv?: Record<string, string> }) => Promise<{ ok: boolean; state?: CodexIntegrationState; isConnected?: boolean; rawOutput?: string; logoutOutput?: string; error?: string }>;
   aiResolveCli?: (params: { command: string; customPath?: string; refreshShellEnv?: boolean; apiKeyPresent?: boolean }) => Promise<AgentPathInfo>;
-  aiSdkAgentListModels?: (sdkBackend: string, cwd?: string, providerId?: string, chatSessionId?: string, agentEnv?: Record<string, string>, agentCommand?: string, codexRuntime?: 'sdk' | 'app-server') => Promise<{ ok: boolean; models?: Array<{ id: string; name: string; description?: string; thinkingLevels?: string[]; defaultThinkingLevel?: string }>; currentModelId?: string | null; error?: string }>;
+  aiSdkAgentListModels?: (sdkBackend: string, cwd?: string, providerId?: string, chatSessionId?: string, agentEnv?: Record<string, string>, agentCommand?: string, codexRuntime?: 'sdk' | 'app-server', force?: boolean, cacheOnly?: boolean) => Promise<{ ok: boolean; models?: Array<{ id: string; name: string; description?: string; thinkingLevels?: string[]; defaultThinkingLevel?: string }>; currentModelId?: string | null; warning?: string; source?: 'live' | 'last-known-good'; fetchedAt?: string; error?: string }>;
   codexAppServerGetStatus?: (agentCommand?: string, agentEnv?: Record<string, string>) => Promise<{ ok: boolean; available: boolean; error?: string }>;
   aiMcpClientGet?: () => Promise<McpClientStateResult>;
   aiMcpClientOpenFile?: () => Promise<McpClientStateResult>;
@@ -220,7 +216,19 @@ export interface NetcattyAiBridge {
     mode?: 'temporary' | 'persistent';
     idleTimeoutMinutes?: number;
     sessionIdleTimeoutMinutes?: number;
+    redaction?: import("../../../../application/state/useExternalMcpToggleState").ExternalMcpRedactionSettings;
+    httpEnabled?: boolean;
+    httpPort?: number;
+    httpAllowCustomBind?: boolean;
+    httpListenAddress?: string;
+    httpClientHost?: string;
+    rotateHttpToken?: boolean;
   }) => Promise<Record<string, unknown>>;
+  externalMcpGetUniversalSetupPrompt?: () => Promise<{
+    ok: boolean;
+    prompt?: string;
+    error?: string | null;
+  }>;
   externalMcpCodexGetStatus?: () => Promise<Record<string, unknown>>;
   externalMcpCodexAdd?: () => Promise<Record<string, unknown>>;
   externalMcpClaudeGetStatus?: () => Promise<Record<string, unknown>>;
@@ -273,6 +281,18 @@ export const AGENT_DEFAULTS: Record<string, Omit<ExternalAgentConfig, "id" | "co
     icon: "grok",
     sdkBackend: "grok",
   },
+  agy: {
+    name: "Antigravity CLI",
+    args: [],
+    icon: "agy",
+    sdkBackend: "agy",
+  },
+  mimo: {
+    name: "MiMo Code",
+    args: [],
+    icon: "mimo",
+    sdkBackend: "mimo",
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -302,6 +322,9 @@ export function normalizeCodexBridgeError(error: unknown): string {
 export type SettingsIconId = AIProviderId | "claude" | "copilot" | "codebuddy" | "opencode";
 
 export const SETTINGS_ICON_PATHS: Record<SettingsIconId, string> = {
+  hualong: "/ai/providers/hualong-ai.png",
+  zhenapi: "/ai/providers/zhenapi.svg",
+  marucode: "/ai/providers/marucode.png",
   openai: "/ai/providers/openai.svg",
   anthropic: "/ai/providers/anthropic.svg",
   claude: "/ai/agents/claude.svg",
@@ -311,6 +334,7 @@ export const SETTINGS_ICON_PATHS: Record<SettingsIconId, string> = {
   google: "/ai/providers/google.svg",
   ollama: "/ai/providers/ollama.svg",
   openrouter: "/ai/providers/openrouter.svg",
+  "opencode-go": "/ai/providers/opencode-go.svg",
   qwen: "/ai/providers/qwen.svg",
   deepseek: "/ai/providers/deepseek.svg",
   kimi: "/ai/providers/kimi.svg",
@@ -321,6 +345,9 @@ export const SETTINGS_ICON_PATHS: Record<SettingsIconId, string> = {
 };
 
 export const SETTINGS_ICON_COLORS: Record<SettingsIconId, string> = {
+  hualong: "border border-border/60 bg-white p-0.5",
+  zhenapi: "bg-[#0E100B]",
+  marucode: "border border-border/60 bg-[#FFF9EC]",
   openai: "bg-emerald-600",
   anthropic: "bg-orange-600",
   claude: "bg-orange-600",
@@ -330,6 +357,7 @@ export const SETTINGS_ICON_COLORS: Record<SettingsIconId, string> = {
   google: "bg-blue-600",
   ollama: "bg-purple-600",
   openrouter: "bg-pink-600",
+  "opencode-go": "bg-[#131010]",
   qwen: "bg-[#615CED]",
   deepseek: "bg-[#4D6BFE]",
   kimi: "bg-zinc-800",
@@ -338,6 +366,12 @@ export const SETTINGS_ICON_COLORS: Record<SettingsIconId, string> = {
   mimo: "bg-[#FF6900]",
   custom: "bg-zinc-600",
 };
+
+/**
+ * Built-in icons that already carry their own full-color brand background.
+ * They render without the monochrome invert filter and fill the badge.
+ */
+export const FULL_COLOR_PROVIDER_ICONS: ReadonlySet<SettingsIconId> = new Set(["hualong", "zhenapi", "marucode", "opencode-go"]);
 
 // ---------------------------------------------------------------------------
 // Extra brand icons (lobe-icons subset, MIT) for ProviderConfig.iconId
@@ -351,13 +385,18 @@ export interface BuiltinProviderIcon {
   label: string;
   /** Suggested display name when picking this preset (auto-fills ProviderConfig.name). */
   name: string;
-  /** Absolute URL of the SVG asset. */
+  /** Absolute URL of the SVG/PNG asset. */
   path: string;
-  /** Background tint applied behind the monochrome glyph. */
+  /** Background tint applied behind the glyph. */
   bgColor: string;
+  /** True when the asset already carries full-color branding and should not be monochrome-inverted. */
+  fullColor?: boolean;
 }
 
 export const BUILTIN_PROVIDER_ICONS: BuiltinProviderIcon[] = [
+  { id: "hualong", label: "HuaLongAI", name: "HuaLongAI", path: "/ai/providers/hualong-ai.png", bgColor: "border border-border/60 bg-white p-0.5", fullColor: true },
+  { id: "zhenapi", label: "ZhenAPI", name: "ZhenAPI", path: "/ai/providers/zhenapi.svg", bgColor: "bg-[#0E100B]", fullColor: true },
+  { id: "marucode", label: "MaruCode", name: "MaruCode", path: "/ai/providers/marucode.png", bgColor: "border border-border/60 bg-[#FFF9EC]", fullColor: true },
   { id: "anthropic", label: "Anthropic", name: "Anthropic", path: "/ai/providers/anthropic.svg", bgColor: "bg-orange-600" },
   { id: "openai", label: "OpenAI", name: "OpenAI", path: "/ai/providers/openai.svg", bgColor: "bg-emerald-600" },
   { id: "google", label: "Google", name: "Google", path: "/ai/providers/google.svg", bgColor: "bg-blue-600" },

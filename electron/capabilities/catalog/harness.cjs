@@ -2,7 +2,7 @@
 
 const { CAPABILITY_STATUS } = require("../constants.cjs");
 
-/** Catty-only harness tools (sidebar agent; renderer-local; not MCP/CLI). */
+/** Renderer-local harness tools; terminal reading also exposes a scoped MCP entry. */
 /** @type {import("../types.cjs").CapabilityDefinition[]} */
 const HARNESS_CAPABILITIES = [
   {
@@ -61,6 +61,7 @@ const HARNESS_CAPABILITIES = [
   },
   {
     id: "harness.terminal.read_context",
+    agentKinds: ["sidebar", "global"],
     domain: "harness",
     status: CAPABILITY_STATUS.IMPLEMENTED,
     description: "Read a bounded slice of the current terminal screen or scrollback from the active AI scope.",
@@ -75,6 +76,46 @@ const HARNESS_CAPABILITIES = [
     },
     surfaces: {
       catty: { toolName: "terminal_read_context" },
+      builtin: { rpcMethod: "netcatty/readContext", mcpTool: "terminal_read_context" },
+    },
+  },
+  {
+    id: "harness.remote_desktop.read_screen",
+    agentKinds: ["sidebar", "global"],
+    domain: "harness",
+    status: CAPABILITY_STATUS.IMPLEMENTED,
+    description: "Capture a read-only screenshot of a connected VNC or RDP remote desktop session in the active AI scope.",
+    policy: {
+      write: false,
+      sensitiveRead: true,
+      longRunning: false,
+      requiresChatSession: true,
+      bypassesObserverBlock: false,
+      bypassesApproval: true,
+      bypassesChatCancel: true,
+    },
+    surfaces: {
+      catty: { toolName: "remote_desktop_read_screen" },
+      builtin: { rpcMethod: "netcatty/readRemoteScreen", mcpTool: "remote_desktop_read_screen" },
+    },
+  },
+  {
+    id: "harness.remote_desktop.act",
+    agentKinds: ["sidebar"],
+    domain: "harness",
+    status: CAPABILITY_STATUS.IMPLEMENTED,
+    description: "Perform mouse and keyboard actions on a connected VNC or RDP remote desktop session in the active AI scope.",
+    policy: {
+      write: true,
+      sensitiveRead: false,
+      longRunning: false,
+      requiresChatSession: true,
+      bypassesObserverBlock: false,
+      bypassesApproval: false,
+      bypassesChatCancel: false,
+    },
+    surfaces: {
+      catty: { toolName: "remote_desktop_act" },
     },
   },
   {

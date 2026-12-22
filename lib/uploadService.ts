@@ -54,6 +54,24 @@ const getRootDropLocalPath = (rootName: string, entries: DropEntry[]): string | 
 const isUploadableFileEntry = (entry: DropEntry): boolean =>
   !entry.isDirectory && (!!entry.file || !!getDropEntryLocalPath(entry));
 
+/**
+ * Check that a File without a local path can be read before staging it, so an
+ * unreadable one never becomes an empty upload. Reads one byte, or an empty
+ * file as a whole: empty files that can be read still upload.
+ */
+const canReadFileContent = async (file: File): Promise<boolean> => {
+  try {
+    await (file.size > 0 ? file.slice(0, 1) : file).arrayBuffer();
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+const unreadableFileError = (fileName: string): string => (
+  `Cannot read "${fileName}". If it was dragged directly out of an archive, extract it first and upload the extracted file.`
+);
+
 export interface UploadScanningTask {
   taskId: string;
   complete: () => void;
@@ -781,9 +799,17 @@ async function uploadEntries(
     entryTargetPath: string,
     standaloneTransferId: string,
     fileTotalBytes: number,
-  ): Promise<{ cancelled?: boolean; error?: string }> => {
+  ): Promise<{ cancelled?: boolean; error?: string; warning?: string }> => {
+    if (controller?.isCancelled(standaloneTransferId)) return { cancelled: true };
     let localFilePath = getDropEntryLocalPath(entry);
     let ownedTempPath: string | undefined;
+
+    if (!localFilePath && entry.file) {
+      const readable = await canReadFileContent(entry.file);
+      // Nothing is registered for cancellation during the check, so look again before staging.
+      if (controller?.isCancelled(standaloneTransferId)) return { cancelled: true };
+      if (!readable) return { error: unreadableFileError(entry.file.name) };
+    }
 
     if (
       !localFilePath
@@ -797,13 +823,13 @@ async function uploadEntries(
         ownedTempPath = await bridge.stageUploadFile(entry.file, standaloneTransferId);
       } catch (error) {
         controller?.removeActiveTransfer(standaloneTransferId);
-        if (controller?.isCancelled() || /cancel/i.test(error instanceof Error ? error.message : String(error))) {
+        if (controller?.isCancelled(standaloneTransferId) || /cancel/i.test(error instanceof Error ? error.message : String(error))) {
           return { cancelled: true };
         }
         throw error;
       }
       localFilePath = ownedTempPath;
-      if (controller?.isCancelled()) {
+      if (controller?.isCancelled(standaloneTransferId)) {
         await bridge.deleteTempFile(ownedTempPath).catch(() => {});
         return { cancelled: true };
       }
@@ -814,7 +840,7 @@ async function uploadEntries(
         const fileTransferId = standaloneTransferId;
         controller?.addActiveTransfer(fileTransferId);
 
-        let streamResult: { transferId: string; totalBytes?: number; error?: string; cancelled?: boolean } | undefined;
+        let streamResult: { transferId: string; totalBytes?: number; error?: string; cancelled?: boolean; warning?: string } | undefined;
         try {
           streamResult = await bridge.startStreamTransfer({
               transferId: fileTransferId,
@@ -838,6 +864,7 @@ async function uploadEntries(
         if (streamResult?.error) {
           return { error: streamResult.error };
         }
+        return streamResult?.warning ? { warning: streamResult.warning } : {};
       } else {
         if (!entry.file) {
           return { error: "No local file data available" };
@@ -854,6 +881,9 @@ async function uploadEntries(
         }
       }
       return {};
+    } catch (error) {
+      if (controller?.isCancelled(standaloneTransferId)) return { cancelled: true };
+      throw error;
     } finally {
       if (ownedTempPath) {
         controller?.removeActiveTransfer(standaloneTransferId);
@@ -937,6 +967,30 @@ async function uploadEntries(
     settleTask(taskId, settle);
   };
 
+  const updateFolder = (id: string, bytes: number | null) => {
+    const progress = bundleProgress.get(id);
+    if (!progress) return;
+    // A cancelled file leaves the total, even when its result arrives last.
+    if (bytes === null) progress.fileCount--;
+    else {
+      progress.completedCount++;
+      progress.completedFilesBytes += bytes;
+    }
+    const { completedCount, fileCount } = progress;
+    progress.transferredBytes = completedCount;
+    if (!fileCount) {
+      settleTask(id, taskId => callbacks?.onTaskCancelled?.(taskId));
+      return;
+    }
+    callbacks?.onTaskProgress?.(id, {
+      transferred: completedCount, total: fileCount,
+      percent: completedCount / fileCount * 100, speed: 0,
+    });
+    if (completedCount === fileCount) {
+      settleTask(id, taskId => callbacks?.onTaskCompleted?.(taskId, fileCount));
+    }
+  };
+
   const uploadConcurrency = resolveSftpTransferConcurrency(
     () => fileTransferConcurrency,
   );
@@ -969,6 +1023,12 @@ async function uploadEntries(
           );
 
           if (uploadResult.cancelled) {
+            if (!controller?.isCancelled()) {
+              settleFileTask(bundledChildTaskId || standaloneTransferId, lifecycleManaged, (taskId) => callbacks?.onTaskCancelled?.(taskId));
+              if (bundleTaskId) updateFolder(bundleTaskId, null);
+              results.push({ fileName: entry.relativePath, success: false, cancelled: true });
+              continue;
+            }
             wasCancelled = true;
             settleFileTask(bundledChildTaskId, lifecycleManaged, (taskId) => callbacks?.onTaskCancelled?.(taskId));
             settleTask(bundleTaskId ?? "", (taskId) => callbacks?.onTaskCancelled?.(taskId));
@@ -980,36 +1040,15 @@ async function uploadEntries(
             throw new Error(uploadResult.error);
           }
 
-          results.push({ fileName: entry.relativePath, success: true });
+          if (uploadResult.warning) {
+            callbacks?.onTaskWarning?.(bundledChildTaskId || standaloneTransferId, uploadResult.warning);
+          }
+          results.push({ fileName: entry.relativePath, success: true, ...(uploadResult.warning ? { warning: uploadResult.warning } : {}) });
 
           // Update progress tracking
           if (bundleTaskId) {
-            const progress = bundleProgress.get(bundleTaskId);
-            if (bundledChildTaskId) {
-              settleFileTask(bundledChildTaskId, lifecycleManaged, (taskId) => callbacks?.onTaskCompleted?.(taskId, fileTotalBytes));
-            }
-            if (progress) {
-              progress.completedCount++;
-              progress.completedFilesBytes += fileTotalBytes;
-              progress.transferredBytes = progress.completedCount;
-
-              if (progress.completedCount >= progress.fileCount) {
-                callbacks?.onTaskProgress?.(bundleTaskId, {
-                  transferred: progress.fileCount,
-                  total: progress.fileCount,
-                  speed: 0,
-                  percent: 100,
-                });
-                settleTask(bundleTaskId, (taskId) => callbacks?.onTaskCompleted?.(taskId, progress.fileCount));
-              } else {
-                callbacks?.onTaskProgress?.(bundleTaskId, {
-                  transferred: progress.completedCount,
-                  total: progress.fileCount,
-                  speed: 0,
-                  percent: progress.fileCount > 0 ? (progress.completedCount / progress.fileCount) * 100 : 0,
-                });
-              }
-            }
+            settleFileTask(bundledChildTaskId, lifecycleManaged, (taskId) => callbacks?.onTaskCompleted?.(taskId, fileTotalBytes));
+            updateFolder(bundleTaskId, fileTotalBytes);
           } else if (standaloneTransferId) {
             settleFileTask(standaloneTransferId, lifecycleManaged, (taskId) => callbacks?.onTaskCompleted?.(taskId, fileTotalBytes));
           }

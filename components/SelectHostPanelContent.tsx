@@ -1,3 +1,4 @@
+import { compareHostAddresses } from "../domain/hostAddressSort";
 import {
   Check,
   CheckSquare,
@@ -8,10 +9,11 @@ import {
   Search,
   Square,
 } from 'lucide-react';
-import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { cn } from '../lib/utils';
-import { matchesHostSearchQuery, matchesSearchQuery } from '../lib/searchMatcher';
+import { matchesHostSearchQuery, matchesSearchQuery } from '../domain/searchMatcher';
 import { useI18n } from '../application/i18n/I18nProvider';
+import { usePinyinMatcherVersion } from '../application/state/usePinyinMatcherVersion';
 import {
   collectSelectableHostIdsInGroup,
   getGroupSelectionState,
@@ -20,7 +22,7 @@ import {
 import { Host, ProxyProfile, SSHKey } from '../types';
 import { ManagedSource } from '../domain/models';
 import { DistroAvatar } from './DistroAvatar';
-import HostDetailsPanel from './HostDetailsPanel';
+const HostDetailsPanel = lazy(() => import('./HostDetailsPanel'));
 import { Button } from './ui/button';
 import { Input } from './ui/input';
 import { SortDropdown, SortMode } from './ui/sort-dropdown';
@@ -49,6 +51,7 @@ export interface SelectHostPanelContentProps {
   /** Preferred multi-select path for host/group toggles (selection resolves to host ids). */
   onSelectionChange?: (selectedHostIds: string[]) => void;
   onConfirm: () => void;
+  confirmDisabled?: boolean;
   onNewHost?: () => void;
   availableKeys?: SSHKey[];
   identities?: import('../domain/models').Identity[];
@@ -57,6 +60,8 @@ export interface SelectHostPanelContentProps {
   onSaveHost?: (host: Host) => void;
   onCreateGroup?: (groupPath: string) => void;
   onNewHostPanelOpenChange?: (open: boolean) => void;
+  /** Allow saved local-shell (CMD/PowerShell/...) hosts as targets, e.g. snippet/script runners. */
+  allowLocalHosts?: boolean;
   className?: string;
 }
 
@@ -76,6 +81,7 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
   onSelect,
   onSelectionChange,
   onConfirm,
+  confirmDisabled = false,
   onNewHost,
   availableKeys = [],
   identities = [],
@@ -84,6 +90,7 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
   onSaveHost,
   onCreateGroup,
   onNewHostPanelOpenChange,
+  allowLocalHosts = false,
   className,
 }) => {
   const { t } = useI18n();
@@ -105,9 +112,14 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
     onNewHostPanelOpenChange?.(showNewHostPanel);
   }, [onNewHostPanelOpenChange, showNewHostPanel]);
 
+  // This panel picks hosts for SSH-backed capabilities (tunnels, keychain
+  // key export targets); serial hosts have no SSH session to target and, by
+  // default, neither do local-shell hosts. Snippet/script target pickers pass
+  // `allowLocalHosts` because their domain treats every non-serial host
+  // (including saved CMD/PowerShell shells) as a runnable target.
   const selectableHosts = useMemo(
-    () => hosts.filter((host) => host.protocol !== 'serial'),
-    [hosts],
+    () => hosts.filter((host) => host.protocol !== 'serial' && (allowLocalHosts || host.protocol !== 'local')),
+    [hosts, allowLocalHosts],
   );
   const selectedHostIdSet = useMemo(
     () => new Set(selectedHostIds),
@@ -175,7 +187,9 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
     return groups;
   }, [allGroupPaths, currentPath, groupHostCounts]);
 
+  const pinyinMatcherVersion = usePinyinMatcherVersion();
   const filteredHosts = useMemo(() => {
+    void pinyinMatcherVersion;
     let result = selectableHosts;
 
     if (currentPath) {
@@ -200,6 +214,8 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
 
     result = [...result].sort((a, b) => {
       switch (sortMode) {
+        case 'ip':
+          return compareHostAddresses(a.hostname, b.hostname) || a.label.localeCompare(b.label);
         case 'az':
           return a.label.localeCompare(b.label);
         case 'za':
@@ -214,7 +230,7 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
     });
 
     return result;
-  }, [selectableHosts, currentPath, searchQuery, selectedTags, sortMode]);
+  }, [selectableHosts, currentPath, searchQuery, selectedTags, sortMode, pinyinMatcherVersion]);
 
   const breadcrumbs = useMemo(() => {
     if (!currentPath) return [];
@@ -418,7 +434,7 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
           data-active={isActive ? 'true' : undefined}
           className={cn(
             'flex h-full min-h-0 items-center gap-2.5 overflow-hidden rounded-lg px-2.5 transition-colors',
-            isActive ? 'bg-primary/10 ring-1 ring-primary/40' : 'hover:bg-muted/70',
+            isActive ? 'bg-primary/10' : 'hover:bg-muted/70',
           )}
           onClick={() => {
             if (navIndex >= 0) setActiveNavIndex(navIndex);
@@ -476,9 +492,7 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
         aria-label={t('selectHost.toggleHost', { name: host.label })}
         className={cn(
           'flex h-full min-h-0 cursor-pointer items-center gap-2.5 overflow-hidden rounded-lg px-2.5 transition-colors',
-          isSelected ? 'bg-muted' : isActive ? 'bg-primary/10' : 'hover:bg-muted/70',
-          // Keep keyboard cursor visible even when the host is already selected.
-          isActive && 'ring-1 ring-primary/40',
+          isActive ? 'bg-primary/10' : isSelected ? 'bg-muted' : 'hover:bg-muted/70',
         )}
         onClick={() => {
           if (navIndex >= 0) setActiveNavIndex(navIndex);
@@ -634,7 +648,7 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
         <div className="px-4 py-3 border-t border-border/60 shrink-0">
           <Button
             className="w-full"
-            disabled={selectedHostIds.length === 0}
+            disabled={confirmDisabled || selectedHostIds.length === 0}
             onClick={onConfirm}
           >
             {multiSelect
@@ -644,21 +658,23 @@ export const SelectHostPanelContent: React.FC<SelectHostPanelContentProps> = ({
         </div>
 
         {showNewHostPanel && onSaveHost ? (
-          <HostDetailsPanel
-            initialData={null}
-            availableKeys={availableKeys}
-            identities={identities}
-            proxyProfiles={proxyProfiles}
-            groups={customGroups}
-            managedSources={managedSources}
-            allHosts={hosts}
-            onSave={(host) => {
-              onSaveHost(host);
-              setShowNewHostPanel(false);
-            }}
-            onCancel={() => setShowNewHostPanel(false)}
-            onCreateGroup={onCreateGroup}
-          />
+          <Suspense fallback={null}>
+            <HostDetailsPanel
+              initialData={null}
+              availableKeys={availableKeys}
+              identities={identities}
+              proxyProfiles={proxyProfiles}
+              groups={customGroups}
+              managedSources={managedSources}
+              allHosts={hosts}
+              onSave={(host) => {
+                onSaveHost(host);
+                setShowNewHostPanel(false);
+              }}
+              onCancel={() => setShowNewHostPanel(false)}
+              onCreateGroup={onCreateGroup}
+            />
+          </Suspense>
         ) : null}
       </div>
     </TooltipProvider>

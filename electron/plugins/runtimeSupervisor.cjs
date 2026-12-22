@@ -1,5 +1,7 @@
 "use strict";
 
+const { describePluginRuntime } = require("../../domain/pluginRuntimePolicy.cjs");
+
 const { randomUUID } = require("node:crypto");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
@@ -10,7 +12,7 @@ const {
   PLUGIN_CRASH_QUARANTINE_THRESHOLD,
   PLUGIN_CRASH_WINDOW_MS,
 } = require("./constants.cjs");
-const { PluginLogger } = require("./pluginLogger.cjs");
+const { PluginLogger, redactLogValue } = require("./pluginLogger.cjs");
 const { PluginRpcError, RPC_ERRORS, raceWithAbort } = require("./rpcRouter.cjs");
 const {
   assertHostMethod,
@@ -43,19 +45,22 @@ function freezeJson(value) {
 }
 
 function resolveDefaultRuntimeKind({ plugin }) {
-  const requiresPrivilegedTerminalPipeline = plugin.manifest.contributes?.providers?.some((provider) => (
-    provider.kind === "terminal.interceptor.input"
-    || provider.kind === "terminal.interceptor.output"
-  ));
-  if (plugin.manifest.companionExecutables?.length || requiresPrivilegedTerminalPipeline) {
-    return "utility";
+  return describePluginRuntime(plugin.manifest).defaultRuntimeKind;
+}
+
+function sanitizeHostErrorMessage(error) {
+  if (error?.remote === true) {
+    const code = Number.isInteger(error.code) ? error.code : "unknown";
+    return `Remote plugin RPC error (code ${code})`;
   }
-  return plugin.manifest.main.browser ? "browser" : "utility";
+  const raw = error instanceof Error ? error.message : String(error ?? "unknown");
+  return String(redactLogValue(raw)).slice(0, 512);
 }
 
 class RuntimeSupervisor {
   constructor(options) {
     this.electron = options.electron;
+    this.logService = options.logService;
     this.database = options.database;
     this.packageStore = options.packageStore;
     this.protocol = options.protocol;
@@ -73,6 +78,7 @@ class RuntimeSupervisor {
     if (this.runtimeMessageGuard != null && typeof this.runtimeMessageGuard !== "function") {
       throw new TypeError("Plugin runtime message guard must be a function");
     }
+    this.onRuntimeFailure = typeof options.onRuntimeFailure === "function" ? options.onRuntimeFailure : null;
     this.getInitialEnvironment = options.getInitialEnvironment ?? (() => null);
     if (typeof this.getInitialEnvironment !== "function") {
       throw new TypeError("Plugin initial-environment provider must be a function");
@@ -96,6 +102,7 @@ class RuntimeSupervisor {
       utility: (runtimeOptions) => new UtilityPluginRuntime(runtimeOptions),
     };
     this.runtimeResourceMonitor = options.runtimeResourceMonitor ?? null;
+    this.browserRuntimePool = options.browserRuntimePool ?? null;
     this.runtimeCleanup = options.runtimeCleanup ?? null;
     if (this.runtimeCleanup != null && typeof this.runtimeCleanup !== "function") {
       throw new TypeError("Plugin runtime cleanup must be a function");
@@ -106,6 +113,7 @@ class RuntimeSupervisor {
     this.starting = new Map();
     this.startControllers = new Map();
     this.stopping = new Map();
+    this.exitCleanups = new Map();
     this.runtimeListeners = new Set();
     this.progressListeners = new Set();
     this.uncontainedPlugins = new Set();
@@ -207,12 +215,13 @@ class RuntimeSupervisor {
         quarantinedAt: details.quarantinedAt,
       });
     }
+    if (identity) this.logService?.audit(identity.logger.identity, { operation: `runtime.${status}`, authorization: "not-required", result: ["error", "quarantined"].includes(status) ? "error" : "ok" });
     this.#emitRuntimeState(identity, status, details);
   }
 
   async startEnabled() {
     for (const plugin of this.database.listPlugins()) {
-      if (!plugin.enabled || plugin.runtime.quarantinedAt != null) continue;
+      if (!plugin.enabled || plugin.runtime.quarantinedAt != null || plugin.manifest?.main?.data) continue;
       try { await this.start(plugin.id); } catch {}
     }
   }
@@ -224,6 +233,8 @@ class RuntimeSupervisor {
     }
     const stopping = this.stopping.get(pluginId);
     if (stopping) await stopping;
+    const exitCleanup = this.exitCleanups.get(pluginId);
+    if (exitCleanup) await exitCleanup;
     if (this.shuttingDown) throw new Error("Plugin runtime supervisor is shutting down");
     if (this.starting.has(pluginId)) return this.starting.get(pluginId);
     if (this.runtimes.has(pluginId)) {
@@ -244,7 +255,12 @@ class RuntimeSupervisor {
     signal.throwIfAborted();
     const plugin = this.database.getActivePlugin(pluginId);
     if (!plugin?.manifest || !plugin.packageRelativePath) throw new Error(`Plugin is not installed: ${pluginId}`);
+    // Capture the host's opaque source owner before async package/placement work.
+    // Test doubles without provenance APIs cannot use source-bound capabilities.
+    const sourceOwner = plugin.source && typeof this.database.privateOwner === "function"
+      ? this.database.privateOwner(pluginId) : null;
     if (!plugin.enabled) throw new Error(`Plugin is disabled: ${pluginId}`);
+    if (plugin.manifest.main.data) throw new Error("Static theme packs have no executable runtime");
     if (plugin.runtime.quarantinedAt != null) throw new Error(`Plugin is quarantined: ${pluginId}`);
     const pluginCli = await import("@netcatty/plugin-cli");
     signal.throwIfAborted();
@@ -277,12 +293,14 @@ class RuntimeSupervisor {
     const currentPlugin = this.database.getActivePlugin(pluginId);
     if (
       !currentPlugin?.enabled
+      || (sourceOwner !== null && this.database.privateOwner(pluginId) !== sourceOwner)
+      || (plugin.source && currentPlugin.source?.id !== plugin.source.id)
       || currentPlugin.activeVersion !== plugin.activeVersion
       || currentPlugin.runtime.quarantinedAt != null
     ) {
       throw new PluginRpcError(RPC_ERRORS.unavailable, "Plugin changed while runtime placement was resolved");
     }
-    const logger = new PluginLogger({ pluginId, logsDirectory: this.paths.logs });
+    let logger;
     let runtime;
     const identity = Object.freeze({
       pluginId,
@@ -290,14 +308,17 @@ class RuntimeSupervisor {
       runtimeId: randomUUID(),
       runtimeKind: kind,
       securityPrincipal,
+      ...(sourceOwner === null ? {} : { sourceOwner, sourceId: plugin.source.id }),
       manifest: freezeJson(structuredClone(plugin.manifest)),
       packageRoot,
-      logger,
+      get logger() { return logger; },
       assertCurrent: () => {
         const active = this.database.getActivePlugin(pluginId);
         if (
           this.runtimes.get(pluginId) !== runtime
           || !active?.enabled
+          || (sourceOwner !== null && this.database.privateOwner(pluginId) !== sourceOwner)
+          || (plugin.source && active.source?.id !== plugin.source.id)
           || active.activeVersion !== plugin.activeVersion
           || (active.runtime.status !== "starting" && active.runtime.status !== "running")
         ) {
@@ -305,15 +326,24 @@ class RuntimeSupervisor {
         }
       },
     });
+    logger = this.logService?.createLogger(identity, plugin) ?? new PluginLogger();
     const routes = this.rpcRegistry.createRoutes(identity);
-    const onExit = (details) => { void this.#handleExit(pluginId, runtime, identity, details); };
-    const onProtocolError = (error) => logger.write("error", "Plugin protocol violation", {
-      error: error?.message ?? String(error),
-    });
+    const onExit = (details) => {
+      const cleanup = this.#handleExit(pluginId, runtime, identity, details).catch(() => {});
+      this.exitCleanups.set(pluginId, cleanup);
+      void cleanup.finally(() => {
+        if (this.exitCleanups.get(pluginId) === cleanup) this.exitCleanups.delete(pluginId);
+      });
+    };
+    const onProtocolError = (error) => {
+      logger.audit({ operation: "runtime.protocol", authorization: "not-reached", result: "error", errorCode: error?.code });
+      return logger.write("error", "Plugin protocol violation", { error: error?.message });
+    };
     runtime = kind === "browser"
       ? this.runtimeFactories.browser({
           electron: this.electron,
           protocol: this.protocol,
+          runtimePool: this.browserRuntimePool,
           plugin,
           packageRoot,
           preloadPath: path.join(this.runtimeDirectory, "browserPreload.cjs"),
@@ -356,7 +386,7 @@ class RuntimeSupervisor {
         pluginId,
         pluginVersion: plugin.activeVersion,
         netcattyVersion: this.netcattyVersion,
-        apiVersion: this.apiVersion,
+        apiVersion: compatibility.apiVersion,
         supportedFeatures: this.supportedFeatures,
         enabledFeatures: compatibility.enabledFeatures,
         environment,
@@ -367,7 +397,7 @@ class RuntimeSupervisor {
       if (
         initialized.pluginId !== pluginId
         || initialized.pluginVersion !== plugin.activeVersion
-        || initialized.apiVersion !== this.apiVersion
+        || initialized.apiVersion !== compatibility.apiVersion
         || JSON.stringify([...initialized.enabledFeatures].sort())
           !== JSON.stringify([...compatibility.enabledFeatures].sort())
       ) {
@@ -418,6 +448,25 @@ class RuntimeSupervisor {
     return error;
   }
 
+  #reportRuntimeFailure(kind, identity, error, extra = {}) {
+    if (!this.onRuntimeFailure) return;
+    const safeError = new Error(sanitizeHostErrorMessage(error));
+    if (error instanceof Error && error.remote !== true && typeof error.code !== "undefined") {
+      safeError.code = error.code;
+    }
+    try {
+      this.onRuntimeFailure({
+        kind,
+        pluginId: identity.pluginId,
+        pluginVersion: identity.pluginVersion,
+        runtimeId: identity.runtimeId,
+        runtimeKind: identity.runtimeKind,
+        ...extra,
+        error: safeError,
+      });
+    } catch {}
+  }
+
   #recordContainmentFailure(identity, error) {
     this.uncontainedPlugins.add(identity.pluginId);
     const active = this.database.getActivePlugin(identity.pluginId);
@@ -428,6 +477,7 @@ class RuntimeSupervisor {
       error: error?.message ?? String(error),
       quarantinedAt: Date.now(),
     });
+    this.#reportRuntimeFailure("containment-failure", identity, error, { quarantined: true });
   }
 
   async #handleExit(pluginId, runtime, identity, details) {
@@ -441,14 +491,19 @@ class RuntimeSupervisor {
       this.#recordContainmentFailure(identity, error);
       return;
     }
+    if (this.shuttingDown) {
+      try { this.#setRuntimeState(identity, "stopped"); } catch {}
+      return;
+    }
     if (details.containmentFailed) {
       this.#recordContainmentFailure(identity, details.error);
       return;
     }
-    if (details.expected || this.shuttingDown) {
+    if (details.expected) {
       this.#setRuntimeState(identity, "stopped");
       return;
     }
+    if (this.runtimes.has(pluginId)) return;
     await this.#recordFailure(identity, details.error);
   }
 
@@ -458,6 +513,7 @@ class RuntimeSupervisor {
       this.#emitRuntimeState(identity, "error", {
         error: error?.message ?? String(error),
       });
+      this.#reportRuntimeFailure("runtime-error", identity, error, { quarantined: false });
       return;
     }
     const crash = this.database.recordCrash(
@@ -469,6 +525,10 @@ class RuntimeSupervisor {
     this.#setRuntimeState(identity, crash.quarantined ? "quarantined" : "error", {
       error: error?.message ?? String(error),
       quarantinedAt: crash.quarantinedAt,
+    });
+    this.#reportRuntimeFailure("runtime-crash", identity, error, {
+      crashCount: crash.count,
+      quarantined: crash.quarantined,
     });
   }
 
@@ -492,11 +552,16 @@ class RuntimeSupervisor {
       if (starting) {
         try { await starting; } catch {}
       }
-      if (plugin && plugin.runtime.quarantinedAt == null && plugin.runtime.status !== "stopped") {
+      const exitCleanup = this.exitCleanups.get(pluginId);
+      if (exitCleanup) {
+        try { await exitCleanup; } catch {}
+      }
+      const latestPlugin = this.database.getActivePlugin(pluginId);
+      if (latestPlugin && latestPlugin.runtime.quarantinedAt == null && latestPlugin.runtime.status !== "stopped" && latestPlugin.runtime.status !== "error") {
         this.#setRuntimeState(identity, "stopped", {
           pluginId,
-          pluginVersion: plugin.activeVersion,
-          kind: plugin.runtime.kind,
+          pluginVersion: latestPlugin.activeVersion,
+          kind: latestPlugin.runtime.kind,
         });
       }
       return;
@@ -545,8 +610,10 @@ class RuntimeSupervisor {
   }
 
   async #cleanupRuntime(identity) {
+    identity?.logger?.close();
     if (!identity || !this.runtimeCleanup) return;
     await this.runtimeCleanup(Object.freeze({
+      ...(identity.sourceOwner ? { sourceOwner: identity.sourceOwner, sourceId: identity.sourceId } : {}),
       pluginId: identity.pluginId,
       pluginVersion: identity.pluginVersion,
       runtimeId: identity.runtimeId,
@@ -568,6 +635,7 @@ class RuntimeSupervisor {
     if (plugin?.enabled) this.database.setEnabled(identity.pluginId, false);
     await this.stop(identity.pluginId);
     this.#setRuntimeState(identity, "error", { error: error?.message ?? String(error) });
+    this.#reportRuntimeFailure("policy-violation", identity, error, { quarantined: false });
   }
 
   getRuntimeIdentity(pluginId) {
@@ -579,6 +647,7 @@ class RuntimeSupervisor {
       runtimeId: identity.runtimeId,
       runtimeKind: identity.runtimeKind,
       securityPrincipal: identity.securityPrincipal,
+      ...(identity.sourceOwner ? { sourceOwner: identity.sourceOwner, sourceId: identity.sourceId } : {}),
     });
   }
 
@@ -655,7 +724,7 @@ class RuntimeSupervisor {
     if (typeof runtime.openStream !== "function") {
       throw new PluginRpcError(RPC_ERRORS.unavailable, `Plugin runtime cannot receive streams: ${pluginId}`);
     }
-    const stream = await runtime.openStream(streamId, windowBytes);
+    const stream = await runtime.openStream(streamId, windowBytes, { onClose: options?.onClose });
     try {
       const current = await this.#getRunningRuntime(pluginId);
       if (current.runtime !== runtime || current.identity.runtimeId !== identity.runtimeId) {
@@ -696,6 +765,7 @@ class RuntimeSupervisor {
     await Promise.allSettled([...this.runtimes.keys()].map((pluginId) => this.stop(pluginId)));
     await Promise.allSettled([...this.starting.values()]);
     await Promise.allSettled([...this.stopping.values()]);
+    await Promise.allSettled([...this.exitCleanups.values()]);
     for (const identity of this.runtimeIdentities.values()) this.#releaseRuntimeResources(identity);
     this.resourceMonitors.clear();
     this.runtimeListeners.clear();

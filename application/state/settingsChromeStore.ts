@@ -26,6 +26,7 @@ export type SettingsChromeSnapshot = {
   windowOpacity: number;
   showSftpTab: boolean;
   showHostTreeSidebar: boolean;
+  removeTopTabsDragArea: boolean;
   showRecentHosts: boolean;
   hostClickBehavior: HostClickBehavior;
   showOnlyUngroupedHostsInRoot: boolean;
@@ -37,6 +38,8 @@ export type SettingsChromeSnapshot = {
   restoreTerminalCwd: boolean;
   terminalSidePanelAutoOpen: boolean;
   terminalSidePanelAutoOpenTab: TerminalSidePanelAutoOpenTab;
+  localShellSidePanelAutoOpen: boolean;
+  localShellSidePanelAutoOpenTab: TerminalSidePanelAutoOpenTab;
 };
 
 /**
@@ -58,6 +61,7 @@ export const DEFAULT_SETTINGS_CHROME_SNAPSHOT: SettingsChromeSnapshot = Object.f
   windowOpacity: 1,
   showSftpTab: true,
   showHostTreeSidebar: true,
+  removeTopTabsDragArea: false,
   showRecentHosts: true,
   hostClickBehavior: 'connect',
   showOnlyUngroupedHostsInRoot: false,
@@ -69,6 +73,8 @@ export const DEFAULT_SETTINGS_CHROME_SNAPSHOT: SettingsChromeSnapshot = Object.f
   restoreTerminalCwd: true,
   terminalSidePanelAutoOpen: false,
   terminalSidePanelAutoOpenTab: 'ai',
+  localShellSidePanelAutoOpen: false,
+  localShellSidePanelAutoOpenTab: 'scripts',
 } satisfies SettingsChromeSnapshot);
 
 export function settingsChromeSnapshotsEqual(
@@ -83,6 +89,7 @@ export function settingsChromeSnapshotsEqual(
     && a.windowOpacity === b.windowOpacity
     && a.showSftpTab === b.showSftpTab
     && a.showHostTreeSidebar === b.showHostTreeSidebar
+    && a.removeTopTabsDragArea === b.removeTopTabsDragArea
     && a.showRecentHosts === b.showRecentHosts
     && a.hostClickBehavior === b.hostClickBehavior
     && a.showOnlyUngroupedHostsInRoot === b.showOnlyUngroupedHostsInRoot
@@ -93,7 +100,9 @@ export function settingsChromeSnapshotsEqual(
     && a.showTabNumberBadges === b.showTabNumberBadges
     && a.restoreTerminalCwd === b.restoreTerminalCwd
     && a.terminalSidePanelAutoOpen === b.terminalSidePanelAutoOpen
-    && a.terminalSidePanelAutoOpenTab === b.terminalSidePanelAutoOpenTab;
+    && a.terminalSidePanelAutoOpenTab === b.terminalSidePanelAutoOpenTab
+    && a.localShellSidePanelAutoOpen === b.localShellSidePanelAutoOpen
+    && a.localShellSidePanelAutoOpenTab === b.localShellSidePanelAutoOpenTab;
 }
 
 class SettingsChromeStore {

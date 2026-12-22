@@ -1,33 +1,29 @@
 "use strict";
 
 const { runBoundedCliCommand } = require("./boundedCliCommand.cjs");
+const {
+  getNetcattySkillStatus,
+  installNetcattySkill,
+  resolveUserHomeDir,
+} = require("./netcattySkillInstaller.cjs");
 
 const EXTERNAL_MCP_CLAUDE_NAME = "netcatty-external";
 const {
   formatDiscoveryEnvCliFlags,
 } = require("../../cli/externalMcpDiscoveryPath.cjs");
 
-function loadShellUtils() {
-  return require("../ai/shellUtils.cjs");
-}
-
-function loadDesktopCliResolver() {
-  return require("./desktopCliResolver.cjs");
-}
+const {
+  loadShellUtils,
+  loadDesktopCliResolver,
+  formatCliCommandText,
+  pathsMatch,
+  extractCommandExecutable,
+  hasRequiredDiscoveryEnv,
+  summarizeFailure: summarizeCliFailure,
+} = require("./cliSetupBase.cjs");
 
 function formatClaudeCommandText(args, cliPath = "claude") {
-  const executable = typeof cliPath === "string" && cliPath.trim()
-    ? cliPath.trim()
-    : "claude";
-  return [quoteCommandArg(executable), ...args.map(quoteCommandArg)].join(" ");
-}
-
-function quoteCommandArg(value) {
-  if (typeof value !== "string" || value.length === 0) return '""';
-  // Match ExternalMcpCard quoteShellArg so copyable commands stay shell-safe
-  // for paths with spaces, quotes, apostrophes, or backslashes.
-  if (!/[\s"'\\]/u.test(value)) return value;
-  return `"${value.replaceAll("\\", "\\\\").replaceAll("\"", "\\\"")}"`;
+  return formatCliCommandText(args, cliPath, "claude");
 }
 
 function getCombinedOutput(result) {
@@ -37,19 +33,6 @@ function getCombinedOutput(result) {
 function isMissingClaudeServer(result) {
   const output = getCombinedOutput(result);
   return /No MCP server (?:found with name:|named)\s*["']?netcatty-external["']?/i.test(output);
-}
-
-function normalizePathForCompare(value) {
-  if (typeof value !== "string") return "";
-  let normalized = value.trim().replace(/^["']|["']$/gu, "");
-  if (process.platform === "win32") {
-    normalized = normalized.replace(/\.cmd$/iu, "");
-  }
-  return normalized;
-}
-
-function pathsMatch(left, right) {
-  return normalizePathForCompare(left) === normalizePathForCompare(right);
 }
 
 function extractExistingCommand(result) {
@@ -123,23 +106,6 @@ function buildClaudeAddArgs(launcherPath, discoveryEnv) {
   ];
 }
 
-function extractCommandExecutable(commandText) {
-  if (typeof commandText !== "string") return "";
-  const trimmed = commandText.trim();
-  if (!trimmed) return "";
-  // Prefer the last path-like token so env flags before `--` do not confuse matching.
-  const dashDashIndex = trimmed.lastIndexOf(" -- ");
-  const candidate = dashDashIndex >= 0
-    ? trimmed.slice(dashDashIndex + 4).trim()
-    : trimmed;
-  const match = candidate.match(/("(?:\\.|[^"])*"|'(?:\\.|[^'])*'|[^\s]+)/u);
-  if (!match) return candidate;
-  // Extra args after the executable mean a different launch command.
-  const remainder = candidate.slice(match[0].length).trim();
-  if (remainder) return "";
-  return match[1];
-}
-
 function extractExistingEnv(result) {
   const output = getCombinedOutput(result);
   if (!output) return null;
@@ -176,14 +142,6 @@ function extractExistingEnv(result) {
     env[match[1]] = match[2].replace(/^["']|["']$/gu, "");
   }
   return Object.keys(env).length > 0 ? env : null;
-}
-
-function hasRequiredDiscoveryEnv(entryEnv, discoveryEnv) {
-  const required = discoveryEnv && typeof discoveryEnv === "object" ? discoveryEnv : {};
-  const keys = Object.keys(required).filter((key) => typeof required[key] === "string" && required[key]);
-  if (keys.length === 0) return true;
-  if (!entryEnv || typeof entryEnv !== "object") return false;
-  return keys.every((key) => String(entryEnv[key] || "") === String(required[key]));
 }
 
 function classifyClaudeExternalMcpStatus({
@@ -264,7 +222,7 @@ function classifyClaudeExternalMcpStatus({
 }
 
 function summarizeFailure(result, fallback) {
-  return String(result?.stderr || result?.stdout || fallback || "Claude command failed").trim();
+  return summarizeCliFailure(result, fallback, "Claude command failed");
 }
 
 function createExternalMcpClaudeSetup(options = {}) {
@@ -280,6 +238,9 @@ function createExternalMcpClaudeSetup(options = {}) {
     prepareCommandForSpawn: options.prepareCommandForSpawn || loadShellUtils().prepareCommandForSpawn,
     spawn: options.spawn || require("node:child_process").spawn,
     stripAnsi: options.stripAnsi || loadShellUtils().stripAnsi,
+    runClaudeCommand: options.runClaudeCommand || null,
+    getSkillStatus: options.getSkillStatus || getNetcattySkillStatus,
+    installSkill: options.installSkill || installNetcattySkill,
   };
 
   function getManualCommand(cliPath) {
@@ -306,6 +267,9 @@ function createExternalMcpClaudeSetup(options = {}) {
   }
 
   async function runClaude(claudePath, shellEnv, args) {
+    if (deps.runClaudeCommand) {
+      return await deps.runClaudeCommand(claudePath, shellEnv, args);
+    }
     return await runBoundedCliCommand(deps, claudePath, args, { env: shellEnv });
   }
 
@@ -338,9 +302,29 @@ function createExternalMcpClaudeSetup(options = {}) {
         discoveryEnv: deps.discoveryEnv,
         commandExecutable,
       });
+      if (status.state === "configured") {
+        const skillStatus = await deps.getSkillStatus({
+          client: "claude",
+          homeDir: resolveUserHomeDir(shellEnv),
+          claudeConfigDir: shellEnv.CLAUDE_CONFIG_DIR,
+        });
+        return {
+          ...status,
+          command: getManualCommand(commandExecutable),
+          mcpConfigured: true,
+          skillInstalled: skillStatus.installed,
+          skillPath: skillStatus.skillPath,
+          state: skillStatus.installed ? "configured" : "not_configured",
+          ...(!skillStatus.installed && skillStatus.reason
+            ? { skillError: skillStatus.reason }
+            : {}),
+        };
+      }
       return {
         ...status,
         command: getManualCommand(commandExecutable),
+        mcpConfigured: false,
+        skillInstalled: false,
       };
     } catch (error) {
       return {
@@ -373,7 +357,18 @@ function createExternalMcpClaudeSetup(options = {}) {
       };
     }
 
+    let installingSkill = false;
+    let mcpConfigured = Boolean(status.mcpConfigured);
     try {
+      if (status.mcpConfigured) {
+        installingSkill = true;
+        await deps.installSkill({
+          client: "claude",
+          homeDir: resolveUserHomeDir(shellEnv),
+          claudeConfigDir: shellEnv.CLAUDE_CONFIG_DIR,
+        });
+        return await getStatus();
+      }
       if (status.existingCommand) {
         const scopes = status.existingScope
           ? [status.existingScope]
@@ -404,6 +399,13 @@ function createExternalMcpClaudeSetup(options = {}) {
           error: summarizeFailure(addResult, `Claude exited with code ${addResult.exitCode ?? "unknown"}`),
         };
       }
+      mcpConfigured = true;
+      installingSkill = true;
+      await deps.installSkill({
+        client: "claude",
+        homeDir: resolveUserHomeDir(shellEnv),
+        claudeConfigDir: shellEnv.CLAUDE_CONFIG_DIR,
+      });
       return await getStatus();
     } catch (error) {
       return {
@@ -413,7 +415,11 @@ function createExternalMcpClaudeSetup(options = {}) {
         launcherPath: deps.launcherPath,
         command: getManualCommand(commandExecutable),
         existingCommand: null,
-        error: error?.message || String(error),
+        mcpConfigured,
+        skillInstalled: false,
+        error: installingSkill
+          ? `Failed to install the Netcatty Claude Code skill: ${error?.message || String(error)}`
+          : (error?.message || String(error)),
       };
     }
   }

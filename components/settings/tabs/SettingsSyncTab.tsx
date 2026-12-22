@@ -3,12 +3,12 @@ import type { PortForwardingRule } from "../../../domain/models";
 import type { SyncPayload } from "../../../domain/sync";
 import {
   buildCloudSyncPayload,
-  applySyncPayload,
+  prepareSyncPayloadApply,
   getEffectivePortForwardingRulesForSync,
   prepareLocalVaultPayloadApply,
 } from "../../../application/syncPayload";
 import { applyProtectedSyncPayload } from "../../../application/localVaultBackups";
-import type { SyncableVaultData } from "../../../application/syncPayload";
+import type { AiSessionSyncBaseline, SyncableVaultData } from "../../../application/syncPayload";
 import { useI18n } from "../../../application/i18n/I18nProvider";
 import { getEffectiveKnownHosts } from "../../../infrastructure/syncHelpers";
 import { CloudSyncSettings } from "../../CloudSyncSettings";
@@ -49,41 +49,45 @@ export default function SettingsSyncTab(props: {
     );
   }, [vault, getEffectivePortForwardingRules]);
 
-  const onApplyMigrationPayload = useCallback(
-    (payload: SyncPayload) =>
-      applySyncPayload(payload, {
+  const onPrepareMigrationPayload = useCallback(
+    (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) =>
+      prepareSyncPayloadApply(payload, {
         importVaultData: importDataFromString,
         importPortForwardingRules,
         onSettingsApplied,
-      }, { currentHosts: vault.hosts }),
+      }, { currentHosts: vault.hosts, aiSessionBaseline }),
     [importDataFromString, importPortForwardingRules, onSettingsApplied, vault.hosts],
   );
 
   const onApplyPayload = useCallback(
-    (payload: SyncPayload) =>
+    (payload: SyncPayload, aiSessionBaseline?: AiSessionSyncBaseline) =>
       applyProtectedSyncPayload({
         buildPreApplyPayload: onBuildLocalPayload,
-        applyPayload: () => onApplyMigrationPayload(payload),
+        prepareApply: () => onPrepareMigrationPayload(payload, aiSessionBaseline),
         translateProtectiveBackupFailure: (message) =>
           t("cloudSync.localBackups.protectiveBackupFailed", { message }),
       }),
-    [onApplyMigrationPayload, onBuildLocalPayload, t],
+    [onPrepareMigrationPayload, onBuildLocalPayload, t],
   );
 
   const onApplyConvergentPayload = useCallback(
     (
       payload: SyncPayload,
       commitReplica: () => Promise<void>,
+      aiSessionBaseline?: AiSessionSyncBaseline,
     ) => applyProtectedSyncPayload({
       buildPreApplyPayload: onBuildLocalPayload,
-      applyPayload: async () => {
-        await onApplyMigrationPayload(payload);
-        await commitReplica();
+      prepareApply: async () => {
+        const applyPreparedPayload = await onPrepareMigrationPayload(payload, aiSessionBaseline);
+        return async () => {
+          await applyPreparedPayload();
+          await commitReplica();
+        };
       },
       translateProtectiveBackupFailure: (message) =>
         t("cloudSync.localBackups.protectiveBackupFailed", { message }),
     }),
-    [onApplyMigrationPayload, onBuildLocalPayload, t],
+    [onPrepareMigrationPayload, onBuildLocalPayload, t],
   );
 
   const onApplyLocalPayload = useCallback(
@@ -112,7 +116,7 @@ export default function SettingsSyncTab(props: {
       <CloudSyncSettings
         onBuildPayload={onBuildPayload}
         onBuildLocalPayload={onBuildLocalPayload}
-        onApplyMigrationPayload={onApplyMigrationPayload}
+        onPrepareMigrationPayload={onPrepareMigrationPayload}
         onApplyPayload={onApplyPayload}
         onApplyConvergentPayload={onApplyConvergentPayload}
         onApplyLocalPayload={onApplyLocalPayload}

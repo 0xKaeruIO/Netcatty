@@ -3,13 +3,16 @@ const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const zlib = require("node:zlib");
 
 const {
   BACKUP_DIR_NAME,
+  MAX_DECOMPRESSED_PAYLOAD_BYTES,
   MAX_PAYLOAD_BYTES,
   VaultBackupEncryptionUnavailableError,
   VaultBackupTooLargeError,
   createVaultBackupService,
+  buildPreview,
 } = require("./vaultBackupBridge.cjs");
 
 function createTempRoot() {
@@ -112,6 +115,36 @@ test("vault backups round-trip and dedupe identical payloads", async () => {
     const restored = await service.readBackup({ id: first.backup.id });
     assert.equal(restored.backup.id, first.backup.id);
     assert.equal(restored.payload.hosts[0].label, "prod");
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("readBackup tags decrypt failures without misclassifying invalid JSON", async () => {
+  const rootDir = createTempRoot();
+  const service = createService(rootDir);
+
+  try {
+    const { backup } = await service.createBackup({
+      payload: samplePayload(),
+      reason: "before_restore",
+    });
+    const backupDir = path.join(rootDir, BACKUP_DIR_NAME);
+    const filePath = path.join(backupDir, fs.readdirSync(backupDir).find((name) => name.endsWith(".json")));
+    const record = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    record.payloadData = Buffer.from("unreadable ciphertext").toString("base64");
+    fs.writeFileSync(filePath, JSON.stringify(record));
+
+    await assert.rejects(() => service.readBackup({ id: backup.id }), (error) => {
+      assert.equal(error.message, "VAULT_BACKUP_DECRYPT_FAILED");
+      assert.equal(error.cause.message, "Bad payload");
+      return true;
+    });
+
+    record.payloadEncoding = "safeStorage-v1";
+    record.payloadData = Buffer.from("enc:invalid JSON").toString("base64");
+    fs.writeFileSync(filePath, JSON.stringify(record));
+    await assert.rejects(() => service.readBackup({ id: backup.id }), SyntaxError);
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
@@ -357,15 +390,17 @@ test("readBackup throws a clear error for unknown payloadEncoding", async () => 
 // Input validation (review Important #4)
 // ============================================================================
 
-test("createBackup rejects a payload larger than MAX_PAYLOAD_BYTES", async () => {
+test("createBackup rejects a payload whose compressed size exceeds MAX_PAYLOAD_BYTES", async () => {
   const rootDir = createTempRoot();
   const service = createService(rootDir);
 
   try {
-    // Build a payload whose JSON serialization exceeds the cap. A single
-    // large string field is the cheapest way to push past the limit without
-    // an actual 25MB in-memory blob per field.
-    const giant = "x".repeat(MAX_PAYLOAD_BYTES + 1);
+    // The cap applies to the gzip output that is actually stored, so the
+    // bloat must be incompressible. Random bytes base64-encoded survive
+    // gzip at roughly their original size.
+    const giant = require("node:crypto")
+      .randomBytes(MAX_PAYLOAD_BYTES + 2 * 1024 * 1024)
+      .toString("base64");
     const oversized = samplePayload({ __bloat: giant });
 
     await assert.rejects(
@@ -382,6 +417,90 @@ test("createBackup rejects a payload larger than MAX_PAYLOAD_BYTES", async () =>
       ? fs.readdirSync(backupDir).filter((name) => name.endsWith(".json"))
       : [];
     assert.equal(files.length, 0, "oversized payload must not land on disk");
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("createBackup gzips a large compressible payload instead of rejecting it", async () => {
+  const rootDir = createTempRoot();
+  const service = createService(rootDir);
+
+  try {
+    // AI chat history can push the raw JSON over 25 MiB while compressing
+    // to a few MiB. The backup must be created and restored intact.
+    const chatty = "x".repeat(MAX_PAYLOAD_BYTES + 5 * 1024 * 1024);
+    const payload = samplePayload({ __history: chatty });
+
+    const { created, backup } = await service.createBackup({
+      payload,
+      reason: "before_restore",
+    });
+    assert.equal(created, true);
+    assert.ok(backup?.id);
+
+    const backupDir = path.join(rootDir, BACKUP_DIR_NAME);
+    const file = fs.readdirSync(backupDir).find((name) => name.endsWith(".json"));
+    const stat = fs.statSync(path.join(backupDir, file));
+    assert.ok(stat.size < 5 * 1024 * 1024, `compressed backup grew to ${stat.size} bytes`);
+
+    const restored = await service.readBackup({ id: backup.id });
+    assert.equal(restored.payload.__history.length, chatty.length);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("readBackup still restores legacy safeStorage-v1 records", async () => {
+  const rootDir = createTempRoot();
+  const service = createService(rootDir);
+
+  try {
+    const payload = samplePayload({ __legacy: true });
+    const { backup } = await service.createBackup({ payload, reason: "before_restore" });
+    const backupDir = path.join(rootDir, BACKUP_DIR_NAME);
+    const filePath = path.join(
+      backupDir,
+      fs.readdirSync(backupDir).find((name) => name.endsWith(".json")),
+    );
+    const record = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    // Older builds encrypted the raw JSON string without gzip.
+    record.payloadEncoding = "safeStorage-v1";
+    record.payloadData = Buffer.from(`enc:${JSON.stringify(payload)}`).toString("base64");
+    fs.writeFileSync(filePath, JSON.stringify(record));
+
+    const restored = await service.readBackup({ id: backup.id });
+    assert.equal(restored.payload.__legacy, true);
+  } finally {
+    fs.rmSync(rootDir, { recursive: true, force: true });
+  }
+});
+
+test("readBackup bounds gzip decompression of a backup bomb", async () => {
+  const rootDir = createTempRoot();
+  const service = createService(rootDir);
+
+  try {
+    const { backup } = await service.createBackup({
+      payload: samplePayload(),
+      reason: "before_restore",
+    });
+    const backupDir = path.join(rootDir, BACKUP_DIR_NAME);
+    const filePath = path.join(
+      backupDir,
+      fs.readdirSync(backupDir).find((name) => name.endsWith(".json")),
+    );
+    const record = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    // A tiny ciphertext that would expand past the raw cap on restore.
+    const bomb = zlib.gzipSync(Buffer.alloc(MAX_DECOMPRESSED_PAYLOAD_BYTES + 1));
+    record.payloadEncoding = "safeStorage-gzip-v1";
+    record.payloadData = Buffer.from(`enc:${bomb.toString("base64")}`).toString("base64");
+    fs.writeFileSync(filePath, JSON.stringify(record));
+
+    await assert.rejects(
+      () => service.readBackup({ id: backup.id }),
+      (error) => error.code === "ERR_BUFFER_TOO_LARGE",
+    );
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
@@ -715,4 +834,114 @@ test("readBackupRecord rejects oversized files before buffering them", async () 
   } finally {
     fs.rmSync(rootDir, { recursive: true, force: true });
   }
+});
+
+test('clearBackups removes encrypted, corrupt and interrupted backup files only', async () => {
+  const root = createTempRoot();
+  try {
+    const service = createService(root);
+    await service.createBackup({ payload: samplePayload() });
+    const dir = path.join(root, BACKUP_DIR_NAME);
+    fs.writeFileSync(path.join(dir, 'vault-backup-bad.json'), '{broken');
+    fs.writeFileSync(path.join(dir, 'vault-backup-interrupted.json.tmp-abc'), 'secret');
+    fs.writeFileSync(path.join(dir, 'keep.txt'), 'unrelated');
+    fs.mkdirSync(path.join(dir, 'vault-backup-directory.json'));
+    const unavailable = createService(root, { encrypted: false });
+    assert.deepEqual(await unavailable.clearBackups(), { deletedCount: 3 });
+    assert.deepEqual(await service.listBackups(), []);
+    assert.deepEqual(fs.readdirSync(dir).sort(), ['keep.txt', 'vault-backup-directory.json']);
+    assert.deepEqual(await service.clearBackups(), { deletedCount: 0 });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('clearBackups waits for pending creates and allows future backups', async () => {
+  const root = createTempRoot();
+  try {
+    const service = createService(root);
+    const create = service.createBackup({ payload: samplePayload() });
+    const clear = service.clearBackups();
+    await create;
+    assert.deepEqual(await clear, { deletedCount: 1 });
+    assert.deepEqual(await service.listBackups(), []);
+    const next = await service.createBackup({ payload: samplePayload() });
+    assert.equal(next.created, true);
+    assert.equal((await service.listBackups()).length, 1);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('clearBackups reports partial deletion failures and permits retry', async (t) => {
+  const root = createTempRoot();
+  const originalUnlink = fs.promises.unlink;
+  try {
+    const service = createService(root);
+    await service.createBackup({ payload: samplePayload() });
+    const dir = path.join(root, BACKUP_DIR_NAME);
+    const blocked = path.join(dir, 'vault-backup-blocked.json');
+    fs.writeFileSync(blocked, '{broken');
+    const mock = t.mock.method(fs.promises, 'unlink', async (target) => {
+      if (target === blocked) throw Object.assign(new Error('denied'), { code: 'EACCES' });
+      return originalUnlink(target);
+    });
+    await assert.rejects(service.clearBackups(), /Could not delete 1 vault backup file/);
+    assert.deepEqual(fs.readdirSync(dir), ['vault-backup-blocked.json']);
+    mock.mock.restore();
+    assert.deepEqual(await service.clearBackups(), { deletedCount: 1 });
+    assert.deepEqual(fs.readdirSync(dir), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('clearBackups persists deletion and retries a failed directory sync even when empty', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const root = createTempRoot();
+  try {
+    const service = createService(root);
+    await service.createBackup({ payload: samplePayload() });
+    const dir = path.join(root, BACKUP_DIR_NAME);
+    const originalOpen = fs.promises.open;
+    let syncCalls = 0;
+    let closeCalls = 0;
+    t.mock.method(fs.promises, 'open', async (target, ...args) => {
+      const handle = await originalOpen(target, ...args);
+      if (target !== dir) return handle;
+      return {
+        async sync() {
+          syncCalls += 1;
+          assert.deepEqual(fs.readdirSync(dir), []);
+          if (syncCalls === 1) throw new Error('fixture directory sync failed');
+          await handle.sync();
+        },
+        async close() {
+          closeCalls += 1;
+          await handle.close();
+        },
+      };
+    });
+    await assert.rejects(service.clearBackups(), /fixture directory sync failed/);
+    assert.equal(closeCalls, 1);
+    assert.deepEqual(await service.clearBackups(), { deletedCount: 0 });
+    assert.equal(syncCalls, 2);
+    assert.equal(closeCalls, 2);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("buildPreview counts AI sessions and settings alongside vault data", () => {
+  const preview = buildPreview({
+    ...samplePayload(),
+    aiSessions: [{ id: "a1" }, { id: "a2" }],
+    settings: { theme: "dark", uiLanguage: "zh-CN", accentMode: undefined },
+  });
+  assert.equal(preview.aiSessionCount, 2);
+  assert.equal(preview.settingCount, 2);
+  const bare = buildPreview({});
+  assert.equal(bare.aiSessionCount, 0);
+  assert.equal(bare.settingCount, 0);
 });

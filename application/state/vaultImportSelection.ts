@@ -8,16 +8,22 @@ export type VaultImportDestinationMode = "preserve" | "existing" | "new";
 
 export function getVaultImportPickerMode(
   format: VaultImportFormat,
-  sessionSource: "folder" | "file" = "folder",
+  source: "folder" | "file" = "folder",
 ): {
   directory: boolean;
   multiple: boolean;
 } {
-  const isSessionFolder = vaultImportKeepsDistinctSessionFiles(format)
-    && sessionSource === "folder";
+  if (format === "rdp") {
+    return {
+      directory: false,
+      multiple: true,
+    };
+  }
+  const isBatchFolder = (vaultImportKeepsDistinctSessionFiles(format) || format === "finalshell")
+    && source === "folder";
   return {
-    directory: isSessionFolder,
-    multiple: isSessionFolder,
+    directory: isBatchFolder,
+    multiple: isBatchFolder,
   };
 }
 
@@ -26,7 +32,9 @@ export function selectVaultImportFiles(
   files: ArrayLike<File>,
 ): File[] {
   const selected = Array.from(files);
-  return vaultImportKeepsDistinctSessionFiles(format) ? selected : selected.slice(0, 1);
+  return vaultImportKeepsDistinctSessionFiles(format) || format === "finalshell" || format === "rdp"
+    ? selected
+    : selected.slice(0, 1);
 }
 
 const normalizeGroup = (raw: string | undefined): string | undefined => {

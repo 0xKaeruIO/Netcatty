@@ -1,4 +1,5 @@
 import type {
+  VaultImportExistingHostRef,
   VaultImportFormat,
   VaultImportResult,
 } from "../../domain/vaultImport";
@@ -24,6 +25,7 @@ export type VaultImportWorkerRequest = {
   encoding: VaultImportFileEncoding | undefined;
   masterPassword?: string;
   xshellDecryptContext?: XshellDecryptContext | null;
+  existingHosts?: VaultImportExistingHostRef[];
 };
 
 export type VaultImportWorkerResponse =
@@ -47,6 +49,7 @@ interface ImportVaultHostsInWorkerOptions {
   encoding?: VaultImportFileEncoding;
   masterPassword?: string;
   xshellDecryptContext?: XshellDecryptContext | null;
+  existingHosts?: readonly VaultImportExistingHostRef[];
   signal?: AbortSignal;
   createWorker?: () => VaultImportWorkerLike;
   onProgress?: (progress: VaultImportWorkerProgress) => void;
@@ -64,6 +67,7 @@ export function importVaultHostsInWorker({
   encoding,
   masterPassword,
   xshellDecryptContext,
+  existingHosts,
   signal,
   createWorker = createVaultImportWorker,
   onProgress,
@@ -119,6 +123,7 @@ export function importVaultHostsInWorker({
       encoding,
       ...(masterPassword ? { masterPassword } : {}),
       ...(xshellDecryptContext ? { xshellDecryptContext } : {}),
+      ...(existingHosts && existingHosts.length > 0 ? { existingHosts: [...existingHosts] } : {}),
     });
   });
 }

@@ -1,15 +1,20 @@
 /* eslint-disable no-undef */
 // Module-level require: code inside createExecHandlerApi runs under `with (ctx)`
 // where bare `require` resolves to ctx.require (based in electron/bridges/).
+const { clearSessionFlowState } = require("../terminalFlowAck.cjs");
+const { getVisibleIdlePrompt } = require("../ai/shellUtils.cjs");
+const { classifyShellReadiness } = require("../ai/shellReadinessState.cjs");
+const { emitJobDiag } = require("../ai/jobStartupDiagnostics.cjs");
 const {
   ensureSessionShellKind,
-  ensureSessionShellKindForExec,
+  remoteDisallowsExecChannelProbe, sessionDisallowsExtraSshChannel, ensureSessionShellKindForExec,
 } = require("../ai/sessionShellKind.cjs");
 const {
   hasOrgShareGuestSession,
   execOrgShareGuestCommand,
   GUEST_BACKGROUND_JOB_ERROR,
 } = require("../orgCenterShareBridge.cjs");
+const { CHAT_LOCK_HELD } = require("./execBulk.cjs");
 
 function createExecHandlerApi(ctx) {
   with (ctx) {
@@ -30,7 +35,7 @@ function createExecHandlerApi(ctx) {
       });
       if (!session) {
         if (hasOrgShareGuestSession(sessionId)) {
-          const safety = checkCommandSafety(command);
+          const safety = checkCommandSafetyCommonOnly(command);
           if (safety.blocked) {
             debugLog("handleExec:blocklisted", { sessionId, matchedPattern: safety.matchedPattern });
             return { ok: false, error: `Command blocked by safety policy. Pattern: ${safety.matchedPattern}` };
@@ -56,6 +61,12 @@ function createExecHandlerApi(ctx) {
       // Prefer session.protocol (runtime truth) over meta.protocol (renderer hint)
       // because Mosh tabs report as protocol:"ssh" in metadata but "mosh" in session.
       const sessionProtocol = session.protocol || session.type || meta.protocol || "";
+      if (sessionProtocol === "vnc" || sessionProtocol === "rdp") {
+        return {
+          ok: false,
+          error: `Remote desktop (${sessionProtocol.toUpperCase()}) sessions do not support terminal command execution.`,
+        };
+      }
       const isSshOrSerial = sessionProtocol === "ssh" || sessionProtocol === "serial";
       const isNetworkDevice = (meta.deviceType === "network" && isSshOrSerial) || sessionProtocol === "serial";
     
@@ -70,14 +81,6 @@ function createExecHandlerApi(ctx) {
       // Additionally, execViaRawPty sends commands without shell wrapping, so shell
       // metacharacters in blocklist patterns (eval, $(), backticks, pipes) cannot
       // actually be interpreted even if sent to a serial-connected shell.
-      if (!isNetworkDevice) {
-        const safety = checkCommandSafety(command);
-        if (safety.blocked) {
-          debugLog("handleExec:blocklisted", { sessionId, matchedPattern: safety.matchedPattern });
-          return { ok: false, error: `Command blocked by safety policy. Pattern: ${safety.matchedPattern}` };
-        }
-      }
-    
       if ((session.protocol === "local" || session.type === "local") && session.shellKind === "unknown") {
         return {
           ok: false,
@@ -102,7 +105,7 @@ function createExecHandlerApi(ctx) {
       };
     }
     
-    function handleExec(params) {
+    function handleExec(params, executionContext = {}) {
       const resolved = resolveExecContext(params);
       if (!resolved.ok) return resolved;
       if (resolved.guestShare) {
@@ -110,7 +113,9 @@ function createExecHandlerApi(ctx) {
         const reservation = reserveSessionExecution(sessionId, "exec");
         if (!reservation.ok) return reservation;
         const sessionToken = reservation.token;
-        const executionLock = beginChatExecution(chatSessionId, sessionId, command);
+        const executionLock = executionContext?.[CHAT_LOCK_HELD] === true
+          ? { ok: true, release() {} }
+          : beginChatExecution(chatSessionId, sessionId, command);
         if (!executionLock.ok) {
           releaseSessionExecution(sessionId, sessionToken);
           return {
@@ -122,6 +127,7 @@ function createExecHandlerApi(ctx) {
           };
         }
         try {
+          executionContext.beforeExecute?.();
           return Promise.resolve(execOrgShareGuestCommand(sessionId, command, {
             timeoutMs: commandTimeoutMs,
           })).finally(() => {
@@ -147,7 +153,10 @@ function createExecHandlerApi(ctx) {
       const reservation = reserveSessionExecution(sessionId, "exec");
       if (!reservation.ok) return reservation;
       const sessionToken = reservation.token;
-      const executionLock = beginChatExecution(chatSessionId, sessionId, command);
+      // terminal_execute_bulk holds the per-chat lock once for the whole fan-out.
+      const executionLock = executionContext?.[CHAT_LOCK_HELD] === true
+        ? { ok: true, release() {} }
+        : beginChatExecution(chatSessionId, sessionId, command);
       if (!executionLock.ok) {
         releaseSessionExecution(sessionId, sessionToken);
         return {
@@ -161,6 +170,7 @@ function createExecHandlerApi(ctx) {
     
       const runExecution = (factory) => {
         try {
+          executionContext.beforeExecute?.();
           return Promise.resolve(factory()).finally(() => {
             releaseSessionExecution(sessionId, sessionToken);
             executionLock.release();
@@ -196,12 +206,28 @@ function createExecHandlerApi(ctx) {
             chatSessionId,
           });
           if (!probed.ok) return probed;
+          executionContext.beforeExecute?.();
+          const safety = checkCommandSafetyForShell(command, resolveSessionBlocklistShellKind(session));
+          if (safety.blocked) {
+            debugLog("handleExec:blocklisted", { sessionId, matchedPattern: safety.matchedPattern });
+            return { ok: false, error: `Command blocked by safety policy. Pattern: ${safety.matchedPattern}` };
+          }
           return execViaPty(ptyStream, command, {
+            beforeInput: executionContext.beforeExecute,
+            onInterrupt: () => clearSessionFlowState(session),
             trackForCancellation: activePtyExecs,
             timeoutMs: commandTimeoutMs,
             shellKind: session.shellKind,
             loginShellHint: session._loginShellKind,
+            probeLiveShell: true,
+            bastionKeystrokes: remoteDisallowsExecChannelProbe(session.remoteSshVersion),
+            skipPendingInputClear: session.singleChannelSsh === true,
+            onProbeAborted: (marker) => echoCommandToSession(session, sessionId, `${marker}_R`, { syntheticEcho: false }),
+            onEchoSuppressionPrime: (marker) => echoCommandToSession(session, sessionId, `${marker}_I`, { syntheticEcho: false }),
             expectedPrompt: getFreshIdlePrompt(session),
+            getReadyPrompt: typeof session._promptTrackTail === "string"
+              ? () => getFreshIdlePrompt(session) || getVisibleIdlePrompt(session) : undefined,
+            classifyReadiness: () => classifyShellReadiness(session),
             typedInput: true,
             echoCommand: (rawCommand) => echoCommandToSession(session, sessionId, rawCommand),
             chatSessionId,
@@ -222,14 +248,27 @@ function createExecHandlerApi(ctx) {
     
       // Fallback: SSH exec channel (invisible to terminal).
       // At this point ptyStream is not writable (already returned above if it was).
-      if (sshClient && typeof sshClient.exec === "function") {
-        return runExecution(() => execViaChannel(sshClient, command, {
-          timeoutMs: commandTimeoutMs,
-          trackForCancellation: activePtyExecs,
-          // Pass chatSessionId so cancelPtyExecsForSession can interrupt this
-          // exec channel when the originating SDK agent run is stopped.
-          chatSessionId: params?.chatSessionId,
-        }));
+      if (!session.singleChannelSsh && sshClient && typeof sshClient.exec === "function") {
+        return runExecution(async () => {
+          const probed = await ensureSessionShellKindForExec(session, {
+            trackForCancellation: activePtyExecs,
+            chatSessionId,
+          });
+          if (!probed.ok) return probed;
+          executionContext.beforeExecute?.();
+          const safety = checkCommandSafetyForShell(command, resolveSessionBlocklistShellKind(session));
+          if (safety.blocked) {
+            debugLog("handleExec:blocklisted", { sessionId, matchedPattern: safety.matchedPattern });
+            return { ok: false, error: `Command blocked by safety policy. Pattern: ${safety.matchedPattern}` };
+          }
+          return execViaChannel(sshClient, command, {
+            timeoutMs: commandTimeoutMs,
+            trackForCancellation: activePtyExecs,
+            // Pass chatSessionId so cancelPtyExecsForSession can interrupt this
+            // exec channel when the originating SDK agent run is stopped.
+            chatSessionId: params?.chatSessionId,
+          });
+        });
       }
     
       // Serial port: raw command execution (no shell wrapping)
@@ -252,7 +291,84 @@ function createExecHandlerApi(ctx) {
       return { ok: false, error: "Session does not support command execution" };
     }
     
-    function handleJobStart(params) {
+    /**
+     * Side-effect-free (apart from the cached shell-kind probe handleExec also
+     * runs) check that handleExec would accept this command on this session.
+     * Mirrors handleExec's transport order; used by terminal_execute_bulk to
+     * validate every target before any command is sent.
+     */
+    /**
+     * Shell-aware command safety for a preflight. With probe:false nothing may touch
+     * the remote host yet (no approval has been given): use the shell kind only if it
+     * is already known, otherwise the shell-independent patterns. The authoritative
+     * check re-runs after approval, and again when the command is sent.
+     */
+    async function checkPreflightShellCommand({ session, sessionId, command, chatSessionId }, probe) {
+      let safety;
+      if (probe) {
+        const probed = await ensureSessionShellKindForExec(session, {
+          trackForCancellation: activePtyExecs,
+          chatSessionId,
+        });
+        if (!probed.ok) return probed;
+        safety = checkCommandSafetyForShell(command, resolveSessionBlocklistShellKind(session));
+      } else {
+        const knownKind = resolveSessionBlocklistShellKind(session);
+        safety = knownKind
+          ? checkCommandSafetyForShell(command, knownKind)
+          : checkCommandSafetyCommonOnly(command);
+      }
+      if (safety.blocked) {
+        debugLog("preflight:blocklisted", { sessionId, matchedPattern: safety.matchedPattern });
+        return { ok: false, error: `Command blocked by safety policy. Pattern: ${safety.matchedPattern}` };
+      }
+      return { ok: true };
+    }
+
+    async function preflightExec(params, { probe = true } = {}) {
+      const resolved = resolveExecContext(params);
+      if (!resolved.ok) return resolved;
+      const { session, isNetworkDevice, sshClient, ptyStream } = resolved.context;
+      const hasWritablePty = Boolean(ptyStream && typeof ptyStream.write === "function");
+      const checkShellCommand = () => checkPreflightShellCommand(resolved.context, probe);
+
+      if (isNetworkDevice && hasWritablePty) return { ok: true };
+      if (hasWritablePty) return checkShellCommand();
+      if (isNetworkDevice) {
+        return { ok: false, error: "Network device session has no writable PTY stream for command execution" };
+      }
+      if (!session.singleChannelSsh && sshClient && typeof sshClient.exec === "function") {
+        return checkShellCommand();
+      }
+      if (session.protocol === "serial" && session.serialPort && typeof session.serialPort.write === "function") {
+        if (session.ymodemActive || session.zmodemSentry?.isActive?.()) {
+          return { ok: false, error: "Serial file transfer is already in progress" };
+        }
+        return { ok: true };
+      }
+      return { ok: false, error: "Session does not support command execution" };
+    }
+
+    /**
+     * Side-effect-free (apart from the cached shell-kind probe handleJobStart also
+     * runs) check that handleJobStart would accept this command on this session.
+     * Mirrors handleJobStart's refusals; used by terminal_start_bulk to validate
+     * every target before any job is started.
+     */
+    async function preflightJobStart(params, { probe = true } = {}) {
+      const resolved = resolveExecContext(params);
+      if (!resolved.ok) return resolved;
+      const { isNetworkDevice, sessionProtocol, ptyStream } = resolved.context;
+      if (isNetworkDevice || sessionProtocol === "serial") {
+        return { ok: false, error: "Background execution currently supports shell-backed PTY sessions only." };
+      }
+      if (!ptyStream || typeof ptyStream.write !== "function") {
+        return { ok: false, error: "Background execution requires a writable PTY-backed terminal session." };
+      }
+      return checkPreflightShellCommand(resolved.context, probe);
+    }
+
+    function handleJobStart(params, executionContext = {}) {
       const resolved = resolveExecContext(params);
       if (!resolved.ok) return resolved;
       if (resolved.guestShare) {
@@ -338,18 +454,43 @@ function createExecHandlerApi(ctx) {
           };
         }
 
+        const safety = checkCommandSafetyForShell(command, resolveSessionBlocklistShellKind(session));
+        if (safety.blocked) {
+          job.status = "failed";
+          job.error = `Command blocked by safety policy. Pattern: ${safety.matchedPattern}`;
+          job.updatedAt = Date.now();
+          job.pendingShellProbe = false;
+          backgroundJobs.delete(jobId);
+          releaseSessionExecution(sessionId, sessionToken);
+          return { ok: false, error: job.error };
+        }
+
         let handle;
         try {
+          executionContext.beforeExecute?.();
           handle = startPtyJob(ptyStream, command, {
+            beforeInput: executionContext.beforeExecute,
+            onInterrupt: () => clearSessionFlowState(session),
             // Intentionally do NOT register in activePtyExecs: terminal_start jobs
             // are designed to survive SDK agent "Stop" so the model can stop polling
             // without aborting a long-running build/scan/log stream. The job is
             // managed via terminal_stop and the per-session execution lock.
             timeoutMs,
+            sessionId,
+            jobId,
+            diagnosticsSession: session,
             shellKind: session.shellKind,
             loginShellHint: session._loginShellKind,
+            probeLiveShell: true,
+            bastionKeystrokes: remoteDisallowsExecChannelProbe(session.remoteSshVersion),
+            skipPendingInputClear: session.singleChannelSsh === true,
+            onProbeAborted: (marker) => echoCommandToSession(session, sessionId, `${marker}_R`, { syntheticEcho: false }),
+            onEchoSuppressionPrime: (marker) => echoCommandToSession(session, sessionId, `${marker}_I`, { syntheticEcho: false }),
             chatSessionId,
             expectedPrompt: getFreshIdlePrompt(session),
+            getReadyPrompt: typeof session._promptTrackTail === "string"
+              ? () => getFreshIdlePrompt(session) || getVisibleIdlePrompt(session) : undefined,
+            classifyReadiness: () => classifyShellReadiness(session),
             typedInput: true,
             echoCommand: (rawCommand) => echoCommandToSession(session, sessionId, rawCommand),
             maxBufferedChars: MAX_BACKGROUND_JOB_OUTPUT_CHARS,
@@ -370,6 +511,7 @@ function createExecHandlerApi(ctx) {
         handle.resultPromise.then((result) => {
           job.updatedAt = Date.now();
           job.exitCode = result.exitCode ?? null;
+          job.code = result.code;
           storeCompletedJobOutput(job, result.stdout || "", result);
           const isForcedCancel = typeof result.error === "string" && result.error.includes("forced");
           if (result.error === "Cancelled" || isForcedCancel) {
@@ -444,11 +586,25 @@ function createExecHandlerApi(ctx) {
       return job;
     }
     
+    // A worker job whose route is gone falls through to these handlers, so the
+    // miss must be logged here as well as in the worker-route handlers.
+    function logJobLookupMiss(op, jobId, chatSessionId) {
+      emitJobDiag("job-stop-miss", {
+        jobId,
+        chatSessionId: chatSessionId || null,
+        op,
+        reason: backgroundJobs.has(jobId) ? "scope-mismatch" : "job-missing",
+      });
+    }
+
     function handleJobPoll(params) {
       const { jobId, offset = 0, chatSessionId, scopedSessionIds } = params || {};
       if (!jobId) throw new Error("jobId is required");
       const job = getScopedJob(jobId, chatSessionId || null);
-      if (!job) return { ok: false, error: "Background job not found" };
+      if (!job) {
+        logJobLookupMiss("poll", jobId, chatSessionId);
+        return { ok: false, error: "Background job not found" };
+      }
       // Re-check session scope so a caller that lost access to the host
       // cannot continue reading output from jobs on that session.
       // Covers dynamic (chatSessionId) and static (scopedSessionIds) modes.
@@ -463,7 +619,10 @@ function createExecHandlerApi(ctx) {
       const { jobId, chatSessionId, scopedSessionIds } = params || {};
       if (!jobId) throw new Error("jobId is required");
       const job = getScopedJob(jobId, chatSessionId || null);
-      if (!job) return { ok: false, error: "Background job not found" };
+      if (!job) {
+        logJobLookupMiss("stop", jobId, chatSessionId);
+        return { ok: false, error: "Background job not found" };
+      }
       // For statically scoped MCP clients, validate that the job's session is
       // within the caller's static scope so a foreign jobId cannot cancel jobs
       // outside the caller's allowed sessions. Dynamic chat scope is already
@@ -491,6 +650,8 @@ function createExecHandlerApi(ctx) {
 
     return {
       resolveExecContext,
+      preflightExec,
+      preflightJobStart,
       handleExec,
       handleJobStart,
       getScopedJob,

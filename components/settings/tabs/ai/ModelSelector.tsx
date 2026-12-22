@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, RefreshCw } from "lucide-react";
 import type { AIProviderId, ProviderStyle } from "../../../../infrastructure/ai/types";
 import { resolveProviderStyle } from "../../../../infrastructure/ai/types";
@@ -10,7 +10,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "../../../ui/tooltip";
 import { cn } from "../../../../lib/utils";
 import type { FetchedModel } from "./types";
 import { getFetchBridge } from "./types";
-import { parseFetchedModels } from "./modelMetadata";
+import { fetchDiscoveredModels } from "../../../../infrastructure/ai/cattyProviderModels";
 
 export function buildModelSuggestions({
   presetModels,
@@ -95,18 +95,19 @@ export const ModelSelector: React.FC<{
   presetModels?: readonly string[];
   placeholder?: string;
   apiKey?: string;
+  customHeaders?: Record<string, string>;
   providerId?: AIProviderId;
   /** Optional protocol-family override; falls back to `providerId` via {@link resolveProviderStyle}. */
   style?: ProviderStyle;
   skipTLSVerify?: boolean;
   onModelMetadata?: (model: FetchedModel) => void;
-}> = ({ value, onChange, baseURL, modelsEndpoint, presetModels, placeholder, apiKey, providerId, style, skipTLSVerify, onModelMetadata }) => {
+}> = ({ value, onChange, baseURL, modelsEndpoint, presetModels, placeholder, apiKey, customHeaders, providerId, style, skipTLSVerify, onModelMetadata }) => {
   const { t } = useI18n();
   const [models, setModels] = useState<FetchedModel[]>([]);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [isOpen, setIsOpen] = useState(false);
-  const [hasFetched, setHasFetched] = useState(false);
+  const [fetchedKey, setFetchedKey] = useState<string | null>(null);
 
   // Resolve the wire-protocol family: prefer an explicit style override (set in
   // the form), then fall back to the providerId-derived default.
@@ -121,18 +122,21 @@ export const ModelSelector: React.FC<{
   const hasPresetModels = (presetModels?.length ?? 0) > 0;
   const canSuggest = canFetch || hasPresetModels;
   const discoveryKey = JSON.stringify({
+    providerId,
     baseURL,
     effectiveModelsEndpoint,
     apiKey,
+    customHeaders,
     resolvedStyle,
     skipTLSVerify,
   });
   const discoveryKeyRef = useRef(discoveryKey);
+  const hasFetched = fetchedKey === discoveryKey;
 
   useEffect(() => {
     discoveryKeyRef.current = discoveryKey;
     setModels([]);
-    setHasFetched(false);
+    setFetchedKey(null);
     setError(null);
     setIsLoading(false);
   }, [discoveryKey]);
@@ -152,33 +156,35 @@ export const ModelSelector: React.FC<{
         await bridge.aiAllowlistAddHost(baseURL);
       }
       const url = buildProviderProbeUrl(baseURL, effectiveModelsEndpoint);
-      const headers = buildModelDiscoveryHeaders(resolvedStyle, apiKey);
-      const result = await bridge.aiFetch(url, "GET", headers, undefined, undefined, undefined, undefined, skipTLSVerify);
-      if (!result.ok) {
-        if (discoveryKeyRef.current !== requestKey) return;
-        setError(`Failed to fetch models (${result.error || "unknown error"})`);
-        return;
-      }
-      const parsed = JSON.parse(result.data);
-      const list = parseFetchedModels(parsed);
+      const headers = buildModelDiscoveryHeaders(resolvedStyle, apiKey, customHeaders, baseURL);
+      const list = await fetchDiscoveredModels(bridge.aiFetch, url, headers, resolvedStyle, skipTLSVerify);
       list.sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id));
       if (discoveryKeyRef.current !== requestKey) return;
       setModels(list);
-      setHasFetched(true);
+      setFetchedKey(requestKey);
     } catch (err) {
       if (discoveryKeyRef.current !== requestKey) return;
       setError(err instanceof Error ? err.message : "Failed to parse response");
     } finally {
       if (discoveryKeyRef.current === requestKey) setIsLoading(false);
     }
-  }, [baseURL, effectiveModelsEndpoint, apiKey, resolvedStyle, skipTLSVerify, discoveryKey]);
+  }, [baseURL, effectiveModelsEndpoint, apiKey, customHeaders, resolvedStyle, skipTLSVerify, discoveryKey]);
 
-  // Auto-fetch when dropdown first opens
+  // Failed discovery stays settled until explicit refresh or a new discovery key.
   useEffect(() => {
-    if (isOpen && canFetch && !hasFetched && !isLoading) {
+    if (isOpen && canFetch && !hasFetched && !isLoading && error === null) {
       void fetchModels();
     }
-  }, [isOpen, canFetch, hasFetched, isLoading, fetchModels]);
+  }, [isOpen, canFetch, hasFetched, isLoading, error, fetchModels]);
+
+  // Match the current selection even when discovery finishes after the ID was entered.
+  const selectedId = value.trim();
+  const notifyModelMetadata = useEffectEvent((model: FetchedModel) => onModelMetadata?.(model));
+  useEffect(() => {
+    if (!hasFetched || !selectedId) return;
+    const selected = models.find((model) => model.id === selectedId);
+    if (selected?.contextWindow != null) notifyModelMetadata(selected);
+  }, [hasFetched, models, selectedId]);
 
   // Filter preset and discovered models by current input value (inline autocomplete).
   const suggestions = useMemo(() => {
@@ -234,7 +240,7 @@ export const ModelSelector: React.FC<{
               <Button
                 variant="outline"
                 size="sm"
-                onClick={() => { setHasFetched(false); void fetchModels(); }}
+                onClick={() => { setFetchedKey(null); void fetchModels(); }}
                 disabled={isLoading}
                 className="shrink-0 px-2"
               >
@@ -272,7 +278,6 @@ export const ModelSelector: React.FC<{
                   onMouseDown={(e) => {
                     e.preventDefault();
                     onChange(m.id);
-                    onModelMetadata?.(m);
                     setIsOpen(false);
                   }}
                   className={getModelSuggestionClassName(m.id === value)}

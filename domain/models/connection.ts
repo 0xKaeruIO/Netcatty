@@ -57,9 +57,73 @@ export interface EnvVar {
 }
 
 // Protocol type for connections
-export type BuiltInHostProtocol = 'ssh' | 'telnet' | 'mosh' | 'et' | 'local' | 'serial';
+export type BuiltInHostProtocol = 'ssh' | 'telnet' | 'mosh' | 'et' | 'local' | 'serial' | 'vnc' | 'rdp';
 export type PluginHostProtocol = `plugin:${string}`;
 export type HostProtocol = BuiltInHostProtocol | PluginHostProtocol;
+
+export type RdpResolutionMode = 'dynamic' | 'fit' | 'fixed';
+export type RdpMultiMonitorMode = 'single' | 'dual' | 'all-local';
+export type RdpColorDepth = 16 | 24 | 32;
+export type RdpSecurityMode = 'auto' | 'nla' | 'tls' | 'rdp';
+
+/**
+ * Non-sensitive RDP session configuration.
+ * NEVER add plaintext password fields here: legacy iOS sync only strips top-level
+ * `password` and `telnetPassword`, so credentials must stay in `Host.password`
+ * or be referenced via `identityId` / `Host.identityId`.
+ * NEVER add local filesystem paths (e.g. RDPDR shared folders) here so cloud
+ * and iOS sync payloads stay device-independent.
+ */
+export interface RdpConfig {
+  enabled?: boolean;
+  defaultConnect?: boolean;
+  port?: number;
+  domain?: string;
+  identityId?: string;
+  username?: string;
+  useHostCredentials?: boolean;
+  tunnelViaHostSsh?: boolean;
+  tunnelTargetHost?: string;
+  resolutionMode?: RdpResolutionMode;
+  multiMonitorMode?: RdpMultiMonitorMode;
+  width?: number;
+  height?: number;
+  colorDepth?: RdpColorDepth;
+  audioEnabled?: boolean;
+  clipboardSync?: boolean;
+  clipboardFilesEnabled?: boolean;
+  securityMode?: RdpSecurityMode;
+  ignoreCertErrors?: boolean;
+  loadBalanceInfo?: string;
+  alternateShell?: string;
+  shellWorkingDir?: string;
+  remoteApplicationMode?: boolean;
+  remoteApplicationProgram?: string;
+}
+
+export type VncScalingMode = 'fit' | 'actual' | 'stretch' | 'dynamic';
+
+/**
+ * Non-sensitive VNC session configuration.
+ * NEVER add plaintext password fields here (see RdpConfig sync redline).
+ */
+export interface VncConfig {
+  enabled?: boolean;
+  defaultConnect?: boolean;
+  port?: number;
+  identityId?: string;
+  username?: string;
+  useHostCredentials?: boolean;
+  tunnelViaHostSsh?: boolean;
+  tunnelTargetHost?: string;
+  scalingMode?: VncScalingMode;
+  quality?: number;
+  compressionLevel?: number;
+  viewOnly?: boolean;
+  sharedSession?: boolean;
+  clipboardSync?: boolean;
+  showRemoteCursor?: boolean;
+}
 export type PluginConfigurationValue =
   | null
   | boolean
@@ -133,6 +197,12 @@ export interface SerialConfig {
   lineMode?: boolean; // Line mode - buffer input and send on Enter (default: false)
   // Store the default explicitly so an open/restored session keeps its launch-time behavior.
   backspaceBehavior?: 'default' | 'ctrl-h';
+  // Byte-oriented backspace: when explicitly enabled, a Backspace deletes the
+  // whole multi-byte character by sending one DEL per wire byte (correct for
+  // MCUs/routers that remove bytes).  Set to false for character-aware line
+  // editors (e.g. a Linux console with readline) where one DEL already
+  // removes a whole character and repeating it would over-delete.
+  byteOrientedBackspace?: boolean;
 }
 
 // Per-protocol configuration
@@ -157,6 +227,19 @@ export interface SftpBookmark {
 
 export type HostAuthMethod = 'auto' | 'password' | 'key' | 'certificate';
 
+/** Per-host TOTP authenticator. `uri` is an otpauth://totp URI and holds the secret. */
+export interface HostTotpConfig {
+  uri: string;
+  /** Defaults to true. False keeps the dialog fill button and skips auto-submit. */
+  autoSubmit?: boolean;
+  /** Extra RE2 regular expression matched against the KI prompt. */
+  promptPattern?: string;
+}
+
+export type HostOperatingSystem = 'linux' | 'windows' | 'macos' | 'freebsd' | 'unknown';
+export type HostOsSelection = 'auto' | HostOperatingSystem;
+export type HostConnectProtocolBehavior = 'default' | 'ask';
+
 export interface Host {
   id: string;
   label: string;
@@ -166,28 +249,45 @@ export interface Host {
   // Optional reference to a reusable identity (username + auth) stored in Keychain.
   identityId?: string;
   group?: string;
+  // Double-click / primary connect behavior when multiple protocols are enabled:
+  // 'default' connects directly to the host's default protocol; 'ask' opens ProtocolSelectDialog.
+  // Undefined preserves legacy behavior (SSH+Telnet prompts; SSH+VNC/RDP connects default).
+  connectProtocolBehavior?: HostConnectProtocolBehavior;
   tags: string[];
+  // Legacy compatibility value; use resolveHostOs for runtime decisions.
   os: 'linux' | 'windows' | 'macos';
+  // Absent on old records: preserve Windows/macOS, treat old Linux defaults as auto.
+  osOverride?: HostOsSelection;
   // Device type: 'general' for standard servers, 'network' for switches/routers/firewalls.
   // Network devices use raw command execution (no shell wrapping) for AI agent compatibility.
   deviceType?: 'general' | 'network';
   identityFileId?: string; // Reference to SSHKey
   protocol?: HostProtocol; // Default/primary protocol, including namespaced plugin protocols
   pluginConnection?: PluginConnectionConfig;
+  // SSH interactive IME/short-paste compatibility; applied on reconnect.
+  // Missing on legacy records; sanitizeHost preserves their previous behavior.
+  sshInputCompatibility?: boolean;
   // Runtime marker for in-memory-only hosts (e.g. password deep links).
   // Ephemeral hosts are never persisted to the vault or session restore.
   ephemeral?: boolean;
+  // Runtime marker for an ephemeral host cloned from a saved vault host.
+  // Those connections keep the saved host's own SSH settings. Pure temporary
+  // launches (external command lines, quick connect) leave this unset.
+  backedBySavedHost?: boolean;
   // Runtime hint for deep-link launches that target file transfer (e.g.
   // JumpServer sftp payloads): auto-open the SFTP side panel on connect.
   autoOpenSftpPanel?: boolean;
-    password?: string;
-    savePassword?: boolean; // Whether to save the password (default: true)
-    authMethod?: HostAuthMethod;
+  password?: string;
+  savePassword?: boolean; // Whether to save the password (default: true)
+  authMethod?: HostAuthMethod;
   // Version 1 distinguishes the explicit per-host login choices from the
   // legacy "password" default, which did not mean password-only.
   authPolicyVersion?: 1;
   // Prefer keyboard-interactive before the password method for MFA/PAM hosts.
   requiresMfa?: boolean;
+  // Optional per-host TOTP authenticator. The secret lives in `uri` and is
+  // encrypted and synced with the same path as `password`.
+  totp?: HostTotpConfig;
   // Use the local SSH agent for login. This is separate from agentForwarding,
   // which exposes the local agent to the remote host after login.
   useSshAgent?: boolean;
@@ -212,6 +312,12 @@ export interface Host {
   proxy?: string; // Deprecated: use proxyConfig instead
   proxyProfileId?: string; // Reference to reusable proxy profile
   proxyConfig?: ProxyConfig; // New structured proxy configuration
+  /**
+   * Explicit direct connection for this host. Overrides group and global
+   * proxy defaults. Absent means inherit. This is not the jump-host
+   * "Direct" choice (`hostChain`).
+   */
+  directProxy?: boolean;
   hostChain?: HostChainConfig; // New structured host chain configuration
   envVars?: string; // Deprecated: use environmentVariables instead
   environmentVariables?: EnvVar[]; // Structured environment variables
@@ -245,6 +351,9 @@ export interface Host {
   telnetPassword?: string; // Telnet-specific password
   // Serial-specific configuration (for protocol='serial' hosts)
   serialConfig?: SerialConfig;
+  // Remote desktop configuration (standalone or companion on SSH hosts; never holds passwords)
+  rdpConfig?: RdpConfig;
+  vncConfig?: VncConfig;
   // SFTP specific configuration
   sftpSudo?: boolean; // Use sudo for SFTP operations (requires password)
   // Remote file browser protocol: Auto tries SFTP then falls back to SCP-mode
@@ -287,8 +396,11 @@ export interface Host {
   // Show local timestamps for this host beside terminal output rows.
   // Kept per-host because timestamp visibility is usually a host/workflow preference.
   showLineTimestamps?: boolean;
-  // What the Backspace key sends: undefined = xterm default (no interception), 'ctrl-h' = ^H (0x08)
-  backspaceBehavior?: 'ctrl-h';
+  // Auto-install remote external editor shell helpers (e.g. `zed`, `code`) on SSH connect.
+  // Undefined inherits the global ExternalEditorSettings.autoSetupShellIntegration value.
+  externalEditorShellIntegration?: boolean;
+  // Undefined inherits; 'default' sends DEL (0x7F), 'ctrl-h' sends ^H (0x08).
+  backspaceBehavior?: 'default' | 'ctrl-h';
   // When true, tab titles stay on the connection label instead of following the
   // shell-reported window title (OSC 0/2). Useful when many hosts share one
   // bastion profile name.
@@ -311,7 +423,8 @@ export interface Host {
   order?: number;
 }
 
-export type KeyType = 'RSA' | 'ECDSA' | 'ED25519';
+/** Software keys plus OpenSSH FIDO2 security-key types (agent + hardware only). */
+export type KeyType = 'RSA' | 'ECDSA' | 'ED25519' | 'ED25519-SK' | 'ECDSA-SK';
 type KeySource = 'generated' | 'imported' | 'reference';
 export type KeyCategory = 'key' | 'certificate' | 'identity';
 type IdentityAuthMethod = 'password' | 'key' | 'certificate';
@@ -338,6 +451,8 @@ export interface Identity {
   id: string;
   label: string;
   username: string;
+  /** Optional Windows domain (used by RDP identities). */
+  domain?: string;
   authMethod: IdentityAuthMethod;
   password?: string; // For password auth
   keyId?: string; // Reference to SSHKey for key/certificate auth
@@ -410,6 +525,8 @@ export interface GroupNode {
 /** Default configuration for a group. Hosts in this group inherit these values when not explicitly set. */
 export interface GroupConfig {
   path: string;
+  /** Markdown notes for this group only; not inherited by hosts or subgroups. */
+  notes?: string;
   order?: number;
   username?: string;
   password?: string;
@@ -422,8 +539,14 @@ export interface GroupConfig {
   protocol?: 'ssh' | 'telnet';
   deviceType?: 'general' | 'network';
   agentForwarding?: boolean;
+  x11Forwarding?: boolean;
   proxyProfileId?: string;
   proxyConfig?: ProxyConfig;
+  /**
+   * Explicit direct connection default for hosts in this group. Overrides
+   * parent group proxies and the global default proxy. Absent means inherit.
+   */
+  directProxy?: boolean;
   hostChain?: HostChainConfig;
   startupCommand?: string;
   startupCommandRunMode?: StartupCommandRunMode;
@@ -443,6 +566,9 @@ export interface GroupConfig {
   telnetIdentityId?: string;
   telnetUsername?: string;
   telnetPassword?: string;
+  // Remote desktop defaults inherited by hosts with RDP/VNC enabled; never holds plaintext passwords.
+  rdpConfig?: RdpConfig;
+  vncConfig?: VncConfig;
   theme?: string;
   themeOverride?: boolean;
   fontFamily?: string;

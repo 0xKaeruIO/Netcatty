@@ -25,7 +25,7 @@ test("effectiveDefaultAlgorithms (modern) never seeds legacy SHA-1 KEX", () => {
   assert.ok(!result.kex.includes("diffie-hellman-group1-sha1"));
   assert.ok(!result.kex.includes("diffie-hellman-group14-sha1"));
   assert.ok(!result.kex.includes("diffie-hellman-group-exchange-sha1"));
-  // Modern KEX still present.
+  assert.equal(result.kex[0], "mlkem768x25519-sha256");
   assert.ok(result.kex.includes("curve25519-sha256"));
   assert.ok(result.kex.includes("diffie-hellman-group14-sha256"));
 });
@@ -45,6 +45,16 @@ test("effectiveDefaultAlgorithms (modern) never seeds CBC / arcfour / MD5", () =
 test("effectiveDefaultAlgorithms (modern) includes chacha20-poly1305", () => {
   const result = effectiveDefaultAlgorithms(false);
   assert.ok(result.cipher.includes("chacha20-poly1305@openssh.com"));
+});
+
+test("effectiveDefaultAlgorithms offers OpenSSH host certificates before plain host keys", () => {
+  const cert = "ssh-ed25519-cert-v01@openssh.com";
+  const modern = effectiveDefaultAlgorithms(false);
+  assert.ok(modern.serverHostKey.includes(cert));
+  assert.ok(modern.serverHostKey.indexOf(cert) < modern.serverHostKey.indexOf("ssh-ed25519"));
+  const legacy = effectiveDefaultAlgorithms(true);
+  assert.ok(legacy.serverHostKey.includes(cert));
+  assert.ok(legacy.serverHostKey.includes("ssh-dss"));
 });
 
 test("effectiveDefaultAlgorithms (legacy) appends sha1 KEX, CBC, and ssh-dss", () => {
@@ -70,6 +80,10 @@ test("SUPPORTED_ALGORITHMS_BY_CATEGORY only lists algorithms ssh2 will actually 
     const ssh2Supported = SSH2_SUPPORTED_BY_CATEGORY[category];
     assert.ok(ssh2Supported, `unexpected category ${category}`);
     for (const algo of SUPPORTED_ALGORITHMS_BY_CATEGORY[category]) {
+      // sshAlgorithms filters by runtime support at connection time.
+      if (category === "kex" && algo === "mlkem768x25519-sha256" && !ssh2Constants.mlkem768Supported) {
+        continue;
+      }
       assert.ok(
         ssh2Supported.includes(algo),
         `${algo} (${category}) is in the UI list but ssh2 would reject it`,

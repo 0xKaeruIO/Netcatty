@@ -7,7 +7,9 @@ const {
   isDefaultPowerShellPromptLine,
   isDefaultCmdPromptLine,
   isDefaultPosixPromptLine,
+  isKaliTwoLinePrompt,
 } = require("./shellUtils.cjs");
+const { renderCursorBoundScreenText } = require("../terminalLogSanitizer.cjs");
 const { classifyLocalShellType } = require("../../../lib/localShell.cjs");
 
 // Build a stateful decoder for a full exec call. Serial data events can
@@ -58,11 +60,102 @@ function subscribeToPtyData(ptyStream, onData) {
   throw new Error("PTY stream does not support data subscriptions");
 }
 
+// Only the end of the output can hold the idle prompt, and this check runs for
+// every PTY chunk while the retained output may be hundreds of thousands of
+// characters long. Normalising the whole text (ANSI and carriage returns) on
+// each chunk stalls the worker during a flood, so look at a tail window that is
+// comfortably larger than the prompt including the escape codes it may carry.
+const PROMPT_SUFFIX_MIN_WINDOW_CHARS = 2048;
+const PROMPT_SUFFIX_WINDOW_PER_PROMPT_CHAR = 8;
+// Full-screen clears (ED 2 / RIS) discard prior screen content so earlier
+// lines cannot combine with post-clear text. ED 3 (`\x1b[3J`) only clears
+// scrollback and leaves the visible screen intact.
+// eslint-disable-next-line no-control-regex
+const SCREEN_CLEAR_CONTROL_REGEX = /\u001B(?:c|\[2J)/g;
+// Only trigger rendered fallback when the tail actually contains a redraw,
+// cursor, or erase control (bare CR, BS, or CSI cursor/erase A-H/J/K/f).
+// SGR colors (`\x1b[32m`), OSC titles, and bracketed paste modes must stay
+// off this path so colored log floods do not invoke TerminalTextRenderer.
+// eslint-disable-next-line no-control-regex
+const REDRAW_CONTROL_REGEX = /\r(?!\n)|\u0008|(?:\u001B\[|\u009B)[0-9;]*[A-HJKf]/;
+
+function sliceAfterLastScreenClear(text) {
+  let lastEnd = 0;
+  SCREEN_CLEAR_CONTROL_REGEX.lastIndex = 0;
+  let match;
+  while ((match = SCREEN_CLEAR_CONTROL_REGEX.exec(text)) !== null) {
+    lastEnd = match.index + match[0].length;
+  }
+  return lastEnd > 0 ? text.slice(lastEnd) : text;
+}
+
+function hasTabNearPrompt(tail, strippedTailNoCr, normalizedPrompt) {
+  if (!tail.includes("\t") || !normalizedPrompt.includes(" ")) return false;
+  const trailingNewlines = normalizedPrompt.match(/\n+$/)?.[0] || "";
+  if (trailingNewlines && !strippedTailNoCr.endsWith(trailingNewlines)) return false;
+  const promptBody = trailingNewlines
+    ? normalizedPrompt.slice(0, -trailingNewlines.length)
+    : normalizedPrompt;
+  const tailBody = trailingNewlines
+    ? strippedTailNoCr.slice(0, -trailingNewlines.length)
+    : strippedTailNoCr;
+  const promptLastLine = promptBody.slice(promptBody.lastIndexOf("\n") + 1);
+  const trimmedPromptEnd = promptLastLine.trimEnd();
+  const lastSpaceIdx = trimmedPromptEnd.lastIndexOf(" ");
+  const trailingToken = lastSpaceIdx >= 0 ? promptLastLine.slice(lastSpaceIdx + 1) : promptLastLine;
+  return (trailingToken.length > 0 && tailBody.endsWith(trailingToken))
+    || /\t[ \t]*$/.test(tailBody);
+}
+
 function hasExpectedPromptSuffix(text, expectedPrompt) {
   if (!expectedPrompt) return false;
-  const normalizedText = stripAnsi(String(text || "")).replace(/\r/g, "");
-  const normalizedPrompt = stripAnsi(String(expectedPrompt || "")).replace(/\r/g, "");
-  return !!normalizedPrompt && normalizedText.endsWith(normalizedPrompt);
+  const ansiFreePrompt = stripAnsi(String(expectedPrompt || ""));
+  const normalizedPrompt = ansiFreePrompt.replace(/\r/g, "");
+  if (!normalizedPrompt) return false;
+  const fullText = String(text || "");
+  const windowChars = Math.max(
+    PROMPT_SUFFIX_MIN_WINDOW_CHARS,
+    String(expectedPrompt).length * PROMPT_SUFFIX_WINDOW_PER_PROMPT_CHAR,
+  );
+  const rawTail = fullText.length > windowChars ? fullText.slice(-windowChars) : fullText;
+  const tail = sliceAfterLastScreenClear(rawTail);
+  const strippedTail = stripAnsi(tail);
+  const strippedTailNoCr = strippedTail.replace(/\r/g, "");
+  // Drop CR so a redraw inside one line (`root@host:~\r# `) still matches
+  // the cached prompt. That collapses a two-line PS1's `\r\r\n` to a single
+  // LF, which no longer ends with the cache (`user@host: /root\n\n\n$ `).
+  if (strippedTailNoCr.endsWith(normalizedPrompt)) return true;
+  // The idle-prompt cache turns those CRs into LFs and keeps the blank
+  // lines. Compare that form too, only when the cache itself spans lines,
+  // so a bare `$`/`#` is unchanged.
+  if (ansiFreePrompt.includes("\n")) {
+    const crAsLfPrompt = ansiFreePrompt.replace(/\r/g, "\n");
+    if (strippedTail.replace(/\r/g, "\n").endsWith(crAsLfPrompt)) return true;
+    // Screen-derived multiline prompts trim trailing whitespace on lines above
+    // the cursor (matching xterm's translateToString(true)) while preserving
+    // exact spacing on the final cursor line. Normalize trailing spaces on
+    // non-final lines on CRLF-only streams too, gated on a final-line match.
+    const promptLastLine = normalizedPrompt.slice(normalizedPrompt.lastIndexOf("\n") + 1);
+    if (
+      strippedTailNoCr.endsWith(promptLastLine)
+      && strippedTailNoCr.replace(/[ \t]+\n/g, "\n").endsWith(normalizedPrompt)
+    ) {
+      return true;
+    }
+  }
+  // Only fall back to rendered screen comparison when raw matching fails and
+  // the tail contains terminal redraw controls (bare CR overwrite, backspace,
+  // or CSI/C1 erase/cursor controls). Running this strictly after the raw
+  // fast paths avoids regressing scrolling PTYs that repaint prompts with
+  // absolute cursor positioning (e.g. `\x1b[24;1H\x1b[Kuser@host:~$ `), while
+  // letting screen-derived multiline prompts match raw CR+EL redraws.
+  if (!REDRAW_CONTROL_REGEX.test(tail) && !hasTabNearPrompt(tail, strippedTailNoCr, normalizedPrompt)) {
+    return false;
+  }
+  const rendered = renderCursorBoundScreenText(tail);
+  if (!rendered) return false;
+  return rendered.rawText.endsWith(normalizedPrompt)
+    || rendered.trimmedAboveText.endsWith(normalizedPrompt);
 }
 
 function escapePosixSingleQuoted(text) {
@@ -114,7 +207,7 @@ function isPosixPrompt(prompt) {
     .split("\n")
     .pop()
     .replace(/\s+$/, "");
-  return isDefaultPosixPromptLine(lastLine);
+  return isDefaultPosixPromptLine(lastLine) || isKaliTwoLinePrompt(prompt);
 }
 
 // Prompt-driven override is intentionally narrow: only flip to PowerShell
@@ -194,28 +287,96 @@ function buildPendingInputClearPrefix(shellKind) {
       // i+Backspace leaves every mode on an empty editable line.
       return "\x1bggd2147483647d\x1br\x1b\x1bi\x08";
     default:
-      return "\x15\x0b";
+      // Kill the suffix before the prefix. Canonical/no-editing terminals do
+      // not bind Ctrl+K; the trailing Ctrl+U must erase that literal byte too.
+      return "\x0b\x15";
   }
 }
 
-function buildPosixWrapperBody(command, marker) {
-  const noPager = "PAGER=cat SYSTEMD_PAGER= GIT_PAGER=cat LESS= ";
-  const commandLines = String(command || "").replace(/\r\n?/g, "\n").split("\n");
-  const cmdAssign = commandLines.length > 1
-    ? `${marker}_cmd=$(printf '%s\\n' ${commandLines.map((line) => `'${escapePosixSingleQuoted(line)}'`).join(" ")})`
-    : `${marker}_cmd='${escapePosixSingleQuoted(command)}'`;
-  return (
-    `${marker}=0; ${cmdAssign}; { printf '%s\\n' '${marker}_S'; trap ':' INT; ( ${noPager}eval "$${marker}_cmd" ); __NCMCP_rc=$?; trap - INT; printf '%s\\n' '${marker}_E:'\"$__NCMCP_rc\"; (exit $__NCMCP_rc); }`
-  );
+function bashHistoryScratchNames(marker) {
+  const suffix = String(marker || "").toLowerCase().replace(/[^a-z0-9]/g, "").slice(-12) || "dflt";
+  return { entry: `__nc_h_${suffix}`, dispatcher: `__nc_d_${suffix}` };
 }
 
-function buildWrappedCommand(command, shellKind, marker) {
+function buildBashHistoryCleanup(marker, keepDispatcher = false) {
+  // Expanded dispatcher names bypass aliases. Verify that a dispatcher really
+  // executes builtins before trusting an empty history read from a no-op function.
+  // After deletion, verify the entry is gone: a shadowed history function may
+  // delete only in a subshell. Stop as soon as the real dispatcher succeeds.
+  // Invocation-specific scratch names avoid readonly user variables. Clear the
+  // history-bearing scratch through the verified dispatcher, never plain unset.
+  const { entry, dispatcher } = bashHistoryScratchNames(marker);
+  const previous = `${entry}_prev`;
+  const unsetNames = `${entry} ${previous}${keepDispatcher ? '' : ` ${dispatcher}`}`;
+  // With cmdhist disabled each physical line is a separate history entry.
+  // Keep deleting marked tail entries only while their numbers decrease; a
+  // shadowed history function that makes no progress must fall back, not loop.
+  return [
+    `[ "\${BASH_VERSION-}" ]&&{ for ${dispatcher} in command builtin;do ${entry}=$($${dispatcher} printf x);[ "$${entry}" = x ]||continue;`,
+    `${entry}=$($${dispatcher} history 1);while :;do case "$${entry}" in *${marker}*)`,
+    `${entry}=\${${entry}#"\${${entry}%%[^[:space:]]*}"};${previous}=\${${entry}%%[[:space:]]*};$${dispatcher} history -d "$${previous}";`,
+    `${entry}=$($${dispatcher} history 1);case "$${entry}" in *${marker}*)`,
+    `${entry}=\${${entry}#"\${${entry}%%[^[:space:]]*}"};[ "\${${entry}%%[[:space:]]*}" -lt "$${previous}" ]||break;;*) break;;esac;;*) break;;esac;done;`,
+    `case "$${entry}" in *${marker}*) continue;;esac;`,
+    `$${dispatcher} unset ${unsetNames};break;done; } 2>/dev/null`,
+  ].join(` \\\n: "${marker}"; `);
+}
+
+function buildPosixWrapperBody(command, marker, startFormat, { omitBashHistoryCleanup = false } = {}) {
+  const noPager = "PAGER=cat SYSTEMD_PAGER= GIT_PAGER=cat LESS= ";
+  const commandLines = String(command || "").replace(/\r\n?/g, "\n").split("\n");
+  let cmdAssign = commandLines.length > 1
+    ? `${marker}_cmd=$(printf '%s\\n' ${commandLines.map((line) => `'${escapePosixSingleQuoted(line)}'`).join(" ")})`
+    : `${marker}_cmd='${escapePosixSingleQuoted(command)}'`;
+  if (Buffer.byteLength(cmdAssign, 'utf8') > 350) {
+    // Reserve room below BusyBox's 512-byte editor limit for the assignment,
+    // marker and continuation syntax. Write pacing cannot bypass this limit.
+    // Emit bounded quoted pieces inside one command substitution; each
+    // continuation keeps the marker visible to the terminal echo filter.
+    const writes = [];
+    for (const [index, line] of commandLines.entries()) {
+      let chunk = '';
+      let bytes = 0;
+      for (const character of line) {
+        const quoted = escapePosixSingleQuoted(character);
+        const size = Buffer.byteLength(quoted, 'utf8');
+        if (bytes + size > 300) {
+          writes.push(`printf '%s' '${chunk}'`);
+          chunk = '';
+          bytes = 0;
+        }
+        chunk += quoted;
+        bytes += size;
+      }
+      writes.push(`printf '${index < commandLines.length - 1 ? '%s\\n' : '%s'}' '${chunk}'`);
+    }
+    cmdAssign = `${marker}_cmd=$(${writes.join(`; \\\n: '${marker}'; `)})`;
+  }
+  const historyCleanup = omitBashHistoryCleanup ? [] : [buildBashHistoryCleanup(marker)];
+  // OpenWrt builds BusyBox with a 512-byte interactive line editor. Keep
+  // every physical line below that limit, even for short user commands.
+  // Emit a short standalone input marker before the shell reads any PS2
+  // continuation. A leading newline separates it from concurrent PTY echo.
+  return `${marker}=0; printf '\\n%s\\n' '${marker}_I'\n` + [
+    ` : '${marker}'; ${cmdAssign}`,
+    `{ printf '${startFormat}' '${marker}_S'; trap ':' INT; ( ${noPager}eval "$${marker}_cmd" ); __NCMCP_rc=$?; trap - INT`,
+    `printf '%s\\n' '${marker}_E:'"$__NCMCP_rc"`,
+    ...historyCleanup,
+    `(exit $__NCMCP_rc); }`,
+  ].join(`; \\\n: '${marker}'; `);
+}
+
+function buildWrappedCommand(command, shellKind, marker, separateStartMarker = false, options = {}) {
+  // A live probe leaves its completion marker unterminated to hide the next
+  // prompt. POSIX input also hides arbitrary PS2 prompts until a fresh start
+  // marker line; keep the fish behavior controlled by separateStartMarker.
+  const startFormat = separateStartMarker ? "\\n%s\\n" : "%s\\n";
   switch (shellKind) {
     case "powershell": {
       const psPager = "$env:PAGER='cat'; $env:SYSTEMD_PAGER=''; $env:GIT_PAGER='cat'; $env:LESS=''; ";
       const psEscaped = escapePowerShellSingleQuoted(command);
       return (
-        `$${marker}=0; $${marker}_cmd='${psEscaped}'; & { Write-Output '${marker}_S'; ${psPager}$LASTEXITCODE=$null; try { Invoke-Expression $${marker}_cmd; $${marker}_rc = if ($LASTEXITCODE -ne $null) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 } } catch { $${marker}_rc = 1 }; Write-Output "${marker}_E:$${marker}_rc" }\r\n`
+        `$${marker}=0; $${marker}_cmd='${psEscaped}'; & { Write-Output '${marker}_S'; ${psPager}$LASTEXITCODE=$null; try { Invoke-Expression $${marker}_cmd; $${marker}_rc = if ($LASTEXITCODE -ne $null) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 } } catch { $${marker}_rc = 1 }; Write-Output "${marker}_E:$${marker}_rc" }\r`
       );
     }
 
@@ -235,13 +396,13 @@ function buildWrappedCommand(command, shellKind, marker) {
         ` set ${marker} 0; function __ncmcp_int --on-signal INT; printf '%s\\n' '${marker}_E:130'; functions -e __ncmcp_int; end; ` +
         `set -l ${marker}_cmd '${escapeFishSingleQuoted(command)}'; ` +
         `begin; set -gx PAGER cat; set -gx SYSTEMD_PAGER ''; set -gx GIT_PAGER cat; set -gx LESS ''; ` +
-        `printf '%s\\n' '${marker}_S'; eval \$${marker}_cmd; set __NCMCP_rc $status; ` +
+        `printf '${startFormat}' '${marker}_S'; eval \$${marker}_cmd; set __NCMCP_rc $status; ` +
         `functions -e __ncmcp_int; printf '%s\\n' '${marker}_E:'\$__NCMCP_rc; end\n`
       );
 
     case "posix":
     default: {
-      // Single-line compound command with early marker.
+      // Compound command with an early marker on each physical line.
       //
       // Layout: __NCMCP_xxx=0; { ... MARKER_S; eval command; MARKER_E; }
       //
@@ -258,7 +419,7 @@ function buildWrappedCommand(command, shellKind, marker) {
       //    keeps shell syntax errors inside the eval call so the wrapper
       //    can still emit the end marker and return a non-zero exit code.
       //
-      // 3) Single-line { ... } is parsed fully before execution, so SIGINT
+      // 3) The complete { ... } group is parsed before execution, so SIGINT
       //    cannot cause bash to flush the end marker from the input buffer.
       //    trap ':' INT lets child processes receive SIGINT normally while
       //    preventing the shell from aborting the compound command.
@@ -284,7 +445,7 @@ function buildWrappedCommand(command, shellKind, marker) {
       // can opt in by adding `HISTCONTROL=ignoreboth` to ~/.bashrc.
       // Without that config the prefix is harmless; it just doesn't
       // suppress history recording.
-      return ` ${buildPosixWrapperBody(command, marker)}\n`;
+      return ` ${buildPosixWrapperBody(command, marker, "\\n%s\\n", options)}\n`;
     }
   }
 }
@@ -452,6 +613,8 @@ module.exports = {
   resolveEffectiveShellKind,
   buildPendingInputClearPrefix,
   buildWrappedCommand,
+  buildBashHistoryCleanup,
+  bashHistoryScratchNames,
   findEndMarker,
   normalizePtyOutput,
   appendBoundedOutput,

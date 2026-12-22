@@ -9,16 +9,18 @@
  *   { prompt, attachments, cwd, model, env, binPath, injectedMcpServers, emitter,
  *     signal, resumeSessionId, apiKey, baseUrl }
  */
-const claude = require("./claudeDriver.cjs");
-const codex = require("./codexDriver.cjs");
-const copilot = require("./copilotDriver.cjs");
-const cursor = require("./cursorDriver.cjs");
-const cursorCli = require("./cursorCliDriver.cjs");
-const codebuddy = require("./codebuddyDriver.cjs");
-const opencode = require("./opencodeDriver.cjs");
-const grok = require("./grokDriver.cjs");
-const grokAcp = require("./grokAcpDriver.cjs");
-const { codebuddySessionManager } = require("./codebuddySessionManager.cjs");
+const getClaude = () => require("./claudeDriver.cjs");
+const getCodex = () => require("./codexDriver.cjs");
+const getCopilot = () => require("./copilotDriver.cjs");
+const getCursor = () => require("./cursorDriver.cjs");
+const getCursorCli = () => require("./cursorCliDriver.cjs");
+const getCodebuddy = () => require("./codebuddyDriver.cjs");
+const getOpencode = () => require("./opencodeDriver.cjs");
+const getGrok = () => require("./grokDriver.cjs");
+const getGrokAcp = () => require("./grokAcpDriver.cjs");
+const getMimo = () => require("./mimoDriver.cjs");
+const getAgyAcp = () => require("./agyAcpDriver.cjs");
+const getCodebuddySessionManager = () => require("./codebuddySessionManager.cjs").codebuddySessionManager;
 
 function hasCodebuddyQueryOnlyOptions(options) {
   return Boolean(
@@ -33,6 +35,7 @@ function hasCodebuddyQueryOnlyOptions(options) {
 const DRIVER_REGISTRY = {
   claude: {
     async runTurn(ctx) {
+      const claude = getClaude();
       const options = claude.buildClaudeQueryOptions({
         cwd: ctx.cwd,
         model: ctx.model,
@@ -43,11 +46,13 @@ const DRIVER_REGISTRY = {
         settings: ctx.claudeSettings,
         resume: ctx.resumeSessionId,
         toolIntegrationMode: ctx.toolIntegrationMode,
+        delegatedAgent: ctx.delegatedAgent === true,
       });
-      return claude.runClaudeTurn({ prompt: ctx.prompt, attachments: ctx.attachments, options, emitter: ctx.emitter });
+      return claude.runClaudeTurn({ prompt: ctx.prompt, attachments: ctx.attachments, options, emitter: ctx.emitter,
+        assertSessionValid: ctx.assertSessionValid, delegatedAgent: ctx.delegatedAgent === true });
     },
     async listModels(ctx) {
-      return claude.listClaudeModels({
+      return getClaude().listClaudeModels({
         pathToClaudeCodeExecutable: ctx.binPath,
         env: ctx.env,
         abortController: ctx.abortController,
@@ -57,6 +62,7 @@ const DRIVER_REGISTRY = {
   },
   codex: {
     async runTurn(ctx) {
+      const codex = getCodex();
       const constructorOptions = codex.buildCodexConstructorOptions({
         codexPath: ctx.binPath,
         env: ctx.env,
@@ -67,6 +73,7 @@ const DRIVER_REGISTRY = {
       const threadOptions = codex.buildCodexThreadOptions({ cwd: ctx.cwd, model: ctx.model });
       return codex.runCodexTurn({
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         attachments: ctx.attachments,
         constructorOptions,
         threadOptions,
@@ -75,11 +82,14 @@ const DRIVER_REGISTRY = {
         signal: ctx.signal,
       });
     },
-    // codex-sdk exposes no model catalog; the UI falls back to curated presets.
+    // codex-sdk exposes no model catalog. sdkStreamHandlers falls back to the
+    // App Server runtime's live `model/list` when this returns empty (#3496);
+    // curated presets remain the last resort in the renderer.
     async listModels() { return []; },
   },
   copilot: {
     async runTurn(ctx) {
+      const copilot = getCopilot();
       const clientOptions = copilot.buildCopilotClientOptions({ cliPath: ctx.binPath });
       const sessionOptions = copilot.buildCopilotSessionOptions({
         model: ctx.model,
@@ -88,6 +98,7 @@ const DRIVER_REGISTRY = {
       });
       return copilot.runCopilotTurn({
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         attachments: ctx.attachments,
         clientOptions,
         sessionOptions,
@@ -99,8 +110,9 @@ const DRIVER_REGISTRY = {
       });
     },
     async listModels(ctx) {
-      return copilot.listCopilotModels({
+      return getCopilot().listCopilotModels({
         cliPath: ctx.binPath,
+        runtimeEnv: ctx.env,
         abortController: ctx.abortController,
         signal: ctx.signal,
       });
@@ -110,8 +122,9 @@ const DRIVER_REGISTRY = {
     async runTurn(ctx) {
       const authMode = ctx.cursorAuthMode === "cli-login" ? "cli-login" : "api-key";
       if (authMode === "cli-login") {
-        return cursorCli.runCursorCliTurn({
+        return getCursorCli().runCursorCliTurn({
           prompt: ctx.prompt,
+          assertSessionValid: ctx.assertSessionValid,
           binPath: ctx.cursorCliBinPath || ctx.binPath,
           cwd: ctx.cwd,
           chatSessionId: ctx.chatSessionId,
@@ -125,6 +138,7 @@ const DRIVER_REGISTRY = {
           signal: ctx.signal,
         });
       }
+      const cursor = getCursor();
       const agentOptions = cursor.buildCursorAgentOptions({
         apiKey: ctx.apiKey,
         env: ctx.env,
@@ -134,6 +148,7 @@ const DRIVER_REGISTRY = {
       });
       return cursor.runCursorTurn({
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         attachments: ctx.attachments,
         agentOptions,
         runtimeEnv: ctx.env,
@@ -144,14 +159,14 @@ const DRIVER_REGISTRY = {
     },
     async listModels(ctx) {
       if (ctx.cursorAuthMode === "cli-login") {
-        return cursorCli.listCursorCliModels({
+        return getCursorCli().listCursorCliModels({
           binPath: ctx.cursorCliBinPath || ctx.binPath,
           env: ctx.env,
           abortController: ctx.abortController,
           signal: ctx.signal,
         });
       }
-      return cursor.listCursorModels({
+      return getCursor().listCursorModels({
         env: ctx.env,
         abortController: ctx.abortController,
         signal: ctx.signal,
@@ -160,6 +175,9 @@ const DRIVER_REGISTRY = {
   },
   codebuddy: {
     async runTurn(ctx) {
+      const codebuddy = getCodebuddy();
+      const codebuddySessionManager = getCodebuddySessionManager();
+      const requestUserForm = ctx.allowNativeUserQuestions === true ? ctx.requestUserForm : undefined;
       // Build the permission handler: when the CLI hits a security restriction,
       // auto-confirm (auto mode) or prompt the user (confirm mode) instead of
       // throwing an error.
@@ -167,6 +185,8 @@ const DRIVER_REGISTRY = {
         permissionMode: ctx.permissionMode,
         chatSessionId: ctx.chatSessionId,
         requestApproval: ctx.requestApprovalFromRenderer,
+        requestUserForm,
+        signal: ctx.signal || ctx.abortController?.signal,
       });
       // Build the elicitation handler: forwards create/complete events to the
       // renderer and waits for the user's decision via the session manager's
@@ -186,7 +206,7 @@ const DRIVER_REGISTRY = {
         resume: ctx.resumeSessionId,
         pathToCodebuddyCode: ctx.binPath,
         toolIntegrationMode: ctx.toolIntegrationMode,
-        // SDK 0.3.230 options
+        // SDK 0.3.258 options
         systemPrompt: ctx.systemPrompt,
         effort: ctx.effort,
         maxTurns: ctx.maxTurns,
@@ -198,6 +218,7 @@ const DRIVER_REGISTRY = {
         enableFileCheckpointing: ctx.enableFileCheckpointing,
         traceId: ctx.traceId,
         parentSpanId: ctx.parentSpanId,
+        persistSession: ctx.persistSession,
         hooks: codebuddy.buildCodebuddyHooks(ctx.emitter, {
           toolIntegrationMode: ctx.toolIntegrationMode,
           additionalHooks: ctx.hooks,
@@ -205,6 +226,7 @@ const DRIVER_REGISTRY = {
         }),
         elicitation,
         canUseTool,
+        allowNativeUserQuestions: typeof requestUserForm === "function",
       });
 
       const sessionKey = [
@@ -239,10 +261,14 @@ const DRIVER_REGISTRY = {
           agents: options.agents,
           thinking: options.thinking,
           effort: options.effort,
+          // SessionOptions gained persistSession in SDK 0.3.258; without this the
+          // V2 path would silently drop the setting (query() already forwards it).
+          persistSession: options.persistSession,
         };
         const v2Result = await codebuddySessionManager.runTurn({
           sessionKey,
           prompt: ctx.prompt,
+          assertSessionValid: ctx.assertSessionValid,
           attachments: ctx.attachments,
           options,
           emitter: ctx.emitter,
@@ -259,6 +285,7 @@ const DRIVER_REGISTRY = {
       // Fallback: legacy query() per-turn (supports all Options fields).
       return codebuddy.runCodebuddyTurn({
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         attachments: ctx.attachments,
         options,
         emitter: ctx.emitter,
@@ -271,14 +298,15 @@ const DRIVER_REGISTRY = {
         String(ctx.binPath || ""),
         "sdk",
       ].join("\u0000");
-      return codebuddySessionManager.steer({
+      return getCodebuddySessionManager().steer({
         sessionKey,
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         attachments: ctx.attachments,
       });
     },
     async listModels(ctx) {
-      return codebuddy.listCodebuddyModels({
+      return getCodebuddy().listCodebuddyModels({
         pathToCodebuddyCode: ctx.binPath,
         env: ctx.env,
         abortController: ctx.abortController,
@@ -288,8 +316,9 @@ const DRIVER_REGISTRY = {
   },
   opencode: {
     async runTurn(ctx) {
-      return opencode.runOpenCodeTurn({
+      return getOpencode().runOpenCodeTurn({
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         systemPrompt: ctx.systemPrompt,
         attachments: ctx.attachments,
         cwd: ctx.cwd,
@@ -298,6 +327,7 @@ const DRIVER_REGISTRY = {
         binPath: ctx.binPath,
         injectedMcpServers: ctx.injectedMcpServers,
         toolIntegrationMode: ctx.toolIntegrationMode,
+        requestUserForm: ctx.allowNativeUserQuestions === true ? ctx.requestUserForm : undefined,
         skillsPathAllowlist: ctx.skillsPathAllowlist,
         resumeSessionId: ctx.resumeSessionId,
         emitter: ctx.emitter,
@@ -305,7 +335,7 @@ const DRIVER_REGISTRY = {
       });
     },
     async listModels(ctx) {
-      return opencode.listOpenCodeModels({
+      return getOpencode().listOpenCodeModels({
         env: ctx.env,
         binPath: ctx.binPath,
         abortController: ctx.abortController,
@@ -324,11 +354,13 @@ const DRIVER_REGISTRY = {
         || "acp",
       ).toLowerCase();
       if (runtime === "streaming-json" || runtime === "cli" || runtime === "headless") {
+        if (ctx.chooseGrokMode) throw new Error("Grok session modes require the ACP runtime.");
         // Headless cannot know if -r restored history before the prompt is sent.
         // Prefer native -r without seed (common success path). Stale-id fallback
         // is handled on ACP (default runtime) via historySeed + session/new.
-        return grok.runGrokTurn({
+        return getGrok().runGrokTurn({
           prompt: ctx.prompt,
+          assertSessionValid: ctx.assertSessionValid,
           binPath: ctx.binPath,
           cwd: ctx.cwd,
           model: ctx.model,
@@ -341,8 +373,10 @@ const DRIVER_REGISTRY = {
           signal: ctx.signal || ctx.abortController?.signal,
         });
       }
-      return grokAcp.runGrokAcpTurn({
+      return getGrokAcp().runGrokAcpTurn({
+        chooseGrokMode: ctx.chooseGrokMode,
         prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
         systemPrompt: ctx.systemPrompt,
         binPath: ctx.binPath,
         cwd: ctx.cwd,
@@ -352,30 +386,65 @@ const DRIVER_REGISTRY = {
         toolIntegrationMode: ctx.toolIntegrationMode,
         resumeSessionId: ctx.resumeSessionId,
         historySeed: ctx.historySeed,
+        requestUserForm: ctx.requestUserForm,
         injectedMcpServers: ctx.injectedMcpServers,
+        chatSessionId: ctx.chatSessionId,
+        requestApprovalFromRenderer: ctx.delegatedAgent ? undefined : ctx.requestApprovalFromRenderer,
         emitter: ctx.emitter,
         signal: ctx.signal || ctx.abortController?.signal,
       });
     },
     async listModels(ctx) {
-      const acpCatalog = await grokAcp.listGrokAcpModels({
-        binPath: ctx.binPath,
-        env: ctx.env,
-        abortController: ctx.abortController,
-        signal: ctx.signal || ctx.abortController?.signal,
-      });
-      if (acpCatalog.models.length > 0) {
-        return acpCatalog;
+      const grok = getGrok();
+      const grokAcp = getGrokAcp();
+      // Run both probes together and union the results. ACP's
+      // `_meta.modelState` reflects the negotiated agent session and can
+      // advertise a subset of the account's models (observed: only
+      // grok-4.6/4.5, missing the 4.7 family), while `grok models` lists the
+      // full account set; treating a non-empty ACP catalog as complete made
+      // the picker silently drop models one source knows about. ACP entries
+      // win for shared ids because they carry live vendor `_meta` (reasoning
+      // efforts, description) -- see mergeGrokCatalogModels.
+      const parentSignal = ctx.signal || ctx.abortController?.signal;
+      const probeController = new AbortController();
+      const signal = parentSignal
+        ? AbortSignal.any([parentSignal, probeController.signal])
+        : probeController.signal;
+      let acpCatalog = { currentModelId: null, models: [] };
+      let fallbackCatalog = { currentModelId: null, models: [] };
+      let timer;
+      try {
+        await Promise.race([
+          Promise.all([
+            grokAcp.listGrokAcpModels({
+              binPath: ctx.binPath,
+              env: ctx.env,
+              signal,
+            }).then((catalog) => { acpCatalog = catalog; }),
+            grok.listGrokModels({
+              binPath: ctx.binPath,
+              env: ctx.env,
+              signal,
+            }).then((catalog) => { fallbackCatalog = catalog; }),
+          ]),
+          new Promise((resolve) => {
+            // Settle before the outer IPC timeout so one stalled probe cannot
+            // discard the other catalog. Existing driver abort paths reap
+            // unfinished children independently of returning these results.
+            const deadlineTs = ctx.catalogDeadlineTs ?? Date.now() + 9_000;
+            timer = setTimeout(() => {
+              probeController.abort();
+              resolve();
+            }, Math.max(0, deadlineTs - Date.now()));
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
       }
-      const fallbackCatalog = await grok.listGrokModels({
-        binPath: ctx.binPath,
-        env: ctx.env,
-        abortController: ctx.abortController,
-        signal: ctx.signal || ctx.abortController?.signal,
-      });
       const currentModelId = acpCatalog.currentModelId || fallbackCatalog.currentModelId;
-      const models = fallbackCatalog.models.length > 0
-        ? fallbackCatalog.models
+      const merged = grok.mergeGrokCatalogModels(acpCatalog.models, fallbackCatalog.models);
+      const models = merged.length > 0
+        ? merged
         : (currentModelId
           ? [grok.applyGrokReasoningFallback({ id: currentModelId, name: currentModelId })]
           : []);
@@ -383,6 +452,76 @@ const DRIVER_REGISTRY = {
         currentModelId: grok.resolveGrokCatalogCurrentModelId(models, currentModelId),
         models,
       };
+    },
+  },
+  agy: {
+    async runTurn(ctx) {
+      return getAgyAcp().runAgyAcpTurn({
+        prompt: ctx.prompt,
+        attachments: ctx.attachments,
+        cwd: ctx.cwd,
+        model: ctx.model,
+        env: ctx.env,
+        binPath: ctx.binPath,
+        permissionMode: ctx.permissionMode,
+        chatSessionId: ctx.chatSessionId,
+        requestApprovalFromRenderer: ctx.requestApprovalFromRenderer,
+        clearPendingApprovals: ctx.clearPendingApprovals,
+        historySeed: ctx.historySeed,
+        resumeSessionId: ctx.resumeSessionId,
+        injectedMcpServers: ctx.injectedMcpServers,
+        emitter: ctx.emitter,
+        signal: ctx.signal,
+        assertSessionValid: ctx.assertSessionValid,
+      });
+    },
+    async listModels(ctx) {
+      return getAgyAcp().listAgyAcpModels({
+        binPath: ctx.binPath,
+        env: ctx.env,
+        cwd: ctx.cwd,
+        signal: ctx.abortController?.signal || ctx.signal,
+      });
+    },
+  },
+  // MiMo Code is an OpenCode fork, so this mirrors the opencode entry above.
+  // The driver runs `mimo serve` itself instead of `@mimo-ai/sdk`'s
+  // createOpencode(), which cannot parse MiMo's readiness banner; see
+  // mimoDriver.cjs for the details.
+  mimo: {
+    async runTurn(ctx) {
+      return getMimo().runMimoTurn({
+        prompt: ctx.prompt,
+        assertSessionValid: ctx.assertSessionValid,
+        systemPrompt: ctx.systemPrompt,
+        attachments: ctx.attachments,
+        cwd: ctx.cwd,
+        model: ctx.model,
+        env: ctx.env,
+        binPath: ctx.binPath,
+        injectedMcpServers: ctx.injectedMcpServers,
+        toolIntegrationMode: ctx.toolIntegrationMode,
+        skillsPathAllowlist: ctx.skillsPathAllowlist,
+        permissionMode: ctx.permissionMode,
+        chatSessionId: ctx.chatSessionId,
+        requestApprovalFromRenderer: ctx.requestApprovalFromRenderer,
+        clearPendingApprovals: ctx.clearPendingApprovals,
+        resumeSessionId: ctx.resumeSessionId,
+        emitter: ctx.emitter,
+        abortController: ctx.abortController,
+      });
+    },
+    async listModels(ctx) {
+      return getMimo().listMimoModels({
+        env: ctx.env,
+        binPath: ctx.binPath,
+        cwd: ctx.cwd,
+        abortController: ctx.abortController,
+        signal: ctx.abortController?.signal || ctx.signal,
+        // Shared outer catalog deadline (see MODEL_LIST_DEADLINE_HEADROOM_MS
+        // in sdkStreamHandlers.cjs): readiness + providers cannot exceed it.
+        deadlineTs: ctx.catalogDeadlineTs,
+      });
     },
   },
 };

@@ -1,7 +1,18 @@
-import { Host, HostChainConfig, HostProtocol, SSHKey } from "./models";
+import { Host, HostChainConfig, HostProtocol, RdpConfig, SSHKey, VncConfig } from "./models";
 import { isEncryptedCredentialPlaceholder } from "./credentials";
 import { sanitizeHost } from "./host";
 import { hasMacKeychainAgentDirectives } from "./sshAuth";
+import {
+  decodeRdpFileText,
+  parseRdpFile,
+  rdpFileToHostDraft,
+} from "./rdpFileParser";
+import {
+  DEFAULT_RDP_PORT,
+  DEFAULT_VNC_PORT,
+  parseVncPortOrDisplay,
+  splitWindowsUserDomain,
+} from "./remoteDesktop";
 import {
   buildVaultHostFromDraft,
   buildVaultHostMergeKey,
@@ -14,17 +25,18 @@ export {
   buildVaultHostMergeKey,
 } from "./vaultHostCreate";
 import { parseQuickConnectInput } from "./quickConnect";
+import { canServeAsSshJumpHost } from "./terminalProtocol";
 import { findExactHeaderIndex, findHeaderIndex, parseCsv } from "./vaultImport/csvUtils";
-import { decodeCsvKeyPath, decodeCsvPassphrase } from "./vaultImport/csvCredentialFields";
+import { decodeCsvKeyPath, decodeCsvLocalShell, decodeCsvPassphrase, decodeCsvProxyJump } from "./vaultImport/csvCredentialFields";
+import { isCsvDirectProxyValue, parseCsvProxy } from "./vaultImport/csvProxy";
 import { attachMobaXtermPasswords } from "./vaultImport/mobaXtermPasswords";
 import { looksLikeXshellSession, parseXshellSession } from "./vaultImport/xshell";
 import {
-  exportVaultHostsToJson,
   importVaultHostsFromJson,
   looksLikeVaultHostListJson,
 } from "./vaultImport/jsonHosts";
 import { decryptXshellPassword, type XshellDecryptContext } from "./xshellPassword";
-
+import { decodeFinalShellPassword } from "./finalShellPassword";
 export {
   exportHostsToCsvWithStats,
   getVaultCsvTemplate,
@@ -112,6 +124,29 @@ const parseProxyJump = (value: string): ParsedJumpHost[] => {
     .filter((h): h is ParsedJumpHost => h !== null);
 };
 
+/** Vault host fields needed to bind a CSV ProxyJump hop without copying secrets. */
+export interface VaultImportExistingHostRef {
+  id: string;
+  label: string;
+  hostname: string;
+  port?: number;
+  username?: string;
+  protocol?: Host["protocol"];
+  group?: string;
+}
+
+export const toVaultImportExistingHostRef = (
+  host: Pick<Host, "id" | "label" | "hostname" | "port" | "username" | "protocol" | "group">,
+): VaultImportExistingHostRef => ({
+  id: host.id,
+  label: host.label,
+  hostname: host.hostname,
+  port: host.port,
+  username: host.username,
+  protocol: host.protocol,
+  group: host.group,
+});
+
 export type VaultImportFormat =
   | "putty"
   | "mobaxterm"
@@ -119,7 +154,9 @@ export type VaultImportFormat =
   | "json"
   | "securecrt"
   | "xshell"
-  | "ssh_config";
+  | "finalshell"
+  | "ssh_config"
+  | "rdp";
 
 export const VAULT_IMPORT_FORMATS: VaultImportFormat[] = [
   "csv",
@@ -128,7 +165,9 @@ export const VAULT_IMPORT_FORMATS: VaultImportFormat[] = [
   "mobaxterm",
   "securecrt",
   "xshell",
+  "finalshell",
   "ssh_config",
+  "rdp",
 ];
 
 export function vaultImportKeepsDistinctSessionFiles(
@@ -275,9 +314,32 @@ export function applyVaultImportDestination(
     return remapped;
   };
 
+  // Collapsing two group copies must not leave a chain pointed at the dropped id.
+  // Ids that are not part of this import (an existing vault hop) stay as they are.
+  const remappedHosts = hosts.map((host) => {
+    const currentIds = host.hostChain?.hostIds;
+    if (!currentIds?.length) return host;
+    const hostIds: string[] = [];
+    for (const hostId of currentIds) {
+      const mapped = remapHostId(hostId);
+      const nextId = mapped ?? (originalById.has(hostId) ? undefined : hostId);
+      if (!nextId || nextId === host.id || hostIds.includes(nextId)) continue;
+      hostIds.push(nextId);
+    }
+    if (hostIds.length === currentIds.length && hostIds.every((id, index) => id === currentIds[index])) {
+      return host;
+    }
+    if (hostIds.length === 0) {
+      const next = { ...host };
+      delete next.hostChain;
+      return next;
+    }
+    return { ...host, hostChain: { hostIds } };
+  });
+
   return {
     ...result,
-    hosts: hosts.map((host) => remapHostChainIds(host, remapHostId)),
+    hosts: remappedHosts,
     groups: [group],
     keyPassphrases: remapKeyPassphrases(result.keyPassphrases, { matchSelectedKey: true }),
     // Keep remapped candidates for alias conflict checks (same as CSV same-group
@@ -293,12 +355,14 @@ export function applyVaultImportDestination(
 
 const normalizeProtocol = (
   raw: string | undefined,
-): Exclude<HostProtocol, "mosh" | "et"> | undefined => {
+): VaultHostDraftProtocol | undefined => {
   const s = raw?.trim().toLowerCase();
   if (!s) return undefined;
   if (s === "ssh" || s === "ssh2" || s === "ssh-2") return "ssh";
   if (s === "telnet") return "telnet";
   if (s === "local") return "local";
+  if (s === "rdp") return "rdp";
+  if (s === "vnc") return "vnc";
   return undefined;
 };
 
@@ -356,9 +420,12 @@ const createHost = (input: {
   keyPath?: string;
   port?: number;
   protocol?: VaultHostDraftProtocol;
+  os?: Host["os"];
   group?: string;
   tags?: string[];
   notes?: string;
+  rdpConfig?: RdpConfig;
+  vncConfig?: VncConfig;
 }): Host => {
   const built = buildVaultHostFromDraft(input);
   if (!built.ok) {
@@ -369,7 +436,9 @@ const createHost = (input: {
 
 const dedupeHosts = (
   hosts: Host[],
-  options?: { isCollapsible?: (host: Host) => boolean },
+  options?: {
+    isCollapsible?: (host: Host) => boolean;
+  },
 ): { hosts: Host[]; duplicates: number } => {
   const seen = new Map<string, Host>();
   const retained: Host[] = [];
@@ -429,12 +498,22 @@ const looksLikeHostnameToken = (token: string): boolean => {
 
 const parseTarget = (
   raw: string,
-): { hostname: string; username?: string; port?: number; protocol?: Exclude<HostProtocol, "mosh" | "et"> } | null => {
+): { hostname: string; username?: string; domain?: string; port?: number; protocol?: VaultHostDraftProtocol } | null => {
   const trimmed = raw.trim();
   if (!trimmed) return null;
 
-  // URL form: ssh://user@host:22
+  // URL form: ssh://user@host:22, rdp://[domain\]user@host:3389, vnc://[user@]host:5900
   if (trimmed.includes("://")) {
+    const quickUri = parseQuickConnectInput(trimmed);
+    if (quickUri?.protocol === "rdp" || quickUri?.protocol === "vnc") {
+      return {
+        hostname: quickUri.hostname,
+        username: quickUri.username,
+        domain: quickUri.domain,
+        port: quickUri.port,
+        protocol: quickUri.protocol,
+      };
+    }
     try {
       const url = new URL(trimmed);
       const protocol = normalizeProtocol(url.protocol.replace(/:$/, ""));
@@ -449,7 +528,7 @@ const parseTarget = (
   }
 
   // host:proto form (seen in some CSV exports)
-  const protoSuffixMatch = trimmed.match(/^(.*?)(?::|\s+)(ssh|ssh2|telnet|local)$/i);
+  const protoSuffixMatch = trimmed.match(/^(.*?)(?::|\s+)(ssh|ssh2|telnet|local|rdp|vnc)$/i);
   if (protoSuffixMatch) {
     const left = protoSuffixMatch[1].trim();
     const protocol = normalizeProtocol(protoSuffixMatch[2]);
@@ -458,12 +537,180 @@ const parseTarget = (
   }
 
   const qc = parseQuickConnectInput(trimmed);
-  if (qc) return { hostname: qc.hostname, username: qc.username, port: qc.port };
+  if (qc) return { hostname: qc.hostname, username: qc.username, port: qc.port, protocol: qc.protocol, domain: qc.domain };
   return null;
 };
 
+const CSV_JUMP_PORT = 22;
 
-const importFromCsv = (text: string): VaultImportResult => {
+const csvJumpPort = (port: number | undefined): number => (
+  port !== undefined && Number.isInteger(port) && port >= 1 && port <= 65535 ? port : CSV_JUMP_PORT
+);
+
+type CsvJumpCandidate = {
+  id: string;
+  label: string;
+  hostname: string;
+  port?: number;
+  username?: string;
+  protocol?: Host["protocol"];
+  group?: string;
+};
+
+const csvJumpEndpointMatches = (hop: ParsedJumpHost, candidate: CsvJumpCandidate): boolean => {
+  if (!canServeAsSshJumpHost(candidate)) return false;
+  if (candidate.hostname.trim().toLowerCase() !== hop.hostname.toLowerCase()) return false;
+  if (csvJumpPort(candidate.port) !== csvJumpPort(hop.port)) return false;
+  if (hop.username && (candidate.username ?? "").trim().toLowerCase() !== hop.username.toLowerCase()) return false;
+  return true;
+};
+
+const csvJumpLabelMatches = (hop: ParsedJumpHost, candidate: CsvJumpCandidate): boolean => {
+  if (!canServeAsSshJumpHost(candidate)) return false;
+  const label = candidate.label.trim().toLowerCase();
+  if (!label || label !== hop.hostname.toLowerCase()) return false;
+  if (csvJumpPort(candidate.port) !== csvJumpPort(hop.port)) return false;
+  if (hop.username && (candidate.username ?? "").trim().toLowerCase() !== hop.username.toLowerCase()) return false;
+  return true;
+};
+
+const pickCsvJumpCandidate = <T extends { group?: string }>(matches: readonly T[], group: string | undefined): T => (
+  matches.find((candidate) => (candidate.group ?? "") === (group ?? "")) ?? matches[0]
+);
+
+const attachCsvProxyJumpChains = (
+  hosts: Host[],
+  proxyJumpByHost: ReadonlyMap<Host, { value: string; row: number }>,
+  issues: VaultImportIssue[],
+  existingHosts: readonly VaultImportExistingHostRef[],
+): Host[] => {
+  const inlineHosts: Host[] = [];
+  const matchable: CsvJumpCandidate[] = [...hosts];
+
+  const resolveHop = (hop: ParsedJumpHost, group: string | undefined): string | null => {
+    const endpointMatches = [
+      ...matchable.filter((candidate) => csvJumpEndpointMatches(hop, candidate)),
+      ...existingHosts.filter((candidate) => csvJumpEndpointMatches(hop, candidate)),
+    ];
+    if (endpointMatches.length > 0) return pickCsvJumpCandidate(endpointMatches, group).id;
+    const labelMatches = [
+      ...matchable.filter((candidate) => csvJumpLabelMatches(hop, candidate)),
+      ...existingHosts.filter((candidate) => csvJumpLabelMatches(hop, candidate)),
+    ];
+    if (labelMatches.length > 0) return pickCsvJumpCandidate(labelMatches, group).id;
+
+    const inlineKey = `${hop.hostname.toLowerCase()}|${csvJumpPort(hop.port)}|${(hop.username ?? "").toLowerCase()}`;
+    const existingInline = inlineHosts.find((host) => (
+      `${host.hostname.toLowerCase()}|${csvJumpPort(host.port)}|${(host.username ?? "").toLowerCase()}` === inlineKey
+    ));
+    if (existingInline) return existingInline.id;
+    if (!looksLikeHostnameToken(hop.hostname)) return null;
+    try {
+      const inlineHost = createHost({
+        label: hop.hostname,
+        hostname: hop.hostname,
+        username: hop.username,
+        port: hop.port,
+        protocol: "ssh",
+      });
+      inlineHosts.push(inlineHost);
+      matchable.push(inlineHost);
+      return inlineHost.id;
+    } catch {
+      return null;
+    }
+  };
+
+  for (const host of hosts) {
+    const entry = proxyJumpByHost.get(host);
+    if (!entry) continue;
+    const specs = entry.value
+      .split(",")
+      .map((part) => part.trim())
+      .filter((part) => part && part.toLowerCase() !== "none");
+    if (specs.length === 0) continue;
+
+    const resolvedIds: string[] = [];
+    const unresolved: string[] = [];
+    const inlineCountBefore = inlineHosts.length;
+    let chainRejected = false;
+    for (const spec of specs) {
+      const jump = parseJumpHostSpec(spec);
+      if (!jump) {
+        issues.push({
+          level: "warning",
+          message: `CSV row ${entry.row}: ProxyJump hop "${spec}" was ignored because it is not a valid jump host.`,
+        });
+        chainRejected = true;
+        continue;
+      }
+      const inlineCount = inlineHosts.length;
+      const resolvedId = resolveHop(jump, host.group);
+      if (!resolvedId) {
+        issues.push({
+          level: "warning",
+          message: `CSV row ${entry.row}: ProxyJump hop "${spec}" was ignored because it is not a valid jump host.`,
+        });
+        chainRejected = true;
+        continue;
+      }
+      if (inlineHosts.length > inlineCount) unresolved.push(jump.hostname);
+      if (!resolvedIds.includes(resolvedId)) resolvedIds.push(resolvedId);
+    }
+
+    if (chainRejected || resolvedIds.includes(host.id)) {
+      if (inlineHosts.length > inlineCountBefore) {
+        const droppedIds = new Set(inlineHosts.splice(inlineCountBefore).map((item) => item.id));
+        for (let index = matchable.length - 1; index >= 0; index -= 1) {
+          if (droppedIds.has(matchable[index].id)) matchable.splice(index, 1);
+        }
+      }
+      if (resolvedIds.includes(host.id)) {
+        issues.push({
+          level: "warning",
+          message: `CSV: detected circular reference in ProxyJump for "${host.label}", skipping chain.`,
+        });
+      }
+      continue;
+    }
+    if (resolvedIds.length > 0) host.hostChain = { hostIds: resolvedIds };
+    if (unresolved.length > 0) {
+      issues.push({
+        level: "warning",
+        message: `CSV: created inline jump host(s) for "${host.label}": ${unresolved.join(", ")}`,
+      });
+    }
+  }
+
+  const allHosts = [...hosts, ...inlineHosts];
+  const participatesInCycle = (hostId: string, visited: Set<string>): boolean => {
+    if (visited.has(hostId)) return true;
+    visited.add(hostId);
+    const current = allHosts.find((item) => item.id === hostId);
+    for (const chainId of current?.hostChain?.hostIds ?? []) {
+      if (!allHosts.some((item) => item.id === chainId)) continue;
+      if (participatesInCycle(chainId, visited)) return true;
+    }
+    visited.delete(hostId);
+    return false;
+  };
+  const cyclicHosts = allHosts.filter((host) => (
+    Boolean(host.hostChain?.hostIds?.length) && participatesInCycle(host.id, new Set())
+  ));
+  for (const host of cyclicHosts) {
+    issues.push({
+      level: "warning",
+      message: `CSV: detected circular dependency in jump chain for "${host.label}", removing chain.`,
+    });
+    delete host.hostChain;
+  }
+  return allHosts;
+};
+
+const importFromCsv = (
+  text: string,
+  existingHosts: readonly VaultImportExistingHostRef[] = [],
+): VaultImportResult => {
   const issues: VaultImportIssue[] = [];
   const rows = parseCsv(text).filter((r) => r.some((c) => c.trim() !== ""));
   if (rows.length === 0) {
@@ -488,6 +735,10 @@ const importFromCsv = (text: string): VaultImportResult => {
   const usernameIdx = findHeaderIndex(header, ["username", "user", "login"]);
   const keyPathIdx = findExactHeaderIndex(header, ["keypath", "key path", "identityfile", "identity file"]);
   const explicitPassphraseIdx = findExactHeaderIndex(header, ["passphrase", "keypassphrase", "key passphrase"]);
+  const proxyIdx = findExactHeaderIndex(header, ["proxy", "proxyserver", "proxy server"]);
+  const proxyJumpIdx = findExactHeaderIndex(header, ["proxyjump"]);
+  const localShellIdx = findExactHeaderIndex(header, ["localshell"]);
+  const inputCompatibilityIdx = findExactHeaderIndex(header, ["sshinputcompatibility"]);
   const passphraseIdx = keyPathIdx >= 0 ? explicitPassphraseIdx : -1;
   const exactPasswordIdx = findExactHeaderIndex(header, ["password", "pass", "passwd"]);
   const fuzzyNamedPasswordIdx = findHeaderIndex(header, ["password", "passwd"]);
@@ -521,6 +772,7 @@ const importFromCsv = (text: string): VaultImportResult => {
   }
 
   const parsedHosts: Host[] = [];
+  const proxyJumpByHost = new Map<Host, { value: string; row: number }>();
   const keyPassphraseCandidates: Array<{
     hostKey: string;
     keyPathKey: string;
@@ -561,7 +813,20 @@ const importFromCsv = (text: string): VaultImportResult => {
       target.protocol ??
       "ssh";
     const port = parsePort(portIdx >= 0 ? row[portIdx] : undefined) ?? target.port;
-    const username = (usernameIdx >= 0 ? row[usernameIdx] : undefined)?.trim() || target.username;
+    const rawUsername = (usernameIdx >= 0 ? row[usernameIdx] : undefined)?.trim() || target.username;
+    const rdpSplit = protocol === "rdp"
+      ? splitWindowsUserDomain(rawUsername, target.domain)
+      : undefined;
+    const username = rdpSplit ? rdpSplit.username : rawUsername;
+    const rdpConfig: RdpConfig | undefined = protocol === "rdp"
+      ? {
+          port: port ?? DEFAULT_RDP_PORT,
+          ...(rdpSplit?.domain ? { domain: rdpSplit.domain } : {}),
+        }
+      : undefined;
+    const vncConfig: VncConfig | undefined = protocol === "vnc"
+      ? { port: port ?? DEFAULT_VNC_PORT }
+      : undefined;
     const password = (passwordIdx >= 0 ? row[passwordIdx] : undefined) || undefined;
     const keyPathRaw = (keyPathIdx >= 0 ? row[keyPathIdx] : undefined)?.trim();
     const keyPath = keyPathRaw ? decodeCsvKeyPath(keyPathRaw) : undefined;
@@ -570,6 +835,26 @@ const importFromCsv = (text: string): VaultImportResult => {
     const passphrase = decodedPassphrase && !isEncryptedCredentialPlaceholder(decodedPassphrase)
       ? decodedPassphrase
       : undefined;
+    const proxyRaw = (proxyIdx >= 0 ? row[proxyIdx] : undefined)?.trim();
+    const directProxy = Boolean(proxyRaw && isCsvDirectProxyValue(proxyRaw));
+    const proxyConfig = proxyRaw && !directProxy ? parseCsvProxy(proxyRaw) : undefined;
+    if (proxyRaw && !directProxy && !proxyConfig) {
+      issues.push({
+        level: "warning",
+        message: `CSV row ${i + 2}: Proxy was ignored because it is not a valid http://, socks5://, or command:// value.`,
+      });
+    }
+
+    const localShellRaw = (localShellIdx >= 0 ? row[localShellIdx] : undefined)?.trim();
+    const localShellSpec = localShellRaw ? decodeCsvLocalShell(localShellRaw) : undefined;
+    if (localShellRaw && !localShellSpec) {
+      issues.push({
+        level: "warning",
+        message: `CSV row ${i + 2}: LocalShell was ignored because it is not a valid encoded local-shell value.`,
+      });
+    }
+    const proxyJumpRaw = (proxyJumpIdx >= 0 ? row[proxyJumpIdx] : undefined)?.trim();
+    const proxyJump = proxyJumpRaw ? decodeCsvProxyJump(proxyJumpRaw).trim() : "";
 
     if (decodedPassphrase && isEncryptedCredentialPlaceholder(decodedPassphrase)) {
       issues.push({
@@ -596,7 +881,26 @@ const importFromCsv = (text: string): VaultImportResult => {
       group,
       tags,
       notes,
+      rdpConfig,
+      vncConfig,
     });
+    if (inputCompatibilityIdx >= 0 && (protocol === undefined || protocol === "ssh")) {
+      const choice = row[inputCompatibilityIdx]?.trim().toLowerCase();
+      if (choice === "true" || choice === "false") host.sshInputCompatibility = choice === "true";
+    }
+    if (proxyConfig) host.proxyConfig = proxyConfig;
+    if (directProxy) host.directProxy = true;
+    if (localShellSpec && protocol === "local") {
+      if (localShellSpec.shell) host.localShell = localShellSpec.shell;
+      if (localShellSpec.shellArgs) host.localShellArgs = localShellSpec.shellArgs;
+      if (localShellSpec.shellName) host.localShellName = localShellSpec.shellName;
+      if (localShellSpec.shellIcon) host.localShellIcon = localShellSpec.shellIcon;
+      if (localShellSpec.startDir) host.localStartDir = localShellSpec.startDir;
+      if (localShellSpec.os) host.os = localShellSpec.os;
+    }
+    if (proxyJump && proxyJump.toLowerCase() !== "none") {
+      proxyJumpByHost.set(host, { value: proxyJump, row: i + 2 });
+    }
     parsedHosts.push(host);
     if (keyPath && passphrase) {
       const keyPathKey = normalizeKeyPathKey(keyPath);
@@ -619,7 +923,12 @@ const importFromCsv = (text: string): VaultImportResult => {
     }
   }
 
-  const { hosts, duplicates } = dedupeHosts(parsedHosts);
+  // Local-shell entries share the endpoint key (local|localhost|22|<group>), so
+  // the shell identity is part of buildVaultHostMergeKey; otherwise importing a
+  // backup with CMD and PowerShell in the same group silently keeps only the
+  // first shell and flags the rest as duplicates.
+  const { hosts: dedupedHosts, duplicates } = dedupeHosts(parsedHosts);
+  const hosts = attachCsvProxyJumpChains(dedupedHosts, proxyJumpByHost, issues, existingHosts);
   const keyPassphrases = hosts.flatMap((host) => {
     const selectedKeyPath = host.identityFilePaths?.find((path) => path.trim())?.trim();
     if (!selectedKeyPath) return [];
@@ -841,70 +1150,111 @@ const importFromSshConfig = (text: string): VaultImportResult => {
   const makeHostKey = (hostname: string, port?: number) =>
     `${hostname.toLowerCase()}:${port ?? 22}`;
 
-  for (const block of blocks) {
-    const patterns = block.patterns.filter((p) => p && !isWildcardPattern(p));
-    if (patterns.length === 0) continue;
+  // OpenSSH applies every Host block whose pattern matches an alias and keeps
+  // the first obtained value, so one alias may be declared in several blocks
+  // (for example HostName/User in one block and IdentityFile in another).
+  // Resolve options per literal pattern; treating every block as its own host
+  // imported such an alias twice, and the second copy kept the alias itself as
+  // its hostname with no username.
+  const orderedPatterns: string[] = [];
+  const blockByPattern = new Map<string, Block>();
+  const inheritOption = <K extends keyof Block>(target: Block, source: Block, key: K) => {
+    if (target[key] === undefined && source[key] !== undefined) target[key] = source[key];
+  };
 
-    for (const pat of patterns) {
-      parsed++;
-      const hostname = block.hostname ?? pat;
-      if (!looksLikeHostnameToken(hostname)) {
-        skipped++;
-        issues.push({
-          level: "warning",
-          message: `ssh_config: skipped host "${pat}" (invalid hostname).`,
+  for (const block of blocks) {
+    for (const pattern of block.patterns) {
+      if (!pattern || isWildcardPattern(pattern)) continue;
+      const merged = blockByPattern.get(pattern);
+      if (!merged) {
+        blockByPattern.set(pattern, {
+          ...block,
+          patterns: [pattern],
+          identityFiles: block.identityFiles ? [...block.identityFiles] : undefined,
         });
+        orderedPatterns.push(pattern);
         continue;
       }
+      inheritOption(merged, block, "hostname");
+      inheritOption(merged, block, "username");
+      inheritOption(merged, block, "port");
+      inheritOption(merged, block, "proxyJump");
+      inheritOption(merged, block, "identityAgent");
+      inheritOption(merged, block, "identitiesOnly");
+      inheritOption(merged, block, "addKeysToAgent");
+      inheritOption(merged, block, "useKeychain");
+      inheritOption(merged, block, "forwardX11");
+      if (block.identityFiles?.length) {
+        const seen = new Set(merged.identityFiles ?? []);
+        for (const identityFile of block.identityFiles) {
+          if (seen.has(identityFile)) continue;
+          seen.add(identityFile);
+          (merged.identityFiles ??= []).push(identityFile);
+        }
+      }
+    }
+  }
 
-      const host = createHost({
-        label: pat,
-        hostname,
-        username: block.username,
-        port: block.port,
-        protocol: "ssh",
+  for (const pattern of orderedPatterns) {
+    const block = blockByPattern.get(pattern)!;
+    parsed++;
+    const hostname = block.hostname ?? pattern;
+    if (!looksLikeHostnameToken(hostname)) {
+      skipped++;
+      issues.push({
+        level: "warning",
+        message: `ssh_config: skipped host "${pattern}" (invalid hostname).`,
       });
+      continue;
+    }
 
-      // Attach IdentityFile paths if present
-      if (block.identityFiles && block.identityFiles.length > 0) {
-        host.identityFilePaths = [...block.identityFiles];
-      }
-      if (block.identityAgent !== undefined) {
-        host.identityAgent = block.identityAgent;
-      }
-      if (block.identitiesOnly !== undefined) {
-        host.identitiesOnly = block.identitiesOnly;
-      }
-      if (block.addKeysToAgent !== undefined) {
-        host.addKeysToAgent = block.addKeysToAgent;
-      }
-      if (block.useKeychain !== undefined) {
-        host.useKeychain = block.useKeychain;
-      }
-      const identityAgentEnabled = block.identityAgent !== undefined
-        && block.identityAgent.toLowerCase() !== "none";
-      const identityAgentDisabled = block.identityAgent?.toLowerCase() === "none";
-      // The #2119 macOS pattern relies on AddKeysToAgent + UseKeychain without
-      // declaring IdentityAgent. Treat that pair as an agent-backed login so
-      // the bridge can ask Apple's ssh-add to load the configured IdentityFile.
-      // AddKeysToAgent alone still keeps direct-key semantics on other setups.
-      const macKeychainAgentEnabled = hasMacKeychainAgentDirectives(block);
-      if (!identityAgentDisabled && (identityAgentEnabled || macKeychainAgentEnabled)) {
-        host.useSshAgent = true;
-      } else if (identityAgentDisabled) {
-        host.useSshAgent = false;
-      }
-      if (block.forwardX11 !== undefined) {
-        host.x11Forwarding = block.forwardX11;
-      }
+    const host = createHost({
+      label: pattern,
+      hostname,
+      username: block.username,
+      port: block.port,
+      protocol: "ssh",
+    });
 
-      parsedHosts.push(host);
+    // Attach IdentityFile paths if present
+    if (block.identityFiles && block.identityFiles.length > 0) {
+      host.identityFilePaths = [...block.identityFiles];
+    }
+    if (block.identityAgent !== undefined) {
+      host.identityAgent = block.identityAgent;
+    }
+    if (block.identitiesOnly !== undefined) {
+      host.identitiesOnly = block.identitiesOnly;
+    }
+    if (block.addKeysToAgent !== undefined) {
+      host.addKeysToAgent = block.addKeysToAgent;
+    }
+    if (block.useKeychain !== undefined) {
+      host.useKeychain = block.useKeychain;
+    }
+    const identityAgentEnabled = block.identityAgent !== undefined
+      && block.identityAgent.toLowerCase() !== "none";
+    const identityAgentDisabled = block.identityAgent?.toLowerCase() === "none";
+    // The #2119 macOS pattern relies on AddKeysToAgent + UseKeychain without
+    // declaring IdentityAgent. Treat that pair as an agent-backed login so
+    // the bridge can ask Apple's ssh-add to load the configured IdentityFile.
+    // AddKeysToAgent alone still keeps direct-key semantics on other setups.
+    const macKeychainAgentEnabled = hasMacKeychainAgentDirectives(block);
+    if (!identityAgentDisabled && (identityAgentEnabled || macKeychainAgentEnabled)) {
+      host.useSshAgent = true;
+    } else if (identityAgentDisabled) {
+      host.useSshAgent = false;
+    }
+    if (block.forwardX11 !== undefined) {
+      host.x11Forwarding = block.forwardX11;
+    }
 
-      // Store ProxyJump using hostname key (survives deduplication)
-      if (block.proxyJump && block.proxyJump.toLowerCase() !== "none") {
-        const hostKey = makeHostKey(hostname, block.port);
-        hostProxyJumpMap.set(hostKey, block.proxyJump);
-      }
+    parsedHosts.push(host);
+
+    // Store ProxyJump using hostname key (survives deduplication)
+    if (block.proxyJump && block.proxyJump.toLowerCase() !== "none") {
+      const hostKey = makeHostKey(hostname, block.port);
+      hostProxyJumpMap.set(hostKey, block.proxyJump);
     }
   }
 
@@ -1030,6 +1380,70 @@ const importFromSshConfig = (text: string): VaultImportResult => {
     groups: [],
     issues,
     stats: { parsed, imported: allHosts.length, skipped, duplicates },
+  };
+};
+
+const importFromFinalShell = (text: string): VaultImportResult => {
+  let connection: Record<string, unknown>;
+  try {
+    const parsed = JSON.parse(text.trim()) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("FinalShell connection must be a JSON object.");
+    }
+    connection = parsed as Record<string, unknown>;
+  } catch (error) {
+    throw new Error(error instanceof SyntaxError ? "Invalid FinalShell JSON." : String(error));
+  }
+
+  const issues: VaultImportIssue[] = [];
+  const connectionType = Number(connection.conection_type);
+  if (connectionType !== 100) {
+    return {
+      hosts: [],
+      groups: [],
+      issues: [{ level: "warning", message: "FinalShell connection: unsupported connection type." }],
+      stats: { parsed: 1, imported: 0, skipped: 1, duplicates: 0 },
+    };
+  }
+
+  const hostname = typeof connection.host === "string" ? connection.host.trim() : "";
+  if (!hostname) {
+    return {
+      hosts: [],
+      groups: [],
+      issues: [{ level: "warning", message: "FinalShell connection: missing host." }],
+      stats: { parsed: 1, imported: 0, skipped: 1, duplicates: 0 },
+    };
+  }
+
+  const encryptedPassword = typeof connection.password === "string"
+    ? connection.password.trim()
+    : "";
+  const password = encryptedPassword ? decodeFinalShellPassword(encryptedPassword) : undefined;
+  if (encryptedPassword && password === undefined) {
+    issues.push({
+      level: "warning",
+      message: "FinalShell password could not be decrypted and was skipped.",
+    });
+  }
+
+  const port = typeof connection.port === "number" || typeof connection.port === "string"
+    ? parsePort(String(connection.port))
+    : undefined;
+  const host = createHost({
+    label: typeof connection.name === "string" ? connection.name : undefined,
+    hostname,
+    port,
+    username: typeof connection.user_name === "string" ? connection.user_name : undefined,
+    password,
+    notes: typeof connection.description === "string" ? connection.description : undefined,
+    protocol: "ssh",
+  });
+  return {
+    hosts: [host],
+    groups: [],
+    issues,
+    stats: { parsed: 1, imported: 1, skipped: 0, duplicates: 0 },
   };
 };
 
@@ -1329,10 +1743,12 @@ const importFromMobaXterm = (
         ? keyParts.slice(0, -1).join("/")
         : undefined;
 
-    let protocol: Exclude<HostProtocol, "mosh" | "et"> | undefined;
+    let protocol: VaultHostDraftProtocol | undefined;
     let hostname: string | undefined;
     let username: string | undefined;
     let port: number | undefined;
+    let rdpConfig: RdpConfig | undefined;
+    let vncConfig: VncConfig | undefined;
 
     const outerFields = rawValue.split("#");
     const sessionFields = outerFields.length >= 3 ? outerFields[2].split("%") : [];
@@ -1348,7 +1764,12 @@ const importFromMobaXterm = (
         });
         continue;
       }
-      if (sessionType !== "0" && sessionType !== "7") {
+      if (
+        sessionType !== "0"
+        && sessionType !== "4"
+        && sessionType !== "5"
+        && sessionType !== "7"
+      ) {
         skipped++;
         issues.push({
           level: "warning",
@@ -1357,11 +1778,39 @@ const importFromMobaXterm = (
         continue;
       }
 
-      protocol = "ssh";
-      hostname = sessionFields[1]?.trim() || undefined;
-      port = parsePort(sessionFields[2]);
-      const rawUsername = sessionFields[3]?.trim();
-      username = rawUsername && rawUsername !== "<default>" ? rawUsername : undefined;
+      if (sessionType === "4") {
+        protocol = "rdp";
+        hostname = sessionFields[1]?.trim() || undefined;
+        port = parsePort(sessionFields[2]) ?? DEFAULT_RDP_PORT;
+        const rawUsername = sessionFields[3]?.trim();
+        const cleanedUser = rawUsername && rawUsername !== "<default>" ? rawUsername : undefined;
+        if (cleanedUser) {
+          const split = splitWindowsUserDomain(cleanedUser);
+          username = split.username || undefined;
+          rdpConfig = {
+            port,
+            ...(split.domain ? { domain: split.domain } : {}),
+          };
+        } else {
+          rdpConfig = { port };
+        }
+      } else if (sessionType === "5") {
+        protocol = "vnc";
+        hostname = sessionFields[1]?.trim() || undefined;
+        port = parseVncPortOrDisplay(sessionFields[2]) ?? DEFAULT_VNC_PORT;
+        const rawUserField = sessionFields[3]?.trim();
+        // MobaXterm VNC sessions commonly place numeric flags (e.g. -1 or 0) in slot 3.
+        username = rawUserField && rawUserField !== "<default>" && !/^-?\d+$/.test(rawUserField)
+          ? rawUserField
+          : undefined;
+        vncConfig = { port };
+      } else {
+        protocol = "ssh";
+        hostname = sessionFields[1]?.trim() || undefined;
+        port = parsePort(sessionFields[2]);
+        const rawUsername = sessionFields[3]?.trim();
+        username = rawUsername && rawUsername !== "<default>" ? rawUsername : undefined;
+      }
     } else {
       // Retain support for the simpler token layouts accepted by older imports.
       const tokens = rawValue
@@ -1375,7 +1824,7 @@ const importFromMobaXterm = (
           tokens.map((t) => normalizeProtocol(t)).find(Boolean);
 
         for (const tok of tokens) {
-          const target = parseTarget(tok.replace(/^ssh:/i, "").trim());
+          const target = parseTarget(tok.replace(/^(?:ssh|rdp|vnc):/i, "").trim());
           if (target) {
             hostname = target.hostname;
             username = target.username ?? username;
@@ -1404,14 +1853,28 @@ const importFromMobaXterm = (
       continue;
     }
 
+    const effectiveProtocol = protocol ?? "ssh";
+    if (effectiveProtocol === "rdp" && !rdpConfig) {
+      const split = splitWindowsUserDomain(username);
+      username = split.username || undefined;
+      rdpConfig = {
+        port: port ?? DEFAULT_RDP_PORT,
+        ...(split.domain ? { domain: split.domain } : {}),
+      };
+    } else if (effectiveProtocol === "vnc" && !vncConfig) {
+      vncConfig = { port: port ?? DEFAULT_VNC_PORT };
+    }
+
     parsedHosts.push(
       createHost({
         label,
         hostname,
         username,
         port,
-        protocol: protocol ?? "ssh",
+        protocol: effectiveProtocol,
         group,
+        rdpConfig,
+        vncConfig,
       }),
     );
   }
@@ -1437,19 +1900,54 @@ const importFromMobaXterm = (
   };
 };
 
+const importFromRdp = (
+  text: string,
+  fileName?: string,
+): VaultImportResult => {
+  const issues: VaultImportIssue[] = [];
+  const parsed = parseRdpFile(text);
+  if (!parsed.hostname) {
+    return {
+      hosts: [],
+      groups: [],
+      issues: [{ level: "error", message: "RDP file is missing a valid full address." }],
+      stats: { parsed: 0, imported: 0, skipped: 1, duplicates: 0 },
+    };
+  }
+
+  if (parsed.gatewayHostname) {
+    issues.push({
+      level: "warning",
+      message: `RDP file specifies an RD Gateway (${parsed.gatewayHostname}); use "Open in System RDP Client" if gateway tunneling is required.`,
+    });
+  }
+
+  const host = rdpFileToHostDraft(parsed, fileName);
+  return {
+    hosts: [host],
+    groups: [],
+    issues,
+    stats: { parsed: 1, imported: 1, skipped: 0, duplicates: 0 },
+  };
+};
+
+export interface VaultImportTextOptions {
+  fileName?: string;
+  masterPassword?: string;
+  xshellDecryptContext?: XshellDecryptContext | null;
+  /** Hosts already in the vault. CSV ProxyJump hops bind to these by endpoint. */
+  existingHosts?: readonly VaultImportExistingHostRef[];
+}
+
 export const importVaultHostsFromText = (
   format: VaultImportFormat,
   text: string,
-  options?: {
-    fileName?: string;
-    masterPassword?: string;
-    xshellDecryptContext?: XshellDecryptContext | null;
-  },
+  options?: VaultImportTextOptions,
 ): VaultImportResult => {
   const input = text ?? "";
   switch (format) {
     case "csv":
-      return importFromCsv(input);
+      return importFromCsv(input, options?.existingHosts);
     case "putty":
       return importFromPuttyReg(input);
     case "ssh_config":
@@ -1458,10 +1956,14 @@ export const importVaultHostsFromText = (
       return importFromSecureCrt(input, options?.fileName);
     case "xshell":
       return importFromXshell(input, options?.fileName, options?.xshellDecryptContext);
+    case "finalshell":
+      return importFromFinalShell(input);
     case "mobaxterm":
       return importFromMobaXterm(input, options);
     case "json":
       return importVaultHostsFromJson(input);
+    case "rdp":
+      return importFromRdp(input, options?.fileName);
     default: {
       const _exhaustive: never = format;
       return _exhaustive;
@@ -1470,8 +1972,13 @@ export const importVaultHostsFromText = (
 };
 
 export function detectVaultImportFormat(text: string): VaultImportFormat | null {
-  const input = (text ?? "").trim();
+  const decoded = decodeRdpFileText(text ?? "");
+  const input = decoded.trim();
   if (!input) return null;
+
+  if (/^(?:full address|alternate full address):s:/im.test(input)) {
+    return "rdp";
+  }
 
   if (
     /Windows Registry Editor Version/i.test(input)
@@ -1505,13 +2012,30 @@ export function detectVaultImportFormat(text: string): VaultImportFormat | null 
     return "xshell";
   }
 
+  try {
+    const candidate = JSON.parse(input) as unknown;
+    if (
+      candidate
+      && typeof candidate === "object"
+      && !Array.isArray(candidate)
+      && Object.prototype.hasOwnProperty.call(candidate, "conection_type")
+      && typeof (candidate as Record<string, unknown>).host === "string"
+    ) {
+      return "finalshell";
+    }
+  } catch {
+    // Not JSON; continue with text formats.
+  }
+
   if (looksLikeVaultHostListJson(input)) {
     return "json";
   }
 
   const firstLine = input.split(/\r?\n/, 1)[0] ?? "";
   if (
-    /hostname|host(name)?|server/i.test(firstLine)
+    !input.startsWith("{")
+    && !input.startsWith("[")
+    && /hostname|host(name)?|server/i.test(firstLine)
     && (firstLine.includes(",") || firstLine.includes("\t"))
   ) {
     return "csv";
@@ -1533,15 +2057,40 @@ export function applyVaultHostImport(
   addedHosts: Host[];
 } {
   const skipDuplicates = options?.skipDuplicates !== false;
-  const existingKeys = new Set(existingHosts.map(buildVaultHostMergeKey));
+  const existingByKey = new Map(existingHosts.map((host) => [buildVaultHostMergeKey(host), host]));
+  const droppedIdToExistingId = new Map<string, string>();
   let newHosts = importResult.hosts;
   let skippedExistingCount = 0;
 
   if (skipDuplicates) {
     newHosts = importResult.hosts.filter((host) => {
-      const duplicate = existingKeys.has(buildVaultHostMergeKey(host));
-      if (duplicate) skippedExistingCount++;
-      return !duplicate;
+      const existing = existingByKey.get(buildVaultHostMergeKey(host));
+      if (!existing) return true;
+      skippedExistingCount++;
+      if (existing.id !== host.id) droppedIdToExistingId.set(host.id, existing.id);
+      return false;
+    });
+  }
+
+  if (droppedIdToExistingId.size > 0) {
+    newHosts = newHosts.map((host) => {
+      const currentIds = host.hostChain?.hostIds;
+      if (!currentIds?.length) return host;
+      const hostIds: string[] = [];
+      for (const hostId of currentIds) {
+        const mapped = droppedIdToExistingId.get(hostId) ?? hostId;
+        if (mapped === host.id || hostIds.includes(mapped)) continue;
+        hostIds.push(mapped);
+      }
+      if (hostIds.length === currentIds.length && hostIds.every((id, index) => id === currentIds[index])) {
+        return host;
+      }
+      if (hostIds.length === 0) {
+        const next = { ...host };
+        delete next.hostChain;
+        return next;
+      }
+      return { ...host, hostChain: { hostIds } };
     });
   }
 

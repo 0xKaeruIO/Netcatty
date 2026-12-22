@@ -41,7 +41,12 @@ class PluginSecretStore {
   }
 
   #stashKey(pluginId, key) {
-    return `${pluginId}\0${key}`;
+    return `${this.database.privateOwner?.(pluginId) ?? pluginId}\0${key}`;
+  }
+
+  clearPluginMemory(pluginId) {
+    const prefix = `${this.database.privateOwner?.(pluginId) ?? pluginId}\0`;
+    for (const key of this.#overwriteStash.keys()) if (key.startsWith(prefix)) this.#overwriteStash.delete(key);
   }
 
   #assertAvailable() {
@@ -163,7 +168,7 @@ class PluginSecretStore {
     } else {
       deleted = this.database.deleteSecretsByKeyPrefix(pluginId, prefix);
     }
-    const pluginPrefix = `${pluginId}\0`;
+    const pluginPrefix = `${this.database.privateOwner?.(pluginId) ?? pluginId}\0`;
     for (const stashKey of [...this.#overwriteStash.keys()]) {
       if (!stashKey.startsWith(pluginPrefix)) continue;
       const secretKey = stashKey.slice(pluginPrefix.length);
@@ -332,6 +337,22 @@ class PluginSecretStore {
   resolve(pluginId, secret) {
     this.#assertAvailable();
     const record = this.getRecordByReference(pluginId, secret);
+    try {
+      return this.safeStorage.decryptString(record.ciphertext);
+    } catch {
+      throw new PluginRpcError(RPC_ERRORS.dataLoss, "Plugin secret could not be decrypted");
+    }
+  }
+
+  /**
+   * Decrypts a secret stored by this plugin itself in its own safeStorage-encrypted
+   * namespace. Never accesses Netcatty Vault credentials or another plugin's secrets.
+   */
+  getPlaintext(pluginId, key) {
+    this.#assertAvailable();
+    assertSecretKey(key);
+    const record = this.database.getSecretByKey(pluginId, key);
+    if (!record) return undefined;
     try {
       return this.safeStorage.decryptString(record.ciphertext);
     } catch {

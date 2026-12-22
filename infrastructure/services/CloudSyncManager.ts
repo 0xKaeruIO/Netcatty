@@ -176,6 +176,7 @@ export type SyncEventCallback = (event: SyncEvent) => void;
 
 export interface ProviderSyncAnchor {
   signature: string | null;
+  webdavEtag?: string;
   version: number;
   updatedAt: number;
   deviceId?: string;
@@ -203,7 +204,6 @@ export class CloudSyncManager {
   private adapters: Map<CloudProvider, CloudAdapter> = new Map();
   private eventListeners: Set<SyncEventCallback> = new Set();
   private stateChangeListeners: Set<() => void> = new Set(); // For useSyncExternalStore
-  private autoSyncTimer: ReturnType<typeof setInterval> | null = null;
   private masterPassword: string | null = null; // In memory only!
   private syncSecurityGeneration = 0;
   private hasStorageListener = false;
@@ -234,6 +234,7 @@ export class CloudSyncManager {
   private providerWriteSeq: Record<CloudProvider, number> = {
     github: 0, google: 0, onedrive: 0, webdav: 0, s3: 0,
   };
+  private providerWritePending: Partial<Record<CloudProvider, Promise<void>>> = {};
   /** Optional abort signal for the in-flight syncNow / convergent upload path. */
   activeSyncAbortSignal: AbortSignal | undefined;
 
@@ -269,9 +270,13 @@ export class CloudSyncManager {
   private async saveProviderConnection(
     provider: CloudProvider,
     connection: ProviderConnection,
-    authAttemptId?: number
+    authAttemptId?: number,
+    assertCanPersist?: () => void,
+    preserveStoredSecrets = false,
   ): Promise<void> {
-    return saveProviderConnectionImpl.call(this, provider, connection, authAttemptId);
+    return saveProviderConnectionImpl.call(
+      this, provider, connection, authAttemptId, assertCanPersist, preserveStoredSecrets,
+    );
   }
 
   private loadFromStorage<T>(key: string): T | null {
@@ -607,8 +612,9 @@ export class CloudSyncManager {
     provider: CloudProvider,
     syncedFile: SyncedFile | null,
     resourceId?: string | null,
+    assertCanPersist?: () => void,
   ): Promise<void> {
-    return saveSyncAnchorImpl.call(this, provider, syncedFile, resourceId);
+    return saveSyncAnchorImpl.call(this, provider, syncedFile, resourceId, assertCanPersist);
   }
 
   private clearSyncAnchor(provider?: CloudProvider): void {
@@ -618,12 +624,13 @@ export class CloudSyncManager {
   private async inspectProviderRemoteState(
     provider: CloudProvider,
     adapter: CloudAdapter,
+    allowNotModified = false,
   ): Promise<{
     remoteChanged: boolean;
     remoteFile: SyncedFile | null;
     error?: string;
   }> {
-    return inspectProviderRemoteStateImpl.call(this, provider, adapter);
+    return inspectProviderRemoteStateImpl.call(this, provider, adapter, allowNotModified);
   }
 
   /**
@@ -718,6 +725,8 @@ export class CloudSyncManager {
         commitReplica: () => Promise<void>,
       ) => Promise<void>;
       signal?: AbortSignal;
+      /** One-shot manual sync: skip the convergent fan-out to all providers. */
+      forceSingleProvider?: boolean;
     } = {},
   ): Promise<SyncResult> {
     const previous = this.activeSyncAbortSignal;
@@ -903,8 +912,12 @@ export class CloudSyncManager {
     return saveProviderAccountIdImpl.call(this, provider, id);
   }
 
-  async saveSyncBase(payload: SyncPayload, provider?: CloudProvider): Promise<void> {
-    return saveSyncBaseImpl.call(this, payload, provider);
+  async saveSyncBase(
+    payload: SyncPayload,
+    provider?: CloudProvider,
+    assertCanPersist?: () => void,
+  ): Promise<void> {
+    return saveSyncBaseImpl.call(this, payload, provider, assertCanPersist);
   }
 
   async loadSyncBase(provider?: CloudProvider): Promise<SyncPayload | null> {
@@ -933,8 +946,11 @@ export class CloudSyncManager {
     this.notifyStateChange();
   }
 
-  async saveConvergentProviderBaseline(baseline: ConvergentProviderBaselineV2): Promise<void> {
-    return saveConvergentProviderBaselineImpl.call(this, baseline);
+  async saveConvergentProviderBaseline(
+    baseline: ConvergentProviderBaselineV2,
+    options?: { resourceId?: string | null },
+  ): Promise<void> {
+    return saveConvergentProviderBaselineImpl.call(this, baseline, options);
   }
 
   async loadConvergentProviderBaseline(
@@ -952,6 +968,7 @@ export class CloudSyncManager {
     ) => Promise<void>,
     options?: {
       pluginSidecars?: SyncPayload['pluginSidecars'];
+      aiSessions?: SyncPayload['aiSessions'];
     },
   ): Promise<{ payload: SyncPayload; results: Map<CloudProvider, SyncResult> }> {
     return resolveConvergentConflictAndSyncImpl.call(
@@ -993,16 +1010,16 @@ export class CloudSyncManager {
     return syncConvergentProvidersUnlockedImpl.call(this, payload, { applyPayload });
   }
 
-  clearConvergentSyncStorage(confirmed = false): void {
+  clearConvergentSyncStorage(confirmed = false): Promise<void> {
     return clearConvergentSyncStorageImpl.call(this, confirmed);
   }
 
-  private completeConvergentSyncDowngrade(confirmed: boolean): void {
+  private async completeConvergentSyncDowngrade(confirmed: boolean): Promise<void> {
     if (!confirmed) throw new Error('Explicit confirmation is required to complete downgrade');
     // This method is invoked by downgradeConvergentSyncImpl before it releases
     // the cross-window Web Lock. Clear the replica first so a configuration
     // persistence failure still cannot let another window re-upload v2 state.
-    this.clearConvergentSyncStorage(true);
+    await this.clearConvergentSyncStorage(true);
     clearConvergentSyncLocalConfigAfterDowngrade(true);
   }
 
@@ -1014,7 +1031,7 @@ export class CloudSyncManager {
     return reencryptSyncStorageImpl.call(this, oldKey, newKey, newConfig);
   }
 
-  private clearSyncBase(): void {
+  private clearSyncBase(): Promise<void> {
     return clearSyncBaseImpl.call(this);
   }
 
@@ -1059,13 +1076,6 @@ export const getCloudSyncManager = (): CloudSyncManager => {
     syncManagerInstance = new CloudSyncManager();
   }
   return syncManagerInstance;
-};
-
-export const resetCloudSyncManager = (): void => {
-  if (syncManagerInstance) {
-    syncManagerInstance.destroy();
-    syncManagerInstance = null;
-  }
 };
 
 export default CloudSyncManager;

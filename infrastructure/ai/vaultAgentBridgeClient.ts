@@ -1,6 +1,18 @@
+import { readScreenContext } from "../scripts/screenSnapshotRegistry";
+import {
+  captureRemoteDesktopFrame,
+  getCapturedRemoteDesktopFrame,
+  normalizeRemoteDesktopQuality,
+  parseFlatRemoteDesktopCropParams,
+} from "../remoteDesktop/remoteDesktopSnapshotRegistry";
+import { normalizeTerminalContextRange } from "../../domain/terminalContextRead";
+import { resolveHostOs } from '../../domain/host';
+import { isSavedVaultHost } from '../../domain/ephemeralHosts';
+import { normalizeGroupTargetPath } from '../../domain/hostGroupPathMutations';
 import type { GroupConfig, Host, Identity, KnownHost, ManagedSource, PortForwardingRule, ProxyProfile, Snippet, SSHKey, TerminalSettings, VaultNote } from '../../domain/models';
 import type { RememberImportedKeyPassphraseResult } from '../../application/defaultKeyPassphrases';
 import {
+  importMarkdownPayloadsToVaultNotes,
   normalizeVaultNotes,
   sanitizeNoteTitle,
   sanitizeVaultNote,
@@ -24,6 +36,7 @@ import {
 import { isScriptSnippet } from '../../domain/snippetScript.ts';
 import { applySnippetVariables, parseSnippetVariables } from '../../domain/snippetVariables';
 import { getNextVaultOrder } from '../../domain/vaultOrder';
+import { readVaultNote } from '../../domain/vaultNoteRead';
 import {
   runAutomationScript,
   stopScriptRun,
@@ -46,6 +59,7 @@ import {
   importVaultHostsFromText,
   mergeVaultImportIssues,
   resolveVaultImportKeyPassphraseConflicts,
+  toVaultImportExistingHostRef,
   VAULT_IMPORT_FORMATS,
   type VaultImportFormat,
 } from '../../domain/vaultImport';
@@ -58,6 +72,7 @@ import {
   updatePortForwardingRule,
   validatePortForwardingHost,
 } from '../../domain/portForwardingAgentOps';
+import { isPortForwardingAutoReconnectEnabled } from '../../domain/portForwardingReconnect';
 import { deleteGroup, upsertGroup } from '../../domain/vaultGroupAgentOps';
 import {
   remapSnippetTargetGroupPaths,
@@ -73,6 +88,7 @@ const SENSITIVE_HOST_KEYS = new Set([
   'telnetPassword',
   'privateKey',
   'passphrase',
+  'totp',
 ]);
 
 /**
@@ -135,6 +151,7 @@ export function sanitizeHostForAgent(host: Host): Record<string, unknown> {
     }
     sanitized[key] = value;
   }
+  sanitized.os = resolveHostOs(host);
   return sanitized;
 }
 
@@ -148,11 +165,78 @@ function summarizeHostForList(host: Host) {
     protocol: host.protocol,
     group: host.group,
     tags: host.tags,
-    os: host.os,
+    os: resolveHostOs(host),
     createdAt: host.createdAt,
     connectScriptIds: host.connectScriptIds,
     loginScriptId: host.loginScriptId,
   };
+}
+
+type HostListSummary = ReturnType<typeof summarizeHostForList>;
+
+/**
+ * Empty filter matches everything. Matches the group itself or any subgroup, on a path boundary.
+ * `group` is already normalized; the stored path is normalized the same way because hosts can
+ * carry noncanonical paths (e.g. "prod / web" saved verbatim from Host Details).
+ */
+function hostMatchesGroupFilter(host: HostListSummary, group: string): boolean {
+  if (!group) return true;
+  const hostGroup = typeof host.group === 'string' ? normalizeGroupTargetPath(host.group) : '';
+  return hostGroup === group || hostGroup.startsWith(`${group}/`);
+}
+
+/** Every known group path: saved groups plus every host's group and its parent paths. */
+function collectKnownGroupPaths(customGroups: readonly string[], hosts: readonly HostListSummary[]): Set<string> {
+  const known = new Set<string>();
+  const addWithParents = (raw: unknown) => {
+    if (typeof raw !== 'string') return;
+    const path = normalizeGroupTargetPath(raw);
+    if (!path) return;
+    const parts = path.split('/');
+    for (let i = 1; i <= parts.length; i++) known.add(parts.slice(0, i).join('/'));
+  };
+  customGroups.forEach(addWithParents);
+  hosts.forEach((host) => addWithParents(host.group));
+  return known;
+}
+
+const MAX_LISTED_GROUPS = 20;
+
+/**
+ * Explain an empty result caused by the group filter, so an agent can tell a
+ * mistyped group from an empty one. Returns undefined when the group has hosts
+ * (an empty result then comes from the query, which is self-explanatory).
+ */
+function describeEmptyGroupResult(
+  group: string,
+  allHosts: readonly HostListSummary[],
+  customGroups: readonly string[],
+): string | undefined {
+  if (allHosts.some((host) => hostMatchesGroupFilter(host, group))) return undefined;
+  const known = collectKnownGroupPaths(customGroups, allHosts);
+  if (known.has(group)) return `Group "${group}" exists but has no hosts.`;
+  const lowered = group.toLocaleLowerCase();
+  const caseMatch = [...known].sort().find((path) => path.toLocaleLowerCase() === lowered);
+  if (caseMatch) {
+    return `No group "${group}". Did you mean "${caseMatch}"? Group names are case-sensitive.`;
+  }
+  // List the names here: vault_groups_list returns only saved groups, not paths used only by hosts.
+  if (known.size === 0) return `No group "${group}". The vault has no groups.`;
+  const names = [...known].sort();
+  const shown = names.slice(0, MAX_LISTED_GROUPS);
+  const count = shown.length < names.length ? ` (${shown.length} of ${names.length})` : '';
+  return `No group "${group}". Known groups${count}: ${shown.map((name) => `"${name}"`).join(', ')}.`;
+}
+
+/** Every term must appear (case-insensitive) in label, hostname, username, or tags. Group is deliberately excluded. */
+function hostMatchesQueryTerms(host: HostListSummary, terms: string[]): boolean {
+  if (terms.length === 0) return true;
+  const tags = Array.isArray(host.tags) ? host.tags : [];
+  const haystack = [host.label, host.hostname, host.username, ...tags]
+    .filter((value): value is string => typeof value === 'string')
+    .join('\n')
+    .toLowerCase();
+  return terms.every((term) => haystack.includes(term));
 }
 
 function parseOptionalBoolean(value: unknown): boolean | undefined {
@@ -188,6 +272,7 @@ export function sanitizePortForwardRuleForAgent(rule: PortForwardingRule): Recor
     remotePort: rule.remotePort,
     hostId: rule.hostId,
     autoStart: rule.autoStart,
+    autoReconnect: rule.autoReconnect,
     status: rule.status,
     error: rule.error,
     createdAt: rule.createdAt,
@@ -231,6 +316,7 @@ const SAFE_GROUP_CONFIG_KEYS = [
   'deviceType',
   'agentForwarding',
   'proxyProfileId',
+  'directProxy',
   'hostChain',
   'startupCommandRunMode',
   'loginScriptId',
@@ -300,6 +386,70 @@ function parseSnippetVariableValues(
   }
 }
 
+const MAX_NOTE_IMPORT_DOCUMENTS = 20;
+const MAX_NOTE_IMPORT_CHARS = 512_000;
+
+function parseNoteImportDocuments(params: Record<string, unknown>):
+  | Array<{ fileName: string; content: string; title?: string }>
+  | { error: string } {
+  const hasContent = typeof params.content === 'string';
+  const hasDocuments = params.documents !== undefined && params.documents !== null && params.documents !== '';
+  if (hasContent && hasDocuments) {
+    return { error: 'Pass either content or documents, not both.' };
+  }
+
+  let rawDocuments: unknown[] | null = null;
+  if (hasDocuments) {
+    const documents = params.documents;
+    if (typeof documents === 'string') {
+      try {
+        const parsed = JSON.parse(documents) as unknown;
+        if (!Array.isArray(parsed)) return { error: 'documents must be a JSON array.' };
+        rawDocuments = parsed;
+      } catch {
+        return { error: 'documents must be valid JSON.' };
+      }
+    } else if (Array.isArray(documents)) {
+      rawDocuments = documents;
+    } else {
+      return { error: 'documents must be a JSON array.' };
+    }
+  } else if (hasContent) {
+    rawDocuments = [{
+      fileName: params.fileName,
+      content: params.content,
+      title: params.title,
+    }];
+  } else {
+    return { error: 'content or documents is required.' };
+  }
+
+  if (rawDocuments.length === 0) return { error: 'At least one markdown document is required.' };
+  if (rawDocuments.length > MAX_NOTE_IMPORT_DOCUMENTS) {
+    return { error: `Import at most ${MAX_NOTE_IMPORT_DOCUMENTS} documents at a time.` };
+  }
+
+  const payloads: Array<{ fileName: string; content: string; title?: string }> = [];
+  for (const entry of rawDocuments) {
+    if (!entry || typeof entry !== 'object') {
+      return { error: 'Each document must be an object with content.' };
+    }
+    const record = entry as Record<string, unknown>;
+    if (typeof record.content !== 'string') {
+      return { error: 'Each document needs a string content field.' };
+    }
+    if (record.content.length > MAX_NOTE_IMPORT_CHARS) {
+      return { error: `Each document must be at most ${MAX_NOTE_IMPORT_CHARS} characters.` };
+    }
+    const fileName = typeof record.fileName === 'string' && record.fileName.trim()
+      ? record.fileName.trim()
+      : 'imported.md';
+    const title = typeof record.title === 'string' ? record.title : undefined;
+    payloads.push({ fileName, content: record.content, title });
+  }
+  return payloads;
+}
+
 function parseOptionalStringArray(
   value: unknown,
   fieldName: string,
@@ -361,6 +511,7 @@ async function executeSnippetOrScriptRun(
         snippet,
         sessionId,
         sessionMeta,
+        initiatedBy: 'ai',
       });
       if (!wait) {
         return { ok: true, sessionId, snippetId: snippet.id, runId, kind: 'script' };
@@ -476,27 +627,32 @@ export interface VaultAgentApiDeps {
     onStatusChange?: (status: PortForwardingRule['status']) => void,
   ) => Promise<{ success: boolean; error?: string }>;
   stopRuleTunnels: (ruleId: string) => Promise<{ success: boolean; error?: string }>;
-  /**
-   * Open a vault host as a terminal tab (same path as tray / host list click).
-   * Must return the new sessionId so MCP can target terminal tools. `isExternalMcpCall`
-   * is true only when the request has no chatSessionId — i.e. it came from an actual
-   * external MCP client rather than the in-app Catty AI chat — and gates the "silent
-   * sessions" setting so the in-app chat's host_open still opens a visible tab.
-   */
-  openHost?: (host: Host, isExternalMcpCall: boolean) => {
+  openHost?: (host: Host, isExternalMcpCall: boolean, options?: { workspaceId?: string; chatSessionId?: string }) => {
     ok: true;
     sessionId: string;
     host: Host;
+    workspaceId?: string;
   } | {
     ok: false;
     error: string;
   };
+  /**
+   * Find an existing terminal session for a vault host so `host.open` can
+   * reuse it instead of always opening a new tab. Reconnecting SSH tabs keep
+   * the same sessionId. Check the opening connection identity before reuse.
+   */
+  findExistingSessionForHost?: (hostId: string, externalMcp: boolean) => {
+    sessionId: string;
+    connected: boolean;
+  } | undefined | Promise<{ sessionId: string; connected: boolean } | undefined>;
   closeSession?: (sessionId: string) => {
     ok: true;
   } | {
     ok: false;
     error: string;
   };
+  reconnectSession?: (sessionId: string) => Record<string, unknown>;
+  inspectSessionRecovery?: (sessionId: string) => Record<string, unknown>;
   getScriptSessionMeta?: (sessionId: string) => {
     connected?: boolean;
     name?: string;
@@ -519,7 +675,9 @@ async function registerOpenedSessionInMcpScope(
   sessionId: string,
   host: Host,
   chatSessionId?: string,
+  connected = false,
 ): Promise<void> {
+  if (!chatSessionId || chatSessionId === EXTERNAL_MCP_CHAT_SESSION_ID) return;
   let bridge: ReturnType<typeof netcattyBridge.get> | undefined;
   try {
     bridge = netcattyBridge.get();
@@ -534,38 +692,32 @@ async function registerOpenedSessionInMcpScope(
     : host.moshEnabled
       ? 'mosh'
       : (host.protocol || 'ssh');
+  // Graphical remote desktop sessions (VNC/RDP) cannot run terminal commands or
+  // expose text screen snapshots; exclude them from MCP terminal scopes.
+  if (protocol === 'vnc' || protocol === 'rdp') return;
+  const savedHostId = isSavedVaultHost(host) && protocol !== 'serial' && protocol !== 'local'
+    ? host.id
+    : undefined;
   const sessionInfo = {
     sessionId,
     hostId: host.id,
+    ...(savedHostId ? { savedHostId } : {}),
     hostname: host.hostname || '',
     label: host.label || host.hostname || sessionId,
-    os: host.os || '',
+    os: resolveHostOs(host),
     username: host.username || '',
     protocol,
     deviceType: host.deviceType || '',
-    connected: false,
+    connected,
     hostChain: [],
     activePortForwards: [],
   };
 
-  const scopes = new Set<string>();
-  if (chatSessionId && chatSessionId.trim()) {
-    scopes.add(chatSessionId.trim());
+  try {
+    await bridge.aiMcpMergeSessions([sessionInfo], chatSessionId);
+  } catch {
+    // 终端已打开；主进程随后会补齐所属作用域。
   }
-  // Always merge into the reserved external MCP scope when that surface is
-  // active; External MCP agents can then terminal_execute without waiting for
-  // the next React session-sync tick.
-  scopes.add(EXTERNAL_MCP_CHAT_SESSION_ID);
-
-  await Promise.all(
-    [...scopes].map(async (scopeId) => {
-      try {
-        await bridge.aiMcpMergeSessions?.([sessionInfo], scopeId);
-      } catch {
-        // Scope merge is best-effort; open itself already succeeded.
-      }
-    }),
-  );
 }
 
 export async function handleVaultAgentOp(
@@ -574,6 +726,21 @@ export async function handleVaultAgentOp(
   deps: VaultAgentApiDeps,
 ): Promise<Record<string, unknown>> {
   switch (op) {
+    case 'terminal.readContext': return handleTerminalContextRead(params);
+    case 'session.inspectRecovery': {
+      const sessionId = String(params.sessionId || '').trim();
+      if (!sessionId || !deps.inspectSessionRecovery) return { ok: false, error: 'Session recovery inspection is unavailable.' };
+      return deps.inspectSessionRecovery(sessionId);
+    }
+    case 'session.reconnect': {
+      const sessionId = String(params.sessionId || '').trim();
+      if (!sessionId) return { ok: false, started: false, error: 'sessionId is required.' };
+      if (typeof params.expiresAt === 'number' && Date.now() >= params.expiresAt) {
+        return { ok: false, started: false, code: 'RECONNECT_EXPIRED', error: 'Reconnect request expired before renderer dispatch. Inspect the session before continuing.' };
+      }
+      if (!deps.reconnectSession) return { ok: false, started: false, error: 'Session reconnect is not available in this window.' };
+      return deps.reconnectSession(sessionId);
+    }
     case 'session.close': {
       const sessionId = String(params.sessionId || '').trim();
       if (!sessionId) return { ok: false, error: 'sessionId is required.' };
@@ -591,19 +758,33 @@ export async function handleVaultAgentOp(
       return { ok: true, host: sanitizeHostForAgent(deps.resolveEffectiveHost(host)) };
     }
     case 'host.list': {
-      return {
-        ok: true,
-        hosts: deps.getHosts().map((host) => summarizeHostForList(deps.resolveEffectiveHost(host))),
-      };
+      // Filters are optional: anything missing or not a string means "no filter".
+      const rawQuery = params?.query;
+      const rawGroup = params?.group;
+      const queryTerms = typeof rawQuery === 'string'
+        ? rawQuery.toLowerCase().split(/\s+/).filter(Boolean)
+        : [];
+      // Same normalization as saved group paths: "/prod", "prod / web", "prod\web" all work.
+      const group = typeof rawGroup === 'string' ? normalizeGroupTargetPath(rawGroup) : '';
+      const allHosts = deps
+        .getHosts()
+        .map((host) => summarizeHostForList(deps.resolveEffectiveHost(host)));
+      const hosts = allHosts
+        .filter((host) => hostMatchesGroupFilter(host, group) && hostMatchesQueryTerms(host, queryTerms));
+      if (group && hosts.length === 0) {
+        const note = describeEmptyGroupResult(group, allHosts, deps.getCustomGroups());
+        if (note) return { ok: true, hosts, note };
+      }
+      return { ok: true, hosts };
     }
     case 'host.open': {
+      if (params.workspaceId !== undefined && (typeof params.workspaceId !== 'string' || !params.workspaceId.trim())) {
+        return { ok: false, error: 'workspaceId must be a workspace ID or current.' };
+      }
       const hostId = String(params.hostId || '').trim();
       if (!hostId) return { ok: false, error: 'hostId is required.' };
       const host = deps.getHosts().find((entry) => entry.id === hostId);
       if (!host) return { ok: false, error: `Host "${hostId}" was not found.` };
-      if (typeof deps.openHost !== 'function') {
-        return { ok: false, error: 'Host open is not available in this window.' };
-      }
 
       const chatSessionId = typeof params.chatSessionId === 'string'
         ? params.chatSessionId
@@ -613,12 +794,6 @@ export async function handleVaultAgentOp(
       // not a reliable signal — compare against the constant instead.
       const isExternalMcpCall = chatSessionId === EXTERNAL_MCP_CHAT_SESSION_ID;
       const effectiveHost = deps.resolveEffectiveHost(host);
-      const opened = deps.openHost(effectiveHost, isExternalMcpCall);
-      if (!opened.ok) {
-        return { ok: false, error: opened.error };
-      }
-
-      await registerOpenedSessionInMcpScope(opened.sessionId, effectiveHost, chatSessionId);
 
       const protocol = effectiveHost.etEnabled
         ? 'et'
@@ -626,10 +801,69 @@ export async function handleVaultAgentOp(
           ? 'mosh'
           : (effectiveHost.protocol || 'ssh');
 
+      if (protocol === 'vnc' || protocol === 'rdp') {
+        return {
+          ok: false,
+          error: `Remote desktop (${protocol.toUpperCase()}) hosts are graphical sessions and cannot be opened for AI terminal execution.`,
+        };
+      }
+
+      // Reuse-first: a terminal tab keeps its sessionId across SSH
+      // auto-reconnect, so blindly opening a new tab stacks duplicate tabs
+      // (and steals focus) after every network blip. Reuse the live or
+      // reconnecting session for this host unless the caller forces a new tab.
+      const wantsNewTab = parseOptionalBoolean(params.newTab) ?? false;
+      const existing = !wantsNewTab
+        ? await deps.findExistingSessionForHost?.(effectiveHost.id, isExternalMcpCall)
+        : undefined;
+      if (existing) {
+        await registerOpenedSessionInMcpScope(
+          existing.sessionId,
+          effectiveHost,
+          chatSessionId,
+          existing.connected,
+        );
+        return {
+          ok: true,
+          sessionId: existing.sessionId,
+          hostId: effectiveHost.id,
+          ...(isSavedVaultHost(effectiveHost) && protocol !== 'serial' && protocol !== 'local'
+            ? { savedHostId: effectiveHost.id }
+            : {}),
+          reused: true,
+          connected: existing.connected,
+          status: existing.connected ? 'connected' : 'reconnecting',
+          protocol,
+          host: summarizeHostForList(effectiveHost),
+          message:
+            'Reused the existing session for this host (same sessionId). If it is not connected yet, the tab is connecting or reconnecting — wait briefly and use get_environment or terminal_execute against this sessionId. Complete any authentication prompt in the Netcatty UI if needed. Do not call session_close on it unless the user asks; pass newTab true to force a separate tab instead.',
+        };
+      }
+
+      if (typeof deps.openHost !== 'function') {
+        return { ok: false, error: 'Host open is not available in this window.' };
+      }
+
+      const opened = deps.openHost(effectiveHost, isExternalMcpCall, {
+        workspaceId: typeof params.workspaceId === 'string' ? params.workspaceId : undefined,
+        // The openHost implementation resolves placement from the invoking
+        // chat's bound workspace (see resolveAgentHostOpenWorkspace).
+        ...(chatSessionId ? { chatSessionId } : {}),
+      });
+      if (opened.ok === false) {
+        return { ok: false, error: opened.error };
+      }
+
+      await registerOpenedSessionInMcpScope(opened.sessionId, effectiveHost, chatSessionId);
+
       return {
         ok: true,
         sessionId: opened.sessionId,
+        ...(opened.workspaceId ? { workspaceId: opened.workspaceId } : {}),
         hostId: effectiveHost.id,
+        ...(isSavedVaultHost(effectiveHost) && protocol !== 'serial' && protocol !== 'local'
+          ? { savedHostId: effectiveHost.id }
+          : {}),
         status: 'connecting',
         protocol,
         host: summarizeHostForList(effectiveHost),
@@ -815,7 +1049,7 @@ export async function handleVaultAgentOp(
         if (!detected) {
           return {
             ok: false,
-            error: 'Could not detect import format. Specify csv, putty, mobaxterm, securecrt, xshell, or ssh_config.',
+            error: 'Could not detect import format. Specify csv, putty, mobaxterm, securecrt, xshell, finalshell, or ssh_config.',
           };
         }
         resolvedFormat = detected;
@@ -829,7 +1063,10 @@ export async function handleVaultAgentOp(
         ? params.fileName.trim()
         : undefined;
 
-      const importResult = importVaultHostsFromText(resolvedFormat, text, { fileName });
+      const importResult = importVaultHostsFromText(resolvedFormat, text, {
+        fileName,
+        existingHosts: deps.getHosts().map(toVaultImportExistingHostRef),
+      });
       const previewHosts = importResult.hosts.map((host) => sanitizeHostForAgent(host));
       const merged = applyVaultHostImport(
         deps.getHosts(),
@@ -941,7 +1178,7 @@ export async function handleVaultAgentOp(
       const noteId = String(params.noteId || '');
       const note = deps.getNotes().find((entry) => entry.id === noteId);
       if (!note) return { ok: false, error: `Vault note "${noteId}" was not found.` };
-      return { ok: true, note: serializeVaultNoteForAgent(note) };
+      return readVaultNote(note, params);
     }
     case 'note.create': {
       const title = sanitizeNoteTitle(params.title);
@@ -960,7 +1197,7 @@ export async function handleVaultAgentOp(
         order: getNextVaultOrder(deps.getNotes()),
       });
       const nextNotes = normalizeVaultNotes([...deps.getNotes(), note]);
-      deps.updateNotes(nextNotes);
+      if (deps.updateNotes(nextNotes) === false) return { ok: false, error: 'Vault note could not be saved.' };
       return { ok: true, note: serializeVaultNoteForAgent(note) };
     }
     case 'note.update': {
@@ -986,7 +1223,7 @@ export async function handleVaultAgentOp(
       const nextNotes = normalizeVaultNotes(
         deps.getNotes().map((entry) => (entry.id === noteId ? note : entry)),
       );
-      deps.updateNotes(nextNotes);
+      if (deps.updateNotes(nextNotes) === false) return { ok: false, error: 'Vault note could not be saved.' };
       return { ok: true, note: serializeVaultNoteForAgent(note) };
     }
     case 'note.delete': {
@@ -994,8 +1231,27 @@ export async function handleVaultAgentOp(
       if (!deps.getNotes().some((note) => note.id === noteId)) {
         return { ok: false, error: `Vault note "${noteId}" was not found.` };
       }
-      deps.updateNotes(normalizeVaultNotes(deps.getNotes().filter((note) => note.id !== noteId)));
+      if (deps.updateNotes(normalizeVaultNotes(deps.getNotes().filter((note) => note.id !== noteId))) === false) {
+        return { ok: false, error: 'Vault note deletion could not be saved.' };
+      }
       return { ok: true, noteId };
+    }
+    case 'note.import': {
+      const payloads = parseNoteImportDocuments(params);
+      if ('error' in payloads) return { ok: false, error: payloads.error };
+      const group = typeof params.group === 'string' && params.group.trim() ? params.group.trim() : null;
+      const existingIds = new Set(deps.getNotes().map((note) => note.id));
+      const imported = importMarkdownPayloadsToVaultNotes(payloads, deps.getNotes(), group);
+      if (deps.updateNotes(imported.notes) === false) return { ok: false, error: 'Imported notes could not be saved.' };
+      return {
+        ok: true,
+        importedCount: imported.importedCount,
+        // The caller already supplied the markdown. Echoing every body back
+        // would resend the whole batch over IPC; read a note with note.get.
+        notes: imported.notes
+          .filter((note) => !existingIds.has(note.id))
+          .map(summarizeVaultNoteForList),
+      };
     }
     case 'identity.list': {
       return {
@@ -1400,7 +1656,7 @@ export async function handleVaultAgentOp(
         deps.keys,
         deps.identities,
         undefined,
-        false,
+        isPortForwardingAutoReconnectEnabled(rule),
         deps.terminalSettings,
         deps.knownHosts,
       );
@@ -1429,6 +1685,13 @@ export function shouldBypassVaultAgentSerialization(
   op: string,
   params: Record<string, unknown>,
 ): boolean {
+  // Reconnect changes terminal runtime, not vault records. Never leave a
+  // recovery request queued behind an unrelated long-running vault operation.
+  if (
+    op === 'session.reconnect'
+    || op === 'session.inspectRecovery'
+    || op === 'remoteDesktop.readScreen'
+  ) return true;
   if (op !== 'scripts.run' && op !== 'snippets.run') return false;
   return parseOptionalBoolean(params.wait) ?? false;
 }
@@ -1453,36 +1716,103 @@ export function registerVaultAgentHandler(handler: VaultAgentHandler | null): vo
   activeHandler = handler;
 }
 
+async function handleTerminalContextRead(params: Record<string, unknown>): Promise<Record<string, unknown>> {
+  const sessionId = typeof params.sessionId === 'string' ? params.sessionId : '';
+  if (!sessionId) return { ok: false, error: 'sessionId is required.' };
+  const protocol = typeof params.protocol === 'string' ? params.protocol.toLowerCase() : '';
+  if (protocol === 'vnc' || protocol === 'rdp') {
+    return {
+      ok: false,
+      error: `Remote desktop (${protocol.toUpperCase()}) sessions are graphical and do not support terminal_read_context. Use remote_desktop_read_screen instead.`,
+    };
+  }
+  return { ...await readScreenContext({
+    sessionId,
+    range: normalizeTerminalContextRange(params.range),
+    startLine: typeof params.startLine === 'number' ? params.startLine : undefined,
+    maxLines: typeof params.maxLines === 'number' ? params.maxLines : undefined,
+    ...(params.includeReadinessContext === true ? { includeReadinessContext: true } : {}),
+  }) };
+}
+
+export async function handleRemoteDesktopScreenRead(
+  params: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+  if (!sessionId) return { ok: false, error: 'sessionId is required.' };
+  const cropParsed = parseFlatRemoteDesktopCropParams(params);
+  if (cropParsed.error) {
+    return { ok: false, code: 'INVALID_CROP', error: cropParsed.error };
+  }
+  const quality = normalizeRemoteDesktopQuality(params.quality);
+  const captured = await captureRemoteDesktopFrame(sessionId, {
+    quality,
+    crop: cropParsed.crop,
+    source: 'ai-tool',
+  });
+  if (captured.ok === false) {
+    return { ok: false, code: captured.code, error: captured.error };
+  }
+  const frame = getCapturedRemoteDesktopFrame(captured.captureId);
+  if (!frame || !frame.base64Data) {
+    return { ok: false, code: 'CAPTURE_FAILED', error: 'Captured remote desktop frame is unavailable.' };
+  }
+  return {
+    ok: true,
+    captureId: captured.captureId,
+    sessionId: captured.sessionId,
+    protocol: captured.protocol,
+    hostLabel: captured.hostLabel,
+    hostname: captured.hostname,
+    width: captured.width,
+    height: captured.height,
+    naturalWidth: captured.naturalWidth,
+    naturalHeight: captured.naturalHeight,
+    ...(captured.crop ? { crop: captured.crop } : {}),
+    mediaType: captured.mediaType,
+    byteLength: captured.byteLength,
+    capturedAt: captured.capturedAt,
+    base64Data: frame.base64Data,
+  };
+}
+
+export async function dispatchVaultAgentBridgeRequest(
+  payload: { requestId: string; op: string; params?: Record<string, unknown> },
+): Promise<void> {
+  const bridge = netcattyBridge.get();
+  if (!bridge?.respondVaultAgent) return;
+  const { requestId, op, params } = payload;
+  const safeParams = params || {};
+  const runHandler = async () => {
+    try {
+      const result = op === 'terminal.readContext'
+        ? await handleTerminalContextRead(safeParams)
+        : op === 'remoteDesktop.readScreen'
+          ? await handleRemoteDesktopScreenRead(safeParams)
+          : activeHandler ? await activeHandler(op, safeParams)
+          : { ok: false, error: 'Vault agent bridge is not ready.' };
+      await bridge.respondVaultAgent?.(requestId, result);
+    } catch (err) {
+      await bridge.respondVaultAgent?.(requestId, {
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  if (shouldBypassVaultAgentSerialization(op, safeParams)) {
+    await runHandler();
+    return;
+  }
+
+  await runSerializedVaultAgentRequest(runHandler);
+}
+
 export function setupVaultAgentBridge(): () => void {
   const bridge = netcattyBridge.get();
   if (!bridge?.onVaultAgentRequest || !bridge.respondVaultAgent) {
     return () => {};
   }
 
-  const unsubscribe = bridge.onVaultAgentRequest(async (payload) => {
-    const { requestId, op, params } = payload;
-    const safeParams = params || {};
-    const runHandler = async () => {
-      try {
-        const result = activeHandler
-          ? await activeHandler(op, safeParams)
-          : { ok: false, error: 'Vault agent bridge is not ready.' };
-        await bridge.respondVaultAgent?.(requestId, result);
-      } catch (err) {
-        await bridge.respondVaultAgent?.(requestId, {
-          ok: false,
-          error: err instanceof Error ? err.message : String(err),
-        });
-      }
-    };
-
-    if (shouldBypassVaultAgentSerialization(op, safeParams)) {
-      await runHandler();
-      return;
-    }
-
-    await runSerializedVaultAgentRequest(runHandler);
-  });
-
-  return unsubscribe;
+  return bridge.onVaultAgentRequest((payload) => dispatchVaultAgentBridgeRequest(payload));
 }

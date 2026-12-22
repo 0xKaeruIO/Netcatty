@@ -12,7 +12,7 @@ declare global {
     writeSftp(sftpId: string, path: string, content: string, encoding?: SftpFilenameEncoding): Promise<void>;
     writeSftpBinary?(sftpId: string, path: string, content: ArrayBuffer, encoding?: SftpFilenameEncoding): Promise<void>;
     closeSftp(sftpId: string): Promise<void | { success?: boolean; deferred?: boolean; leaseCount?: number }>;
-    retainSftpTransferSession?(sftpId: string, leaseId: string): Promise<{ success: boolean; reason?: string }>;
+    retainSftpTransferSession?(sftpId: string, leaseId: string, options?: { cancelOnOwnerGone?: boolean }): Promise<{ success: boolean; reason?: string }>;
     releaseSftpTransferSession?(sftpId: string, leaseId: string): Promise<{ success: boolean; reason?: string }>;
     mkdirSftp(sftpId: string, path: string, encoding?: SftpFilenameEncoding): Promise<void>;
     deleteSftp?(
@@ -28,6 +28,18 @@ declare global {
     chmodSftp?(sftpId: string, path: string, mode: string, encoding?: SftpFilenameEncoding): Promise<void>;
     /** Extract a remote archive into its parent directory via SSH exec. */
     extractSftpArchive?(sftpId: string, path: string, encoding?: SftpFilenameEncoding): Promise<{ success: boolean }>;
+    /** Create an archive in directory; source paths are relative to it. */
+    createSftpArchive?(
+      sftpId: string,
+      options: {
+        directory: string;
+        paths: string[];
+        archiveName: string;
+        format: "tar.gz" | "zip";
+        overwrite?: boolean;
+      },
+      encoding?: SftpFilenameEncoding,
+    ): Promise<{ success: boolean; error?: string; code?: string }>;
     getSftpHomeDir?(sftpId: string, encoding?: SftpFilenameEncoding): Promise<{ success: boolean; homeDir?: string; error?: string }>;
 
     // Transfer with progress
@@ -35,6 +47,48 @@ declare global {
     /** Clear a pre-start cancel latch so intentional same-id resume/retry can run. */
     clearPendingTransferCancel?(transferId: string): Promise<{ success: boolean } | void>;
     sameHostCopyDirectory?(sftpId: string, sourcePath: string, targetPath: string, encoding?: SftpFilenameEncoding, transferId?: string): Promise<{ success: boolean }>;
+
+    registerPackedDownload?(metadata: {
+      transferId: string;
+      fileName: string;
+      sourcePath: string;
+      targetPath: string;
+      sourceConnectionId?: string;
+      sourceHostId?: string;
+      sourceHostLabel?: string;
+      packedTargetPaths?: string[];
+    }): Promise<{ success: boolean; reason?: string }>;
+    finishPackedDownload?(transferId: string, outcome: {
+      status: "cancelled" | "failed" | "dismissed";
+      error?: string;
+    }): Promise<void>;
+    listActivePackedDownloads?(): Promise<Array<{
+      type: 'queued' | 'progress';
+      transferId: string;
+      direction: 'download';
+      fileName: string;
+      sourcePath: string;
+      targetPath: string;
+      startedAt?: number;
+      transferred?: number;
+      totalBytes?: number;
+      isDirectory?: boolean;
+      controlKind: 'packed-download';
+      packedTargetPaths?: string[];
+      sourceConnectionId?: string;
+      sourceHostId?: string;
+      sourceHostLabel?: string;
+      sessionId?: string;
+      origin?: 'manual';
+      retryable?: boolean;
+      resumable?: boolean;
+      phase?: 'transferring' | 'extracting';
+    }>>;
+    downloadPackedSftp?(
+      options: { sftpId: string; transferId: string; remoteDirectory: string; names: string[]; localDirectory: string; encoding?: SftpFilenameEncoding },
+      onProgress?: (progress: { phase: "receiving" | "extracting"; bytes: number }) => void,
+    ): Promise<{ status: "completed" | "fallback" | "cancelled"; reason?: string }>;
+    cancelPackedSftp?(transferId: string): Promise<void>;
 
     // Compressed folder upload
     startCompressedUpload?(
@@ -47,7 +101,7 @@ declare global {
         totalBytes: number;
       }
     ): Promise<{ compressionId: string; success?: boolean; error?: string }>;
-    cancelCompressedUpload?(compressionId: string): Promise<{ success: boolean }>;
+    cancelCompressedUpload?(compressionId: string): Promise<{ success: boolean; inactive?: boolean }>;
     pauseCompressedUpload?(compressionId: string): Promise<{ success: boolean; deferred?: boolean; lifecycleEpoch?: number; reason?: string }>;
     resumeCompressedUpload?(compressionId: string): Promise<{ success: boolean; lifecycleEpoch?: number; reason?: string }>;
     checkCompressedUploadSupport?(sftpId: string): Promise<{
@@ -89,9 +143,11 @@ declare global {
         /** When true, skip main-process admission (renderer already scheduled). */
         skipAdmission?: boolean;
       }
-    ): Promise<{ transferId: string; totalBytes?: number; error?: string; cancelled?: boolean }>;
+    ): Promise<{ transferId: string; totalBytes?: number; error?: string; cancelled?: boolean; warning?: string }>;
     pauseTransfer?(transferId: string): Promise<{
       success: boolean;
+      superseded?: boolean;
+      supersededBy?: "pause" | "resume" | "cancel";
       checkpointBytes?: number;
       resumeStage?: 'direct' | 'download' | 'upload';
       downloadCheckpointBytes?: number;
@@ -100,7 +156,7 @@ declare global {
       lifecycleEpoch?: number;
       reason?: string;
     }>;
-    resumeTransfer?(transferId: string): Promise<{ success: boolean; reason?: string; lifecycleEpoch?: number }>;
+    resumeTransfer?(transferId: string): Promise<{ success: boolean; reason?: string; lifecycleEpoch?: number; superseded?: boolean; supersededBy?: "pause" | "resume" | "cancel" }>;
     prioritizeTransfer?(transferId: string): Promise<{ success: boolean }>;
     setGlobalTransferConcurrency?(limit: number): Promise<{ success: boolean; limit: number }>;
     cleanupTransferArtifacts?(payload: {
@@ -112,7 +168,7 @@ declare global {
       stagedTargetPath?: string;
     }): Promise<{ success: boolean }>;
     onGlobalSftpTransferEvent?(callback: (event: {
-      type: 'queued' | 'started' | 'progress' | 'pausing' | 'paused' | 'resumed' | 'cancelled' | 'completed' | 'failed';
+      type: 'queued' | 'started' | 'progress' | 'pausing' | 'paused' | 'resumed' | 'cancelled' | 'completed' | 'failed' | 'dismissed';
       transferId: string;
       direction?: TransferDirection;
       fileName?: string;
@@ -121,6 +177,7 @@ declare global {
       startedAt?: number;
       endedAt?: number;
       error?: string;
+      warning?: string;
       transferred?: number;
       totalBytes?: number;
       speed?: number;
@@ -130,7 +187,12 @@ declare global {
       uploadCheckpointBytes?: number;
       sourceFingerprint?: string;
       isDirectory?: boolean;
-      controlKind?: 'stream' | 'compressed-upload';
+      controlKind?: 'stream' | 'compressed-upload' | 'packed-download';
+      packedTargetPaths?: string[];
+      sourceConnectionId?: string;
+      sourceHostLabel?: string;
+      origin?: 'manual' | 'drag-drop' | 'editor-sync' | 'agent' | 'internal';
+      retryable?: boolean;
       phase?: 'scanning' | 'compressing' | 'uploading' | 'transferring' | 'extracting' | 'verifying';
       sessionId?: string;
       sourceHostId?: string;
@@ -155,6 +217,8 @@ declare global {
     statLocal?(path: string): Promise<SftpStatResult>;
     /** No-follow local metadata for conflict detection (symlink vs target). */
     lstatLocal?(path: string): Promise<SftpStatResult>;
+    /** Canonical absolute local path with all symlink components resolved. */
+    realpathLocal?(path: string): Promise<string>;
     listLocalTree?(
       path: string,
       options?: {

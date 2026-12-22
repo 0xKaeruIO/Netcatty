@@ -1,3 +1,5 @@
+import { useAppThemeStyle } from "../application/app/useAppThemeStyle";
+import { selectPluginThemeTokens } from "../application/state/pluginContributionEnvironment";
 /**
  * Settings Page - Standalone settings window content
  * This component is rendered in a separate Electron window
@@ -12,7 +14,7 @@ import { useWindowControls } from "../application/state/useWindowControls";
 import { useUpdateCheck } from "../application/state/useUpdateCheck";
 import { I18nProvider, useI18n } from "../application/i18n/I18nProvider";
 import { sanitizePortForwardingRulesForSync } from "../application/syncPayload";
-import type { AppLockGateRenderContext } from "./AppLockGate";
+import { ReportRendererReady, type AppLockGateRenderContext } from "./AppLockGate";
 import { toast } from "./ui/toast";
 import { SettingsTabContent } from "./settings/settings-ui";
 import { SettingsFocusProvider, useSettingsFocus } from "./settings/SettingsFocusContext";
@@ -25,8 +27,9 @@ import { useExternalMcpGrantPersister } from "./ai/useExternalMcpGrantPersister"
 import { setupMcpApprovalBridge } from "../infrastructure/ai/shared/approvalGate";
 import { usePluginContributions } from "../application/state/usePluginContributions";
 import { PluginContributionHost } from "./plugins/PluginContributionHost";
-import { matchesKeyBinding } from "../domain/models";
-import { isPrimaryModifierWBinding } from "../application/state/windowCommandClose";
+import { PluginPermissionHost } from "./plugins/PluginPermissionHost";
+import { isNativeCloseTabBound } from "../application/state/windowCommandClose";
+import { getSettingsWindowClassName } from "./settings/settingsWindowChrome";
 
 const LazySettingsApplicationTab = lazy(() => import("./SettingsApplicationTab"));
 const LazySettingsAppearanceTab = lazy(() => import("./settings/tabs/SettingsAppearanceTab"));
@@ -135,8 +138,14 @@ type TerminalTabSettingsProps = Pick<
     | 'setTerminalSidePanelAutoOpen'
     | 'terminalSidePanelAutoOpenTab'
     | 'setTerminalSidePanelAutoOpenTab'
+    | 'localShellSidePanelAutoOpen'
+    | 'setLocalShellSidePanelAutoOpen'
+    | 'localShellSidePanelAutoOpenTab'
+    | 'setLocalShellSidePanelAutoOpenTab'
     | 'workspaceFocusStyle'
     | 'setWorkspaceFocusStyle'
+    | 'globalDefaultProxyProfileId'
+    | 'setGlobalDefaultProxyProfileId'
 >;
 
 const SettingsTerminalTabContainer = React.memo<TerminalTabSettingsProps>(function SettingsTerminalTabContainer({
@@ -161,8 +170,14 @@ const SettingsTerminalTabContainer = React.memo<TerminalTabSettingsProps>(functi
     setTerminalSidePanelAutoOpen,
     terminalSidePanelAutoOpenTab,
     setTerminalSidePanelAutoOpenTab,
+    localShellSidePanelAutoOpen,
+    setLocalShellSidePanelAutoOpen,
+    localShellSidePanelAutoOpenTab,
+    setLocalShellSidePanelAutoOpenTab,
     workspaceFocusStyle,
     setWorkspaceFocusStyle,
+    globalDefaultProxyProfileId,
+    setGlobalDefaultProxyProfileId,
 }) {
     const availableFonts = useAvailableFonts();
 
@@ -189,9 +204,15 @@ const SettingsTerminalTabContainer = React.memo<TerminalTabSettingsProps>(functi
             setTerminalSidePanelAutoOpen={setTerminalSidePanelAutoOpen}
             terminalSidePanelAutoOpenTab={terminalSidePanelAutoOpenTab}
             setTerminalSidePanelAutoOpenTab={setTerminalSidePanelAutoOpenTab}
+            localShellSidePanelAutoOpen={localShellSidePanelAutoOpen}
+            setLocalShellSidePanelAutoOpen={setLocalShellSidePanelAutoOpen}
+            localShellSidePanelAutoOpenTab={localShellSidePanelAutoOpenTab}
+            setLocalShellSidePanelAutoOpenTab={setLocalShellSidePanelAutoOpenTab}
             availableFonts={availableFonts}
             workspaceFocusStyle={workspaceFocusStyle}
             setWorkspaceFocusStyle={setWorkspaceFocusStyle}
+            globalDefaultProxyProfileId={globalDefaultProxyProfileId}
+            setGlobalDefaultProxyProfileId={setGlobalDefaultProxyProfileId}
         />
     );
 });
@@ -226,12 +247,22 @@ const SettingsAITabContainer: React.FC = () => {
                 setResponseIdleTimeout={aiState.setResponseIdleTimeout}
                 maxIterations={aiState.maxIterations}
                 setMaxIterations={aiState.setMaxIterations}
+                toolOutputMaxChars={aiState.toolOutputMaxChars}
+                setToolOutputMaxChars={aiState.setToolOutputMaxChars}
+                aiSessionMessageCap={aiState.aiSessionMessageCap}
+                setAiSessionMessageCap={aiState.setAiSessionMessageCap}
                 webSearchConfig={aiState.webSearchConfig}
                 setWebSearchConfig={aiState.setWebSearchConfig}
                 quickMessages={aiState.quickMessages}
                 setQuickMessages={aiState.setQuickMessages}
                 showTerminalSelectionAIAction={aiState.showTerminalSelectionAIAction}
                 setShowTerminalSelectionAIAction={aiState.setShowTerminalSelectionAIAction}
+                autoLlmTitle={aiState.autoLlmTitle}
+                setAutoLlmTitle={aiState.setAutoLlmTitle}
+                titleModel={aiState.titleModel}
+                setTitleModel={aiState.setTitleModel}
+                agentProviderMap={aiState.agentProviderMap}
+                agentModelMap={aiState.agentModelMap}
             />
         </AITabErrorBoundary>
     );
@@ -252,7 +283,7 @@ const SettingsSyncTabWithVault: React.FC<{ onSettingsApplied?: () => void }> = (
         groupConfigs,
         importDataFromString,
         clearVaultData,
-    } = useVaultState();
+    } = useVaultState({ syncConnectionLogTerminalData: false });
 
     const { rules: portForwardingRules, importRules: importPortForwardingRules } = usePortForwardingState();
 
@@ -304,9 +335,12 @@ const SettingsSyncTabWithVault: React.FC<{ onSettingsApplied?: () => void }> = (
 };
 
 const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLockState }> = ({ settings, appLock }) => {
+    // This publisher also runs in detached Settings: never broadcast a local preview.
+    const committedAppThemeStyle = useAppThemeStyle(false);
+    const pluginThemeTokens = useMemo(() => selectPluginThemeTokens(committedAppThemeStyle as Record<string, unknown>), [committedAppThemeStyle]);
     const { t } = useI18n();
     const { request, clearFocus, openSearch } = useSettingsFocus();
-    const { notifyRendererReady, closeSettingsWindow, onWindowCommandCloseRequested } = useWindowControls();
+    const { closeSettingsWindow, onWindowCommandCloseRequested } = useWindowControls();
     const { updateState, checkNow, installUpdate, openReleasePage, startDownload, isUpdateDemoMode } = useUpdateCheck({
         autoUpdateEnabled: settings.autoUpdateEnabled,
         // Install blocked by unsaved editors in the main window — surface a toast
@@ -316,17 +350,7 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
     const [activeTab, setActiveTab] = useState("application");
     const [mountedTabs, setMountedTabs] = useState(() => new Set(["application"]));
     const { available: pluginRuntimeAvailable } = usePluginContributions();
-    const closeTabKeyStr = useMemo(() => {
-        if (settings.hotkeyScheme === "disabled") return null;
-        const binding = settings.keyBindings.find((item) => item.action === "closeTab");
-        if (!binding) return null;
-        return settings.hotkeyScheme === "mac" ? binding.mac : binding.pc;
-    }, [settings.hotkeyScheme, settings.keyBindings]);
-    const nativeCommandWClosesSettings = isPrimaryModifierWBinding(closeTabKeyStr, matchesKeyBinding, true);
-
-    useEffect(() => {
-        notifyRendererReady();
-    }, [notifyRendererReady]);
+    const nativeCommandWClosesSettings = isNativeCloseTabBound(settings.hotkeyScheme, settings.keyBindings, true);
 
     useEffect(() => {
         const onKeyDown = (event: KeyboardEvent) => {
@@ -383,6 +407,7 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
         const nestedDelayMs = (request.aiSubTab || request.syncSubTab) ? 80 : 40;
         const focusHandle = window.setTimeout(() => {
             void focusSettingsAnchor(request.anchorId, {
+                fallbackAnchorId: request.fallbackAnchorId,
                 attempts: 48,
                 delayMs: 50,
             }).finally(() => {
@@ -409,7 +434,7 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
 
     return (
         <>
-        <div className="settings-window h-screen flex flex-col bg-background text-foreground font-sans">
+        <div className={getSettingsWindowClassName(isMac)}>
             <div className="shrink-0 border-b border-border app-drag">
                 <div className="flex items-center justify-between px-4 pt-3">
                     {isMac && <div className="h-6" />}
@@ -505,7 +530,8 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                     </TabsList>
                 </div>
 
-                <div className="flex-1 h-full flex flex-col min-h-0 bg-muted/10">
+                {/* min-w-0: row flex item must shrink so long Agent paths truncate inside the pane. */}
+                <div className="flex-1 h-full flex flex-col min-h-0 min-w-0 bg-muted/10">
                     {mountedTabs.has("application") && (
                         <SettingsLazyTab value="application">
                             <LazySettingsApplicationTab
@@ -522,6 +548,7 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                     {mountedTabs.has("appearance") && (
                         <SettingsLazyTab value="appearance">
                             <LazySettingsAppearanceTab
+                                pluginRuntimeAvailable={pluginRuntimeAvailable}
                                 theme={settings.theme}
                                 resolvedTheme={settings.resolvedTheme}
                                 setTheme={settings.setTheme}
@@ -549,8 +576,12 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                                 setShowSftpTab={settings.setShowSftpTab}
                                 showHostTreeSidebar={settings.showHostTreeSidebar}
                                 setShowHostTreeSidebar={settings.setShowHostTreeSidebar}
+                                removeTopTabsDragArea={settings.removeTopTabsDragArea}
+                                setRemoveTopTabsDragArea={settings.setRemoveTopTabsDragArea}
                                 windowOpacity={settings.windowOpacity}
                                 setWindowOpacity={settings.setWindowOpacity}
+                                windowBackgroundBlur={settings.windowBackgroundBlur}
+                                setWindowBackgroundBlur={settings.setWindowBackgroundBlur}
                                 appIconVariant={settings.appIconVariant}
                                 setAppIconVariant={settings.setAppIconVariant}
                                 terminalBackgroundImage={settings.terminalSettings.backgroundImage}
@@ -584,8 +615,14 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                                 setTerminalSidePanelAutoOpen={settings.setTerminalSidePanelAutoOpen}
                                 terminalSidePanelAutoOpenTab={settings.terminalSidePanelAutoOpenTab}
                                 setTerminalSidePanelAutoOpenTab={settings.setTerminalSidePanelAutoOpenTab}
+                                localShellSidePanelAutoOpen={settings.localShellSidePanelAutoOpen}
+                                setLocalShellSidePanelAutoOpen={settings.setLocalShellSidePanelAutoOpen}
+                                localShellSidePanelAutoOpenTab={settings.localShellSidePanelAutoOpenTab}
+                                setLocalShellSidePanelAutoOpenTab={settings.setLocalShellSidePanelAutoOpenTab}
                                 workspaceFocusStyle={settings.workspaceFocusStyle}
                                 setWorkspaceFocusStyle={settings.setWorkspaceFocusStyle}
+                                globalDefaultProxyProfileId={settings.globalDefaultProxyProfileId}
+                                setGlobalDefaultProxyProfileId={settings.setGlobalDefaultProxyProfileId}
                             />
                         </SettingsLazyTab>
                     )}
@@ -603,6 +640,9 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                                 setDisableTerminalFontZoom={settings.setDisableTerminalFontZoom}
                                 keyBindings={settings.keyBindings}
                                 updateKeyBinding={settings.updateKeyBinding}
+                                addKeyBindingExtra={settings.addKeyBindingExtra}
+                                updateKeyBindingExtra={settings.updateKeyBindingExtra}
+                                removeKeyBindingExtra={settings.removeKeyBindingExtra}
                                 resetKeyBinding={settings.resetKeyBinding}
                                 resetAllKeyBindings={settings.resetAllKeyBindings}
                                 setIsHotkeyRecording={settings.setIsHotkeyRecording}
@@ -651,6 +691,8 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                                 setSshDeepLinkEnabled={settings.setSshDeepLinkEnabled}
                                 jmsDeepLinkEnabled={settings.jmsDeepLinkEnabled}
                                 setJmsDeepLinkEnabled={settings.setJmsDeepLinkEnabled}
+                                jumpServerRdpLaunchMode={settings.jumpServerRdpLaunchMode}
+                                setJumpServerRdpLaunchMode={settings.setJumpServerRdpLaunchMode}
                                 explorerContextMenuEnabled={settings.explorerContextMenuEnabled}
                                 setExplorerContextMenuEnabled={settings.setExplorerContextMenuEnabled}
                                 explorerContextMenuSupported={settings.explorerContextMenuSupported}
@@ -664,6 +706,8 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
                                 setToggleWindowHotkey={settings.setToggleWindowHotkey}
                                 closeToTray={settings.closeToTray}
                                 setCloseToTray={settings.setCloseToTray}
+                                showTrayIcon={settings.showTrayIcon}
+                                setShowTrayIcon={settings.setShowTrayIcon}
                                 autoLaunchEnabled={settings.autoLaunchEnabled}
                                 setAutoLaunchEnabled={settings.setAutoLaunchEnabled}
                                 autoLaunchSupported={settings.autoLaunchSupported}
@@ -691,7 +735,8 @@ const SettingsPageContent: React.FC<{ settings: SettingsState; appLock?: AppLock
             </Tabs>
         </div>
         <ExternalMcpApprovalsHost />
-        <PluginContributionHost locale={settings.uiLanguage} theme={settings.resolvedTheme} />
+        <PluginPermissionHost />
+        <PluginContributionHost locale={settings.uiLanguage} theme={settings.resolvedTheme} themeTokens={pluginThemeTokens} />
         </>
     );
 };
@@ -707,6 +752,7 @@ export default function SettingsPage({
         <I18nProvider locale={settings.uiLanguage}>
             <SettingsFocusProvider>
                 <SettingsPageContent settings={settings} appLock={appLock} />
+                <ReportRendererReady />
             </SettingsFocusProvider>
         </I18nProvider>
     );

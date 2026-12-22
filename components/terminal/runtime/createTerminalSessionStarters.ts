@@ -1,8 +1,9 @@
+import { isWindowsNamedPipePath } from '../../../domain/serialEndpoint';
 import type { Terminal as XTerm } from "@xterm/xterm";
 import type { ProviderValidationIssue } from "@netcatty/plugin-contract";
 import { logger } from "../../../lib/logger";
 import type { Host, Identity, SSHKey } from "../../../types";
-import type { TerminalSessionExitEvent } from "../../../application/state/resolveTerminalSessionExitIntent";
+import { type TerminalSessionExitEvent, formatSessionClosedExitMessage } from "../../../application/state/resolveTerminalSessionExitIntent";
 import { setTerminalBootEpoch } from "../../../domain/terminalBootEpoch";
 import type { TerminalSessionStartersContext } from "./createTerminalSessionStarters.types";
 export type {
@@ -36,8 +37,12 @@ import {
   needsVaultStoredKeyHydration,
   sanitizeCredentialValue,
 } from "../../../domain/credentials";
-import { resolveBridgeSshAgentAuth, resolveHostAuth } from "../../../domain/sshAuth";
+import { applySshAgentAuth, resolveBridgeSshAgentAuth, resolveHostAuth } from "../../../domain/sshAuth";
+import { connectionTotpFields } from "../../../domain/totpConfig";
+import { requiresFidoSshAgentAuth } from "../../../domain/fidoSsh";
 import {
+  formatHostPort,
+  hostRestrictsExtraSshChannels,
   resolveHostKeepalive,
   resolveTelnetPassword,
   resolveTelnetPort,
@@ -60,6 +65,7 @@ import { hasConnectionPassedTcpDial } from "../connectionTimeouts";
 import { resolveHostSshConnectionTimeouts } from "../../../domain/sshConnectionTimeouts";
 import { isPluginHostProtocol, sanitizePluginConnection } from "../../../domain/pluginConnection";
 import { hydrateVaultStoredKeys } from "../../../infrastructure/persistence/secureFieldAdapter";
+import { buildSftpHostCredentials } from "../../../application/state/sftp/useSftpHostCredentials";
 
 const collectConnectKeyIds = (
   host: Host,
@@ -109,6 +115,32 @@ const createPluginConnectionRequestId = (): string => {
   return `plugin-connection-${randomId}`.slice(0, 128);
 };
 
+/**
+ * Private key material for the bridge.
+ * Soft keys: PEM/OpenSSH private key for ssh2.
+ * FIDO2 SK: still send the OpenSSH key *handle* so the main process can
+ * ssh-add it into the system agent (signing stays on the hardware).
+ * Reference keys: path-only (no inline material).
+ */
+const resolveBridgePrivateKeyMaterial = (
+  key: SSHKey | undefined | null,
+  options?: { forceAgent?: boolean },
+): string | undefined => {
+  if (!key || key.source === "reference") return undefined;
+  // Soft-key agent mode still omits inline privateKey when the agent will sign.
+  if (
+    options?.forceAgent
+    && !requiresFidoSshAgentAuth({
+      type: key.type,
+      publicKey: key.publicKey,
+      privateKey: key.privateKey,
+    })
+  ) {
+    return undefined;
+  }
+  return sanitizeCredentialValue(key.privateKey) || undefined;
+};
+
 const formatPluginDiagnosticLines = (
   diagnostics: ReadonlyArray<ProviderValidationIssue> | undefined,
 ): string[] => (diagnostics ?? [])
@@ -124,7 +156,7 @@ const formatPluginConnectionExitMessage = (event: TerminalSessionExitEvent): str
   return `\r\n${lines.join("\r\n")}`;
 };
 
-const isAuthFailureMessage = (message: string): boolean => {
+export const isAuthFailureMessage = (message: string): boolean => {
   const normalized = message.toLowerCase();
   return normalized.includes("all configured authentication methods failed") ||
     normalized.includes("authentication failed") ||
@@ -177,6 +209,175 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
     ctx.updateStatus("disconnected");
     ctx.setProgressValue(0);
     ctx.setChainProgress(null);
+  };
+
+  const failSessionStart = (term: XTerm, message: string) => {
+    ctx.setError(message);
+    writeTerminalLine(ctx, term, `\r\n[${message}]`);
+    ctx.updateStatus("disconnected");
+  };
+
+  const validateHostProxyConfig = (term: XTerm): boolean => {
+    if (ctx.host.proxyProfileId && !ctx.host.proxyConfig) {
+      failSessionStart(
+        term,
+        `Saved proxy for host "${ctx.host.label || ctx.host.hostname}" is missing. Open host settings and select a valid proxy.`,
+      );
+      return false;
+    }
+    if (findMissingProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
+      failSessionStart(term, formatMissingProxyIdentityMessage(ctx.host.label || ctx.host.hostname));
+      return false;
+    }
+    if (findIncompleteProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
+      failSessionStart(term, formatIncompleteProxyIdentityMessage(ctx.host.label || ctx.host.hostname));
+      return false;
+    }
+    return true;
+  };
+
+  const validateJumpHostsProxyConfig = (term: XTerm): boolean => {
+    const unresolvedJumpProxyHost = ctx.resolvedChainHosts.find(
+      (jumpHost) => jumpHost.proxyProfileId && !jumpHost.proxyConfig,
+    );
+    if (unresolvedJumpProxyHost) {
+      failSessionStart(
+        term,
+        `Saved proxy for jump host "${unresolvedJumpProxyHost.label || unresolvedJumpProxyHost.hostname}" is missing. Open host settings and select a valid proxy.`,
+      );
+      return false;
+    }
+    const unresolvedJumpProxyIdentityHost = ctx.resolvedChainHosts.find((jumpHost) =>
+      findMissingProxyIdentityId(jumpHost.proxyConfig, ctx.identities),
+    );
+    if (unresolvedJumpProxyIdentityHost) {
+      failSessionStart(
+        term,
+        formatMissingProxyIdentityMessage(
+          unresolvedJumpProxyIdentityHost.label || unresolvedJumpProxyIdentityHost.hostname,
+        ),
+      );
+      return false;
+    }
+    const incompleteJumpProxyIdentityHost = ctx.resolvedChainHosts.find((jumpHost) =>
+      findIncompleteProxyIdentityId(jumpHost.proxyConfig, ctx.identities),
+    );
+    if (incompleteJumpProxyIdentityHost) {
+      failSessionStart(
+        term,
+        formatIncompleteProxyIdentityMessage(
+          incompleteJumpProxyIdentityHost.label || incompleteJumpProxyIdentityHost.hostname,
+        ),
+      );
+      return false;
+    }
+    return true;
+  };
+
+  const hydrateAndResolveConnectAuth = async (
+    isCurrentAttempt: () => boolean,
+    options?: { clearKeyForPasswordAuth?: boolean },
+  ) => {
+    const pendingAuth = ctx.pendingAuthRef.current;
+    const effectiveAuthHost = pendingAuth?.useSshAgent
+      ? applySshAgentAuth(ctx.host, pendingAuth.username)
+      : ctx.host;
+    const pendingKeyHydration = hydrateConnectKeysIfNeeded(
+      ctx.keys,
+      collectConnectKeyIds(effectiveAuthHost, ctx.resolvedChainHosts, ctx.identities, pendingAuth),
+    );
+    const { keys, unreadableKeyIds } = pendingKeyHydration
+      ? await pendingKeyHydration
+      : { keys: ctx.keys, unreadableKeyIds: new Set<string>() };
+    if (pendingKeyHydration && !isCurrentAttempt()) return null;
+    const resolvedAuth = resolveHostAuth({
+      host: effectiveAuthHost,
+      keys,
+      identities: ctx.identities,
+      override: pendingAuth
+        ? {
+          authMethod: pendingAuth.authMethod,
+          username: pendingAuth.username,
+          password: pendingAuth.password,
+          keyId: pendingAuth.keyId,
+          passphrase: pendingAuth.passphrase,
+        }
+        : null,
+    });
+    const authMethod = resolvedAuth.authMethod;
+    const key = options?.clearKeyForPasswordAuth && authMethod === "password"
+      ? undefined
+      : resolvedAuth.key;
+    const effectivePassword = sanitizeCredentialValue(resolvedAuth.password);
+    const effectivePassphrase = sanitizeCredentialValue(resolvedAuth.passphrase);
+    const hasEncryptedPrimaryPassword = isEncryptedCredentialPlaceholder(resolvedAuth.password);
+    const hasEncryptedPrimaryKey = Boolean(
+      key && (unreadableKeyIds.has(key.id) || isEncryptedCredentialPlaceholder(key.privateKey)),
+    );
+    return {
+      pendingAuth,
+      effectiveAuthHost,
+      keys,
+      unreadableKeyIds,
+      resolvedAuth,
+      authMethod,
+      key,
+      effectivePassword,
+      effectivePassphrase,
+      hasEncryptedPrimaryPassword,
+      hasEncryptedPrimaryKey,
+    };
+  };
+
+  const resolvePrimaryTransportKeyAuth = (
+    hydrated: NonNullable<Awaited<ReturnType<typeof hydrateAndResolveConnectAuth>>>,
+  ) => {
+    const {
+      effectiveAuthHost,
+      resolvedAuth,
+      authMethod,
+      key,
+      effectivePassword,
+      hasEncryptedPrimaryPassword,
+      hasEncryptedPrimaryKey,
+    } = hydrated;
+    const allowsLocalIdentityFallback = !resolvedAuth.keyId;
+    const referenceKeyPath = key?.source === 'reference' ? key.filePath : undefined;
+    const identityFilePaths = authMethod === "password"
+      ? undefined
+      : referenceKeyPath
+        ? [referenceKeyPath]
+        : allowsLocalIdentityFallback
+          ? effectiveAuthHost.identityFilePaths
+          : undefined;
+    const agentAuth = resolveBridgeSshAgentAuth(effectiveAuthHost, key, authMethod);
+    const usesSystemAgent = agentAuth.useSshAgent === true;
+    const hasKeyMaterial = usesSystemAgent || (
+      (!!sanitizeCredentialValue(key?.privateKey) || !!identityFilePaths?.length)
+      && (authMethod !== "password" || effectiveAuthHost.useSshAgent === true)
+    );
+    const hasPassword = !!effectivePassword;
+    const needsCredentialReentry =
+      (authMethod === "password" && hasEncryptedPrimaryPassword && !hasPassword) ||
+      (authMethod !== "password" && authMethod !== "auto" && hasEncryptedPrimaryKey && !hasKeyMaterial && !hasPassword);
+    if (needsCredentialReentry) {
+      ctx.setError(null);
+      ctx.setNeedsAuth(true);
+      ctx.setAuthRetryMessage(
+        tr(
+          "terminal.auth.credentialsUnavailable",
+          "Saved credentials cannot be decrypted on this device. Please re-enter and save them again.",
+        ),
+      );
+      ctx.setAuthPassword("");
+      ctx.setStatus("connecting");
+    }
+    return {
+      identityFilePaths,
+      agentAuth,
+      usesSystemAgent,
+      needsCredentialReentry,
+    };
   };
 
   const createAttemptGuards = (options?: TerminalSessionStartOptions) => {
@@ -283,108 +484,38 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
       const message = `${base} (${missingChainHostIds.slice(0, 2).join(", ")}${suffix})`;
       ctx.setNeedsAuth(false);
       ctx.setAuthRetryMessage(null);
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
+      failSessionStart(term, message);
       return;
     }
 
-    const pendingAuth = ctx.pendingAuthRef.current;
-    const pendingKeyHydration = hydrateConnectKeysIfNeeded(
-      ctx.keys,
-      collectConnectKeyIds(ctx.host, ctx.resolvedChainHosts, ctx.identities, pendingAuth),
-    );
-    const { keys, unreadableKeyIds } = pendingKeyHydration
-      ? await pendingKeyHydration
-      : { keys: ctx.keys, unreadableKeyIds: new Set<string>() };
-    if (pendingKeyHydration && !isCurrentAttempt()) return;
-    const resolvedAuth = resolveHostAuth({
-      host: ctx.host,
+    const hydratedAuth = await hydrateAndResolveConnectAuth(isCurrentAttempt);
+    if (!hydratedAuth) return;
+    const {
+      pendingAuth,
+      effectiveAuthHost,
       keys,
-      identities: ctx.identities,
-      override: pendingAuth
-        ? {
-          authMethod: pendingAuth.authMethod,
-          username: pendingAuth.username,
-          password: pendingAuth.password,
-          keyId: pendingAuth.keyId,
-          passphrase: pendingAuth.passphrase,
-        }
-        : null,
-    });
-
+      unreadableKeyIds,
+      resolvedAuth,
+      key,
+      effectivePassword,
+      effectivePassphrase,
+      hasEncryptedPrimaryPassword,
+      hasEncryptedPrimaryKey,
+    } = hydratedAuth;
     const effectiveUsername = resolvedAuth.username || "root";
-    const key = resolvedAuth.key;
-    const effectivePassword = sanitizeCredentialValue(resolvedAuth.password);
-    const effectivePassphrase = sanitizeCredentialValue(resolvedAuth.passphrase);
-    const hasEncryptedPrimaryPassword = isEncryptedCredentialPlaceholder(resolvedAuth.password);
-    const hasEncryptedPrimaryKey = Boolean(
-      key && (unreadableKeyIds.has(key.id) || isEncryptedCredentialPlaceholder(key.privateKey)),
-    );
 
     const isAuthError = (err: unknown): boolean => {
       if (!(err instanceof Error)) return false;
       return isAuthFailureMessage(err.message);
     };
 
-    if (ctx.host.proxyProfileId && !ctx.host.proxyConfig) {
-      const message = `Saved proxy for host "${ctx.host.label || ctx.host.hostname}" is missing. Open host settings and select a valid proxy.`;
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
-    if (findMissingProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-      const message = formatMissingProxyIdentityMessage(ctx.host.label || ctx.host.hostname);
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
-    if (findIncompleteProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-      const message = formatIncompleteProxyIdentityMessage(ctx.host.label || ctx.host.hostname);
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
+    if (!validateHostProxyConfig(term)) return;
     const proxyConfig = ctx.host.proxyConfig
       ? resolveProxyConfigAuth(ctx.host.proxyConfig, ctx.identities)
       : undefined;
 
     const jumpHostsWithUnavailableCredentials: string[] = [];
-    const unresolvedJumpProxyHost = ctx.resolvedChainHosts.find((jumpHost) => jumpHost.proxyProfileId && !jumpHost.proxyConfig);
-    if (unresolvedJumpProxyHost) {
-      const message = `Saved proxy for jump host "${unresolvedJumpProxyHost.label || unresolvedJumpProxyHost.hostname}" is missing. Open host settings and select a valid proxy.`;
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
-    const unresolvedJumpProxyIdentityHost = ctx.resolvedChainHosts.find((jumpHost) =>
-      findMissingProxyIdentityId(jumpHost.proxyConfig, ctx.identities),
-    );
-    if (unresolvedJumpProxyIdentityHost) {
-      const message = formatMissingProxyIdentityMessage(
-        unresolvedJumpProxyIdentityHost.label || unresolvedJumpProxyIdentityHost.hostname,
-      );
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
-    const incompleteJumpProxyIdentityHost = ctx.resolvedChainHosts.find((jumpHost) =>
-      findIncompleteProxyIdentityId(jumpHost.proxyConfig, ctx.identities),
-    );
-    if (incompleteJumpProxyIdentityHost) {
-      const message = formatIncompleteProxyIdentityMessage(
-        incompleteJumpProxyIdentityHost.label || incompleteJumpProxyIdentityHost.hostname,
-      );
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
+    if (!validateJumpHostsProxyConfig(term)) return;
     const jumpHosts = ctx.resolvedChainHosts.map<NetcattyJumpHost>((jumpHost, index) => {
       const jumpAuth = resolveHostAuth({
         host: jumpHost,
@@ -449,7 +580,10 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         authMethod: jumpAuth.authMethod,
         requiresMfa: !!jumpHost.requiresMfa,
         password: jumpPassword,
-        privateKey: jumpKey?.source === 'reference' ? undefined : jumpPrivateKey,
+        ...connectionTotpFields(jumpHost),
+        privateKey: resolveBridgePrivateKeyMaterial(jumpKey, {
+          forceAgent: jumpAgentAuth.useSshAgent === true && !jumpKey?.certificate,
+        }),
         certificate: jumpKey?.certificate,
         passphrase: jumpPassphrase,
         publicKey: jumpKey?.publicKey,
@@ -515,12 +649,15 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         totalHops,
         currentHostLabel:
           jumpHosts[0]?.label || jumpHosts[0]?.hostname || ctx.host.hostname,
+        currentHostAddress: jumpHosts[0]?.hostname
+          ? formatHostPort(jumpHosts[0].hostname, jumpHosts[0].port || 22)
+          : undefined,
         connectionPhase: 'connecting',
       });
     }
 
     {
-      const unsub = ctx.terminalBackend.onChainProgress((sid, hop, total, label, status, error) => {
+      const unsub = ctx.terminalBackend.onChainProgress((sid, hop, total, label, status, error, address) => {
         // P1: Only process events for this session
         if (sid !== ctx.sessionId) return;
         // Disconnect/reconnect can leave two SSH starts sharing this UI
@@ -533,6 +670,7 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
             currentHop: hop,
             totalHops: total,
             currentHostLabel: label,
+            currentHostAddress: address,
             connectionPhase: status,
           });
         }
@@ -613,25 +751,23 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         : targetReferenceKeyPath
           ? [targetReferenceKeyPath]
           : allowsLocalIdentityFallback
-            ? ctx.host.identityFilePaths
+            ? effectiveAuthHost.identityFilePaths
             : undefined;
 
-      let sourceReuseAttemptedWithinStart = false;
       const startAttempt = async (attempt: {
         password?: string;
         key?: SSHKey;
         useIdentityFiles?: boolean;
         useSshAgent?: boolean;
       }): Promise<string> => {
-        const sourceSessionId = ctx.reuseConnectionFromSessionIdRef?.current;
-        const sourceReuseAttempted = ctx.reuseConnectionSourceAttemptedRef?.current
-          ?? sourceReuseAttemptedWithinStart;
-        const isFallbackAfterSourceReuse = sourceReuseAttempted && !sourceSessionId;
+        // Reconnect supersedes a Copy/Split intent that was still waiting for credentials.
+        const sourceSessionId = ctx.requireFreshConnectionOnReconnectRef?.current
+          ? undefined
+          : ctx.reuseConnectionFromSessionIdRef?.current;
         if (ctx.reuseConnectionFromSessionIdRef) {
           ctx.reuseConnectionFromSessionIdRef.current = undefined;
         }
         if (sourceSessionId) {
-          sourceReuseAttemptedWithinStart = true;
           if (ctx.reuseConnectionSourceAttemptedRef) {
             ctx.reuseConnectionSourceAttemptedRef.current = true;
           }
@@ -649,6 +785,31 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         );
         const connectionTimeouts = resolveHostSshConnectionTimeouts(ctx.host);
         const requiresFreshSshConnection = ctx.shouldUseFreshSshConnection?.() === true;
+        // Keep the original profile identity for SFTP borrowing when the user
+        // supplies a password, key, or certificate for this terminal only.
+        // Never persist unsaved credentials.
+        let sftpReuseOptions: NetcattySSHOptions | undefined;
+        if (
+          pendingAuth &&
+          !pendingAuth.savedToHost &&
+          (pendingAuth.authMethod === "password" ||
+            pendingAuth.authMethod === "key" ||
+            pendingAuth.authMethod === "certificate" ||
+            pendingAuth.useSshAgent === true)
+        ) {
+          try {
+            sftpReuseOptions = buildSftpHostCredentials({
+              host: ctx.host,
+              hosts: ctx.resolvedChainHosts,
+              keys,
+              identities: ctx.identities ?? [],
+              knownHosts: ctx.knownHosts,
+              terminalSettings: globalTerminalSettings,
+            });
+          } catch {
+            // A broken saved credential must not prevent a manual SSH login.
+          }
+        }
         const startedSessionId = await ctx.terminalBackend.startSSHSession({
           sessionId: ctx.sessionId,
           hostLabel: ctx.host.label,
@@ -659,10 +820,15 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           requiresMfa: !!ctx.host.requiresMfa,
           port: ctx.host.port || 22,
           password: attempt.password,
-          privateKey: attempt.key?.source === 'reference' ? undefined : (sanitizeCredentialValue(attempt.key?.privateKey) || undefined),
+          ...connectionTotpFields(ctx.host),
+          sftpReuseOptions: sftpReuseOptions?.password || sftpReuseOptions?.username !== effectiveUsername
+            ? undefined
+            : sftpReuseOptions,
+          privateKey: resolveBridgePrivateKeyMaterial(attempt.key),
           certificate: attempt.key?.certificate,
           publicKey: attempt.key?.publicKey,
           keyId: attempt.key?.id,
+          keyLabel: attempt.key?.label,
           keySource: attempt.key?.source,
           passphrase: attempt.key
             ? (effectivePassphrase || sanitizeCredentialValue(attempt.key.passphrase))
@@ -692,8 +858,8 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           identityFilePaths: attempt.useIdentityFiles ? targetIdentityFilePaths : undefined,
           ...resolveBridgeSshAgentAuth(
             attempt.useSshAgent === false
-              ? { ...ctx.host, useSshAgent: false }
-              : ctx.host,
+              ? { ...effectiveAuthHost, useSshAgent: false }
+              : effectiveAuthHost,
             attempt.key,
             authMethod,
           ),
@@ -704,21 +870,14 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           // bridge silently falls back to a fresh connection if the source is
           // gone, so reconnect/retry after the source closed still works.
           sourceSessionId,
-          // Connect-time automation must see the complete login sequence. An
-          // explicit Copy/Split keeps its source-session reuse contract, while
-          // an ordinary open bypasses endpoint/idle transport reuse. Duplicate
-          // Session clones must never borrow the source's live transport
-          // either, so they send an explicit `reuseTransport: false`.
-          reuseTransport: !sourceSessionId
-            && (requiresFreshSshConnection || isFallbackAfterSourceReuse || ctx.requireFreshConnection === true)
-            ? false
-            : undefined,
-          skipShellPidDiscovery: ctx.isNetworkDevice === true,
+          // Only an explicit Copy/Split may share an existing login. Ordinary
+          // opens and reconnects must authenticate again to refresh remote groups.
+          reuseTransport: sourceSessionId ? undefined : false,
+          skipShellPidDiscovery: ctx.isNetworkDevice === true || hostRestrictsExtraSshChannels(ctx.host),
         });
         if (!requiresFreshSshConnection) {
           ctx.onConnectAutomationSnapshotCommitted?.();
         }
-        sourceReuseAttemptedWithinStart = false;
         if (ctx.reuseConnectionSourceAttemptedRef) {
           ctx.reuseConnectionSourceAttemptedRef.current = false;
         }
@@ -727,10 +886,10 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
 
       let id: string;
       // Respect explicit auth method selection - don't use key if password auth was explicitly selected
-      const usesSystemAgent = resolveBridgeSshAgentAuth(ctx.host, key, authMethod).useSshAgent === true;
+      const usesSystemAgent = resolveBridgeSshAgentAuth(effectiveAuthHost, key, authMethod).useSshAgent === true;
       const hasKeyMaterial = usesSystemAgent || (
         (!!sanitizeCredentialValue(key?.privateKey) || !!targetIdentityFilePaths?.length)
-        && (authMethod !== 'password' || ctx.host.useSshAgent === true)
+        && (authMethod !== 'password' || effectiveAuthHost.useSshAgent === true)
       );
       const hasPassword = !!effectivePassword;
 
@@ -807,8 +966,7 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         isCurrentAttempt,
         bootEpoch,
         onConnected: () => ctx.setChainProgress(null),
-        onExitMessage: (evt) =>
-          `\r\n[session closed${evt?.exitCode !== undefined ? ` (code ${evt.exitCode})` : ""}]`,
+        onExitMessage: formatSessionClosedExitMessage,
         sudoAutofillPassword: resolveSavedSudoAutofillPassword(),
         sudoAutofillCandidates: resolveSudoAutofillCandidates(),
       })) {
@@ -843,7 +1001,10 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
       ctx.setIsConnectionAwaitingUserInput?.(false);
       ctx.setIsConnectionPastTcpDial?.(false);
 
-      const message = err instanceof Error ? err.message : String(err);
+      const rawMessage = err instanceof Error ? err.message : String(err);
+      const message = rawMessage.includes("Security key authentication cancelled")
+        ? tr("fido.prompt.cancelled", "Security key authentication cancelled.")
+        : rawMessage;
       const authError = isAuthError(err);
 
       if (isJumpHostAuthError(err, message)) {
@@ -862,7 +1023,11 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
             "Authentication failed. Please check your credentials and try again.",
           ),
         );
-        ctx.setAuthPassword("");
+        ctx.setAuthPassword(
+          ctx.host.savePassword !== false
+            ? (sanitizeCredentialValue(ctx.host.password) ?? "")
+            : "",
+        );
         ctx.setProgressLogs((prev) => [
           ...prev,
           tr("terminal.auth.retryLog", "Authentication failed. Please try again."),
@@ -883,39 +1048,17 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
     if (options?.signal?.aborted) return;
     const { isCurrentAttempt, ignoreStaleAttemptUi, bootEpoch } = createAttemptGuards(options);
     if (!ctx.terminalBackend.telnetAvailable()) {
-      ctx.setError("Telnet bridge unavailable. Please run the desktop build.");
-      writeTerminalLine(ctx, term, "\r\n[Telnet bridge unavailable. Please run the desktop build.]");
-      ctx.updateStatus("disconnected");
+      failSessionStart(term, "Telnet bridge unavailable. Please run the desktop build.");
       return;
     }
 
-    if (ctx.host.proxyProfileId && !ctx.host.proxyConfig) {
-      const message = `Saved proxy for host "${ctx.host.label || ctx.host.hostname}" is missing. Open host settings and select a valid proxy.`;
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
-    if (findMissingProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-      const message = formatMissingProxyIdentityMessage(ctx.host.label || ctx.host.hostname);
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
-    if (findIncompleteProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-      const message = formatIncompleteProxyIdentityMessage(ctx.host.label || ctx.host.hostname);
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
-      return;
-    }
+    if (!validateHostProxyConfig(term)) return;
 
     if (hasUsableProxyConfig(ctx.host.proxyConfig)) {
-      const message = "Telnet does not support proxy connections. Use SSH for this host or remove the proxy from this connection.";
-      ctx.setError(message);
-      writeTerminalLine(ctx, term, `\r\n[${message}]`);
-      ctx.updateStatus("disconnected");
+      failSessionStart(
+        term,
+        "Telnet does not support proxy connections. Use SSH for this host or remove the proxy from this connection.",
+      );
       return;
     }
 
@@ -946,17 +1089,14 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         ? ctx.identities.find((identity) => identity.id === ctx.host.telnetIdentityId)
         : undefined;
       if (ctx.host.telnetIdentityId && !telnetIdentity) {
-        const message = "Telnet identity is missing. Open host settings and select a valid identity.";
-        ctx.setError(message);
-        writeTerminalLine(ctx, term, `\r\n[${message}]`);
-        ctx.updateStatus("disconnected");
+        failSessionStart(term, "Telnet identity is missing. Open host settings and select a valid identity.");
         return;
       }
       if (telnetIdentity && (!telnetIdentity.username?.trim() || telnetIdentity.password === undefined)) {
-        const message = "Telnet identity must include a username and password. Open host settings and select a password identity.";
-        ctx.setError(message);
-        writeTerminalLine(ctx, term, `\r\n[${message}]`);
-        ctx.updateStatus("disconnected");
+        failSessionStart(
+          term,
+          "Telnet identity must include a username and password. Open host settings and select a password identity.",
+        );
         return;
       }
       const telnetUsername = telnetIdentity
@@ -974,9 +1114,7 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         );
         ctx.setNeedsAuth(false);
         ctx.setAuthRetryMessage(null);
-        ctx.setError(message);
-        writeTerminalLine(ctx, term, `\r\n[${message}]`);
-        ctx.updateStatus("disconnected");
+        failSessionStart(term, message);
         return;
       }
       const commandToRun = resolveStartupCommand(ctx);
@@ -1078,9 +1216,7 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
     if (options?.signal?.aborted) return;
     const { isCurrentAttempt, ignoreStaleAttemptUi, bootEpoch } = createAttemptGuards(options);
     if (!ctx.terminalBackend.moshAvailable()) {
-      ctx.setError("Mosh bridge unavailable. Please run the desktop build.");
-      writeTerminalLine(ctx, term, "\r\n[Mosh bridge unavailable. Please run the desktop build.]");
-      ctx.updateStatus("disconnected");
+      failSessionStart(term, "Mosh bridge unavailable. Please run the desktop build.");
       return;
     }
 
@@ -1090,111 +1226,50 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
     let cancelPendingStartupCommand: (() => void) | undefined;
 
     try {
-      const stopMosh = (message: string) => {
-        ctx.setError(message);
-        writeTerminalLine(ctx, term, `\r\n[${message}]`);
-        ctx.updateStatus("disconnected");
-      };
-
-      if (ctx.host.proxyProfileId && !ctx.host.proxyConfig) {
-        stopMosh(`Saved proxy for host "${ctx.host.label || ctx.host.hostname}" is missing. Open host settings and select a valid proxy.`);
-        return;
-      }
-      if (findMissingProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-        stopMosh(formatMissingProxyIdentityMessage(ctx.host.label || ctx.host.hostname));
-        return;
-      }
-      if (findIncompleteProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-        stopMosh(formatIncompleteProxyIdentityMessage(ctx.host.label || ctx.host.hostname));
-        return;
-      }
+      if (!validateHostProxyConfig(term)) return;
 
       const hasConfiguredJumpHostChain =
         (ctx.host.hostChain?.hostIds?.length || 0) > 0 ||
         ctx.resolvedChainHosts.length > 0;
       if (hasConfiguredJumpHostChain) {
-        stopMosh("Mosh does not support jump host chains. Use SSH for this host or remove the jump hosts from this connection.");
+        failSessionStart(
+          term,
+          "Mosh does not support jump host chains. Use SSH for this host or remove the jump hosts from this connection.",
+        );
         return;
       }
 
-      const unresolvedJumpProxyHost = ctx.resolvedChainHosts.find((jumpHost) => jumpHost.proxyProfileId && !jumpHost.proxyConfig);
-      if (unresolvedJumpProxyHost) {
-        stopMosh(`Saved proxy for jump host "${unresolvedJumpProxyHost.label || unresolvedJumpProxyHost.hostname}" is missing. Open host settings and select a valid proxy.`);
-        return;
-      }
+      if (!validateJumpHostsProxyConfig(term)) return;
 
       const hasConfiguredProxy =
         hasUsableProxyConfig(ctx.host.proxyConfig) ||
         ctx.resolvedChainHosts.some((jumpHost) => hasUsableProxyConfig(jumpHost.proxyConfig));
       if (hasConfiguredProxy) {
-        stopMosh("Mosh does not support proxy connections. Use SSH for this host or remove the proxy from this connection.");
-        return;
-      }
-
-      const pendingAuth = ctx.pendingAuthRef.current;
-      const pendingKeyHydration = hydrateConnectKeysIfNeeded(
-        ctx.keys,
-        collectConnectKeyIds(ctx.host, ctx.resolvedChainHosts, ctx.identities, pendingAuth),
-      );
-      const { keys, unreadableKeyIds } = pendingKeyHydration
-        ? await pendingKeyHydration
-        : { keys: ctx.keys, unreadableKeyIds: new Set<string>() };
-      if (pendingKeyHydration && !isCurrentAttempt()) return;
-      const resolvedAuth = resolveHostAuth({
-        host: ctx.host,
-        keys,
-        identities: ctx.identities,
-        override: pendingAuth
-          ? {
-            authMethod: pendingAuth.authMethod,
-            username: pendingAuth.username,
-            password: pendingAuth.password,
-            keyId: pendingAuth.keyId,
-            passphrase: pendingAuth.passphrase,
-          }
-          : null,
-      });
-      const effectivePassword = sanitizeCredentialValue(resolvedAuth.password);
-      const effectivePassphrase = sanitizeCredentialValue(resolvedAuth.passphrase);
-      const authMethod = resolvedAuth.authMethod;
-      const key = authMethod === "password" ? undefined : resolvedAuth.key;
-      const hasEncryptedPrimaryPassword = isEncryptedCredentialPlaceholder(resolvedAuth.password);
-      const hasEncryptedPrimaryKey = Boolean(
-        key && (unreadableKeyIds.has(key.id) || isEncryptedCredentialPlaceholder(key.privateKey)),
-      );
-      const allowsLocalIdentityFallback = !resolvedAuth.keyId;
-      const moshReferenceKeyPath = key?.source === 'reference' ? key.filePath : undefined;
-      const moshIdentityFilePaths = authMethod === "password"
-        ? undefined
-        : moshReferenceKeyPath
-          ? [moshReferenceKeyPath]
-          : allowsLocalIdentityFallback
-            ? ctx.host.identityFilePaths
-            : undefined;
-      const moshAgentAuth = resolveBridgeSshAgentAuth(ctx.host, key, authMethod);
-      const usesSystemAgent = moshAgentAuth.useSshAgent === true;
-      const hasKeyMaterial = usesSystemAgent || (
-        (!!sanitizeCredentialValue(key?.privateKey) || !!moshIdentityFilePaths?.length)
-        && (authMethod !== "password" || ctx.host.useSshAgent === true)
-      );
-      const hasPassword = !!effectivePassword;
-      const needsCredentialReentry =
-        (authMethod === "password" && hasEncryptedPrimaryPassword && !hasPassword) ||
-        (authMethod !== "password" && authMethod !== "auto" && hasEncryptedPrimaryKey && !hasKeyMaterial && !hasPassword);
-
-      if (needsCredentialReentry) {
-        ctx.setError(null);
-        ctx.setNeedsAuth(true);
-        ctx.setAuthRetryMessage(
-          tr(
-            "terminal.auth.credentialsUnavailable",
-            "Saved credentials cannot be decrypted on this device. Please re-enter and save them again.",
-          ),
+        failSessionStart(
+          term,
+          "Mosh does not support proxy connections. Use SSH for this host or remove the proxy from this connection.",
         );
-        ctx.setAuthPassword("");
-        ctx.setStatus("connecting");
         return;
       }
+
+      const hydratedAuth = await hydrateAndResolveConnectAuth(isCurrentAttempt, {
+        clearKeyForPasswordAuth: true,
+      });
+      if (!hydratedAuth) return;
+      const {
+        resolvedAuth,
+        authMethod,
+        key,
+        effectivePassword,
+        effectivePassphrase,
+      } = hydratedAuth;
+      const {
+        identityFilePaths: moshIdentityFilePaths,
+        agentAuth: moshAgentAuth,
+        usesSystemAgent,
+        needsCredentialReentry,
+      } = resolvePrimaryTransportKeyAuth(hydratedAuth);
+      if (needsCredentialReentry) return;
 
       const moshEnv = buildTermEnv(ctx.host, ctx.terminalSettings);
 
@@ -1217,7 +1292,13 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         cancelPendingStartupCommand?.();
         cancelPendingStartupCommand = undefined;
       };
+      const detectMoshSystem = () => {
+        if (!isCurrentAttempt()) return;
+        const token = registerConnectionToken(attachedSessionId);
+        void runDistroDetection(ctx, attachedSessionId, token);
+      };
       const runMoshStartup = () => {
+        detectMoshSystem();
         disposeMoshReady?.();
         disposeMoshReady = undefined;
         ctx.setIsConnectionAwaitingUserInput?.(false);
@@ -1251,7 +1332,9 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         authMethod,
         requiresMfa: !!ctx.host.requiresMfa,
         password: effectivePassword,
-        privateKey: (usesSystemAgent && !key?.certificate) || key?.source === 'reference' ? undefined : (sanitizeCredentialValue(key?.privateKey) || undefined),
+        privateKey: resolveBridgePrivateKeyMaterial(key, {
+          forceAgent: usesSystemAgent && !key?.certificate,
+        }),
         certificate: key?.certificate,
         keyId: key?.id,
         passphrase: key && (!usesSystemAgent || Boolean(key.certificate))
@@ -1307,7 +1390,8 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           runMoshStartup();
         }
       } else {
-        // Older bridges without the ready event: keep previous behavior.
+        // Older bridges without the ready event: the start call completed the handshake.
+        detectMoshSystem();
         scheduleStartupCommand(ctx, term, id);
       }
     } catch (err) {
@@ -1335,30 +1419,16 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
     }
 
     try {
-      const stopEt = (message: string) => {
-        ctx.setError(message);
-        writeTerminalLine(ctx, term, `\r\n[${message}]`);
-        ctx.updateStatus("disconnected");
-      };
-
-      if (ctx.host.proxyProfileId && !ctx.host.proxyConfig) {
-        stopEt(`Saved proxy for host "${ctx.host.label || ctx.host.hostname}" is missing. Open host settings and select a valid proxy.`);
-        return;
-      }
-      if (findMissingProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-        stopEt(formatMissingProxyIdentityMessage(ctx.host.label || ctx.host.hostname));
-        return;
-      }
-      if (findIncompleteProxyIdentityId(ctx.host.proxyConfig, ctx.identities)) {
-        stopEt(formatIncompleteProxyIdentityMessage(ctx.host.label || ctx.host.hostname));
-        return;
-      }
+      if (!validateHostProxyConfig(term)) return;
 
       if (hasUsableProxyConfig(ctx.host.proxyConfig)) {
-        stopEt(tr(
-          "terminal.et.proxyUnsupported",
-          "EternalTerminal does not currently support Netcatty proxy settings. Use SSH or remove the proxy for this host.",
-        ));
+        failSessionStart(
+          term,
+          tr(
+            "terminal.et.proxyUnsupported",
+            "EternalTerminal does not currently support Netcatty proxy settings. Use SSH or remove the proxy for this host.",
+          ),
+        );
         return;
       }
 
@@ -1368,10 +1438,13 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
       // a single (or zero) hop.
       const configuredChainHostCount = ctx.host.hostChain?.hostIds?.length ?? 0;
       if (configuredChainHostCount > 1 || ctx.resolvedChainHosts.length > 1) {
-        stopEt(tr(
-          "terminal.et.multiJumpUnsupported",
-          "EternalTerminal currently supports at most one jump host in Netcatty.",
-        ));
+        failSessionStart(
+          term,
+          tr(
+            "terminal.et.multiJumpUnsupported",
+            "EternalTerminal currently supports at most one jump host in Netcatty.",
+          ),
+        );
         return;
       }
 
@@ -1387,98 +1460,32 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         const suffix = missingChainHostIds.length > 2
           ? ` +${missingChainHostIds.length - 2}`
           : "";
-        stopEt(`${base} (${missingChainHostIds.slice(0, 2).join(", ")}${suffix})`);
+        failSessionStart(term, `${base} (${missingChainHostIds.slice(0, 2).join(", ")}${suffix})`);
         return;
       }
 
-      const unresolvedJumpProxyHost = ctx.resolvedChainHosts.find((jumpHost) => jumpHost.proxyProfileId && !jumpHost.proxyConfig);
-      if (unresolvedJumpProxyHost) {
-        stopEt(`Saved proxy for jump host "${unresolvedJumpProxyHost.label || unresolvedJumpProxyHost.hostname}" is missing. Open host settings and select a valid proxy.`);
-        return;
-      }
-      const unresolvedJumpProxyIdentityHost = ctx.resolvedChainHosts.find((jumpHost) =>
-        findMissingProxyIdentityId(jumpHost.proxyConfig, ctx.identities),
-      );
-      if (unresolvedJumpProxyIdentityHost) {
-        stopEt(formatMissingProxyIdentityMessage(
-          unresolvedJumpProxyIdentityHost.label || unresolvedJumpProxyIdentityHost.hostname,
-        ));
-        return;
-      }
-      const incompleteJumpProxyIdentityHost = ctx.resolvedChainHosts.find((jumpHost) =>
-        findIncompleteProxyIdentityId(jumpHost.proxyConfig, ctx.identities),
-      );
-      if (incompleteJumpProxyIdentityHost) {
-        stopEt(formatIncompleteProxyIdentityMessage(
-          incompleteJumpProxyIdentityHost.label || incompleteJumpProxyIdentityHost.hostname,
-        ));
-        return;
-      }
+      if (!validateJumpHostsProxyConfig(term)) return;
 
-      const pendingAuth = ctx.pendingAuthRef.current;
-      const pendingKeyHydration = hydrateConnectKeysIfNeeded(
-        ctx.keys,
-        collectConnectKeyIds(ctx.host, ctx.resolvedChainHosts, ctx.identities, pendingAuth),
-      );
-      const { keys, unreadableKeyIds } = pendingKeyHydration
-        ? await pendingKeyHydration
-        : { keys: ctx.keys, unreadableKeyIds: new Set<string>() };
-      if (pendingKeyHydration && !isCurrentAttempt()) return;
-      const resolvedAuth = resolveHostAuth({
-        host: ctx.host,
-        keys,
-        identities: ctx.identities,
-        override: pendingAuth
-          ? {
-            authMethod: pendingAuth.authMethod,
-            username: pendingAuth.username,
-            password: pendingAuth.password,
-            keyId: pendingAuth.keyId,
-            passphrase: pendingAuth.passphrase,
-          }
-          : null,
+      const hydratedAuth = await hydrateAndResolveConnectAuth(isCurrentAttempt, {
+        clearKeyForPasswordAuth: true,
       });
-      const effectivePassword = sanitizeCredentialValue(resolvedAuth.password);
-      const effectivePassphrase = sanitizeCredentialValue(resolvedAuth.passphrase);
-      const authMethod = resolvedAuth.authMethod;
-      const key = authMethod === "password" ? undefined : resolvedAuth.key;
-      const hasEncryptedPrimaryPassword = isEncryptedCredentialPlaceholder(resolvedAuth.password);
-      const hasEncryptedPrimaryKey = Boolean(
-        key && (unreadableKeyIds.has(key.id) || isEncryptedCredentialPlaceholder(key.privateKey)),
-      );
-      const allowsLocalIdentityFallback = !resolvedAuth.keyId;
-      const etReferenceKeyPath = key?.source === 'reference' ? key.filePath : undefined;
-      const etIdentityFilePaths = authMethod === "password"
-        ? undefined
-        : etReferenceKeyPath
-          ? [etReferenceKeyPath]
-          : allowsLocalIdentityFallback
-            ? ctx.host.identityFilePaths
-            : undefined;
-      const etAgentAuth = resolveBridgeSshAgentAuth(ctx.host, key, authMethod);
-      const usesSystemAgent = etAgentAuth.useSshAgent === true;
-      const hasKeyMaterial = usesSystemAgent || (
-        (!!sanitizeCredentialValue(key?.privateKey) || !!etIdentityFilePaths?.length)
-        && (authMethod !== "password" || ctx.host.useSshAgent === true)
-      );
-      const hasPassword = !!effectivePassword;
-      const needsCredentialReentry =
-        (authMethod === "password" && hasEncryptedPrimaryPassword && !hasPassword) ||
-        (authMethod !== "password" && authMethod !== "auto" && hasEncryptedPrimaryKey && !hasKeyMaterial && !hasPassword);
-
-      if (needsCredentialReentry) {
-        ctx.setError(null);
-        ctx.setNeedsAuth(true);
-        ctx.setAuthRetryMessage(
-          tr(
-            "terminal.auth.credentialsUnavailable",
-            "Saved credentials cannot be decrypted on this device. Please re-enter and save them again.",
-          ),
-        );
-        ctx.setAuthPassword("");
-        ctx.setStatus("connecting");
-        return;
-      }
+      if (!hydratedAuth) return;
+      const {
+        keys,
+        unreadableKeyIds,
+        resolvedAuth,
+        authMethod,
+        key,
+        effectivePassword,
+        effectivePassphrase,
+      } = hydratedAuth;
+      const {
+        identityFilePaths: etIdentityFilePaths,
+        agentAuth: etAgentAuth,
+        usesSystemAgent,
+        needsCredentialReentry,
+      } = resolvePrimaryTransportKeyAuth(hydratedAuth);
+      if (needsCredentialReentry) return;
 
       const jumpHostsWithUnavailableCredentials: string[] = [];
       const unsupportedJumpProxies: string[] = [];
@@ -1544,7 +1551,9 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           username: jumpAuth.username || "root",
           authMethod: jumpAuth.authMethod,
           password: jumpPassword,
-          privateKey: (jumpAgentAuth.useSshAgent && !jumpKey?.certificate) || jumpKey?.source === 'reference' ? undefined : jumpPrivateKey,
+          privateKey: resolveBridgePrivateKeyMaterial(jumpKey, {
+            forceAgent: jumpAgentAuth.useSshAgent === true && !jumpKey?.certificate,
+          }),
           certificate: jumpKey?.certificate,
           passphrase: jumpAgentAuth.useSshAgent && !jumpKey?.certificate ? undefined : jumpPassphrase,
           keyId: jumpAuth.keyId,
@@ -1556,10 +1565,13 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
       });
 
       if (unsupportedJumpProxies.length > 0) {
-        stopEt(tr(
-          "terminal.et.proxyUnsupported",
-          "EternalTerminal does not currently support Netcatty proxy settings. Use SSH or remove the proxy for this host.",
-        ));
+        failSessionStart(
+          term,
+          tr(
+            "terminal.et.proxyUnsupported",
+            "EternalTerminal does not currently support Netcatty proxy settings. Use SSH or remove the proxy for this host.",
+          ),
+        );
         return;
       }
 
@@ -1572,7 +1584,7 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           "terminal.auth.jumpCredentialsUnavailable",
           "A jump host has saved credentials that cannot be decrypted on this device. Open host settings and re-enter them.",
         );
-        stopEt(`${base} (${jumpList}${suffix})`);
+        failSessionStart(term, `${base} (${jumpList}${suffix})`);
         return;
       }
 
@@ -1583,7 +1595,9 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         hostId: ctx.host.id,
         username: resolvedAuth.username || "root",
         password: effectivePassword,
-        privateKey: (usesSystemAgent && !key?.certificate) || key?.source === 'reference' ? undefined : (sanitizeCredentialValue(key?.privateKey) || undefined),
+        privateKey: resolveBridgePrivateKeyMaterial(key, {
+          forceAgent: usesSystemAgent && !key?.certificate,
+        }),
         certificate: key?.certificate,
         keyId: key?.id,
         passphrase: key && (!usesSystemAgent || Boolean(key.certificate))
@@ -1816,8 +1830,14 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
       // which was already resolved to command+args and stored on the session object by App.tsx.
       // Only pass shell/shellArgs when we have concrete per-session values;
       // otherwise omit them so the backend uses its own default shell detection.
+      // An empty array is truthy, so `|| undefined` does not filter it out.
+      // Vault local hosts snapshot absent args as `[]` (to preserve
+      // launch-time no-args semantics for clone/popup relaunch), but the
+      // snapshot must still be omitted here: the bridge only applies its
+      // discovered-shell args and getLocalShellArgs fallbacks when shellArgs
+      // is absent (#1221).
       const sessionShell = ctx.host.localShell;
-      const sessionShellArgs = ctx.host.localShellArgs;
+      const sessionShellArgs = ctx.host.localShellArgs?.length ? ctx.host.localShellArgs : undefined;
       const localStartDir = ctx.host.localStartDir || ctx.terminalSettings?.localStartDir;
 
       const id = await ctx.terminalBackend.startLocalSession({
@@ -1825,7 +1845,7 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         cols: term.cols,
         rows: term.rows,
         shell: sessionShell || undefined,
-        shellArgs: sessionShellArgs || undefined,
+        shellArgs: sessionShellArgs,
         cwd: localStartDir,
         env: {
           TERM: ctx.terminalSettings?.terminalEmulationType ?? "xterm-256color",
@@ -1879,7 +1899,24 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         { replayBacklog: true },
       );
 
+      let localSessionExited = false;
+      let cancelPendingStartupCommand: (() => void) | undefined;
+      const isLocalConnectionCurrent = () =>
+        !localSessionExited
+        && options?.signal?.aborted !== true
+        && (ctx.bootEpochRef?.current ?? 0) === bootEpoch;
+      const handleAbortStartupCommand = () => {
+        cancelPendingStartupCommand?.();
+        cancelPendingStartupCommand = undefined;
+      };
+      const clearAbortStartupListener = () => {
+        options?.signal?.removeEventListener("abort", handleAbortStartupCommand);
+      };
+
       ctx.disposeExitRef.current = ctx.terminalBackend.onSessionExit(id, async (evt) => {
+        localSessionExited = true;
+        handleAbortStartupCommand();
+        clearAbortStartupListener();
         ctx.updateStatus("disconnected");
         const exitMessage = `\r\n[session closed${evt?.exitCode !== undefined ? ` (code ${evt.exitCode})` : ""}]`;
         writeTerminalLine(ctx, term, exitMessage);
@@ -1898,7 +1935,14 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
               sessionId: ctx.sessionId,
               dataLength: terminalData.length,
             });
-            ctx.onTerminalDataCapture(ctx.sessionId, terminalData);
+            const pendingCapture: unknown = ctx.onTerminalDataCapture(ctx.sessionId, terminalData);
+            if (
+              pendingCapture !== undefined
+              && pendingCapture !== null
+              && typeof (pendingCapture as Promise<void>).then === "function"
+            ) {
+              await (pendingCapture as Promise<void>);
+            }
           } catch (err) {
             logger.warn("Failed to serialize terminal data:", err);
           }
@@ -1909,7 +1953,23 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
 
       ctx.onSessionAttached?.(id);
       consumeRestoreCwdIntent(term, id);
-      scheduleStartupCommand(ctx, term, id);
+      cancelPendingStartupCommand = scheduleStartupCommand(
+        ctx,
+        term,
+        id,
+        () => {
+          cancelPendingStartupCommand = undefined;
+          clearAbortStartupListener();
+        },
+        isLocalConnectionCurrent,
+      );
+      if (cancelPendingStartupCommand && options?.signal) {
+        if (options.signal.aborted) {
+          handleAbortStartupCommand();
+        } else {
+          options.signal.addEventListener("abort", handleAbortStartupCommand, { once: true });
+        }
+      }
     } catch (err) {
       if (ignoreStaleAttemptUi()) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -1930,11 +1990,136 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
       return;
     }
 
+    // Serial auto-login (#3417): mirror Telnet — the main process answers
+    // Login/Password prompts with the credentials saved on the host. When a
+    // startup command is pending, defer it until auto-login finishes so it is
+    // not typed at a login prompt. Quiet devices (no prompt, no banner) never
+    // emit a completion event, so fall back after the main-process auto-login
+    // window (60s) plus margin.
+    const SERIAL_AUTO_LOGIN_FALLBACK_MS = 65_000;
+    // A sleeping tab keeps its established serial connection. Only an abort
+    // or a new connection generation invalidates its delayed startup work.
+    const isSerialConnectionCurrent = () => options?.signal?.aborted !== true
+      && (ctx.bootEpochRef?.current ?? 0) === bootEpoch;
+    let disposeAutoLoginComplete: (() => void) | undefined;
+    let disposeAutoLoginCancelled: (() => void) | undefined;
+    let cancelPendingStartupCommand: (() => void) | undefined;
+    let autoLoginFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+    let serialSessionId = ctx.sessionId;
+    // A login exchange can complete before the startSerialSession promise
+    // resolves, so the completion event may arrive while the session is not
+    // attached yet. Record it and schedule the startup command only after
+    // attach, otherwise scheduleStartupCommand marks it as run and its timer
+    // then drops it against the unset ctx.sessionRef.current.
+    let autoLoginCompletedBeforeAttach = false;
+    // Auto-login can be cancelled (stalled exchange or user input) before the
+    // startSerialSession promise resolves; the fallback must not be armed
+    // after attach in that case, or it would blindly type the startup command
+    // at whatever prompt is pending.
+    let autoLoginCancelledBeforeAttach = false;
+    let autoLoginAttached = false;
+    const clearAutoLoginFallbackTimer = () => {
+      if (autoLoginFallbackTimer) {
+        clearTimeout(autoLoginFallbackTimer);
+        autoLoginFallbackTimer = undefined;
+      }
+    };
+    const disposeAutoLoginListener = () => {
+      disposeAutoLoginComplete?.();
+      disposeAutoLoginComplete = undefined;
+    };
+    const disposeAutoLoginCancelListener = () => {
+      disposeAutoLoginCancelled?.();
+      disposeAutoLoginCancelled = undefined;
+    };
+    const cleanupSerialStartupWait = () => {
+      clearAutoLoginFallbackTimer();
+      disposeAutoLoginListener();
+      disposeAutoLoginCancelListener();
+      cancelPendingStartupCommand?.();
+      cancelPendingStartupCommand = undefined;
+    };
+    const scheduleStartupAfterAutoLogin = () => {
+      if (!isSerialConnectionCurrent()) {
+        cleanupSerialStartupWait();
+        return;
+      }
+      disposeAutoLoginListener();
+      cancelPendingStartupCommand = scheduleStartupCommand(ctx, term, serialSessionId, () => {
+        cancelPendingStartupCommand = undefined;
+        disposeAutoLoginCancelListener();
+      }, isSerialConnectionCurrent);
+    };
+
     try {
       logger.info("[Serial] Starting serial session", {
         port: ctx.serialConfig.path,
         baudRate: ctx.serialConfig.baudRate,
       });
+
+      const serialUsername = (ctx.host.username ?? "").trim();
+      const serialPassword = sanitizeCredentialValue(ctx.host.password);
+      // Mirror the Telnet path: an undecryptable saved password must not start
+      // a partial auto-login (username without password), which would leave a
+      // startup command waiting on a password prompt that is never answered.
+      if (isEncryptedCredentialPlaceholder(ctx.host.password)) {
+        const message = tr(
+          "terminal.auth.credentialsUnavailable",
+          "Saved credentials cannot be decrypted on this device. Please re-enter and save them again.",
+        );
+        ctx.setNeedsAuth(false);
+        ctx.setAuthRetryMessage(null);
+        ctx.setError(message);
+        writeTerminalLine(ctx, term, `\r\n[${message}]`);
+        ctx.updateStatus("disconnected");
+        return;
+      }
+      const hasSerialAutoLoginCredentials = Boolean(
+        serialUsername || serialPassword !== undefined,
+      );
+      const commandToRun = resolveStartupCommand(ctx);
+      const waitsForAutoLogin = Boolean(
+        commandToRun &&
+        hasSerialAutoLoginCredentials &&
+        ctx.terminalBackend.onTelnetAutoLoginComplete,
+      );
+      if (waitsForAutoLogin) {
+        disposeAutoLoginComplete = ctx.terminalBackend.onTelnetAutoLoginComplete?.(
+          ctx.sessionId,
+          (evt) => {
+            if (
+              Number.isFinite(bootEpoch)
+              && Number.isFinite(evt?.bootEpoch)
+              && evt.bootEpoch !== bootEpoch
+            ) {
+              return;
+            }
+            clearAutoLoginFallbackTimer();
+            if (!autoLoginAttached) {
+              disposeAutoLoginListener();
+              autoLoginCompletedBeforeAttach = true;
+              return;
+            }
+            scheduleStartupAfterAutoLogin();
+          },
+        );
+        disposeAutoLoginCancelled = ctx.terminalBackend.onTelnetAutoLoginCancelled?.(
+          ctx.sessionId,
+          (evt) => {
+            if (
+              Number.isFinite(bootEpoch)
+              && Number.isFinite(evt?.bootEpoch)
+              && evt.bootEpoch !== bootEpoch
+            ) {
+              return;
+            }
+            if (!autoLoginAttached) {
+              autoLoginCancelledBeforeAttach = true;
+            }
+            cleanupSerialStartupWait();
+          },
+        );
+      }
 
       const id = await ctx.terminalBackend.startSerialSession({
         sessionId: ctx.sessionId,
@@ -1947,7 +2132,11 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
         charset: ctx.host.charset,
         sessionLog: ctx.sessionLog?.enabled ? ctx.sessionLog : undefined,
         bootEpoch,
+        ...(hasSerialAutoLoginCredentials
+          ? { username: serialUsername || undefined, password: serialPassword }
+          : {}),
       });
+      serialSessionId = id;
 
       if (!tryAttachSessionToTerminal(ctx, term, id, {
         isCurrentAttempt,
@@ -1956,18 +2145,53 @@ export const createTerminalSessionStarters = (ctx: TerminalSessionStartersContex
           `\r\n[serial port closed${evt?.exitCode !== undefined ? ` (code ${evt.exitCode})` : ""}]`,
         // Convert lone LF to CRLF to prevent "staircase effect" in serial terminals
         convertLfToCrlf: true,
+        onExit: () => cleanupSerialStartupWait(),
       })) {
         // Only the current attempt may clear UI; a stale attach must not
         // disconnect a newer reconnect that already re-armed boot.
+        cleanupSerialStartupWait();
         if (isCurrentAttempt()) abortSessionStartAfterUnmount();
         return;
       }
 
       // Serial connection is established once the session is attached to the terminal.
+      autoLoginAttached = true;
       ctx.updateStatus("connected");
       ctx.setProgressValue(100);
-      writeTerminalLine(ctx, term, `[Connected to ${ctx.serialConfig.path} at ${ctx.serialConfig.baudRate} baud]`);
+      writeTerminalLine(ctx, term, isWindowsNamedPipePath(ctx.serialConfig.path)
+        ? `[Connected to ${ctx.serialConfig.path}]`
+        : `[Connected to ${ctx.serialConfig.path} at ${ctx.serialConfig.baudRate} baud]`);
+
+      if (waitsForAutoLogin) {
+        if (autoLoginCompletedBeforeAttach) {
+          // Login already completed before the session attached; schedule now
+          // that ctx.sessionRef.current points at this session.
+          scheduleStartupAfterAutoLogin();
+          return;
+        }
+        if (autoLoginCancelledBeforeAttach) {
+          // Auto-login was cancelled before the session attached (stalled
+          // exchange at a prompt the detector cannot answer, or the user took
+          // over). The quiet-device fallback must not fire: the startup
+          // command would be consumed as the answer to the pending prompt.
+          cleanupSerialStartupWait();
+          return;
+        }
+        // Arm the fallback only now that the port is open and the session is
+        // attached: the main-process 60s auto-login window starts when the
+        // port's open callback creates the detector, so a slow/busy port open
+        // must not consume the fallback budget.
+        autoLoginFallbackTimer = setTimeout(() => {
+          autoLoginFallbackTimer = undefined;
+          if (!disposeAutoLoginComplete) return;
+          if ((ctx.bootEpochRef?.current ?? 0) !== bootEpoch) return;
+          scheduleStartupAfterAutoLogin();
+        }, SERIAL_AUTO_LOGIN_FALLBACK_MS);
+        return;
+      }
+      scheduleStartupCommand(ctx, term, id, undefined, isSerialConnectionCurrent);
     } catch (err) {
+      cleanupSerialStartupWait();
       if (ignoreStaleAttemptUi()) return;
       const message = err instanceof Error ? err.message : String(err);
       ctx.setError(message);

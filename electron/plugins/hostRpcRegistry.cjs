@@ -79,6 +79,7 @@ function normalizeRuntimeIdentity(identity) {
     runtimeKind: identity.runtimeKind,
     ...(identity.manifest === undefined ? {} : { manifest: identity.manifest }),
     ...(identity.securityPrincipal === undefined ? {} : { securityPrincipal: identity.securityPrincipal }),
+    ...(identity.sourceOwner === undefined ? {} : { sourceOwner: identity.sourceOwner, sourceId: identity.sourceId }),
     ...(identity.packageRoot === undefined ? {} : { packageRoot: identity.packageRoot }),
     ...(identity.logger === undefined ? {} : { logger: identity.logger }),
   });
@@ -170,50 +171,96 @@ class PluginHostRpcRegistry {
     const middleware = [...this.middleware];
     const streamHandlers = [...this.incomingStreams];
     const createHandler = (kind, method, registration) => async (params, transportContext) => {
+      const operationController = new AbortController();
+      const signal = transportContext.signal ? AbortSignal.any([transportContext.signal, operationController.signal]) : operationController.signal;
+      const authorizationGuards = [];
+      // Host-only identity shared by internal derived contexts, never a wire
+      // field or a plugin-provided token. Every RPC receives a fresh object.
+      const permissionOperation = Object.freeze({});
       const assertActive = async () => {
+        signal.throwIfAborted();
+        for (const guard of authorizationGuards) guard();
         transportContext.signal?.throwIfAborted();
         await assertCurrent?.();
         transportContext.signal?.throwIfAborted();
       };
-      await assertActive();
-      const validatedParams = registration.validateParams
-        ? registration.validateParams(params)
-        : params;
-      if (validatedParams && typeof validatedParams.then === "function") {
-        throw new TypeError("Plugin host RPC parameter validators must be synchronous");
-      }
-      const authorizationContext = Object.freeze({
-        ...transportContext,
-        ...identity,
-        assertActive,
-        kind,
-        method,
-        metadata: registration.metadata,
-        params: validatedParams,
-      });
-      const resolvedAuthorization = typeof registration.authorization === "function"
-        ? await registration.authorization(validatedParams, authorizationContext)
-        : registration.authorization;
-      const authorization = resolvedAuthorization == null
-        ? null
-        : cloneAndFreezeMetadata(resolvedAuthorization);
-      await assertActive();
-      const context = Object.freeze({
-        ...authorizationContext,
-        authorization,
-      });
-      let index = -1;
-      const dispatch = async (nextIndex) => {
-        if (nextIndex <= index) throw new Error("Plugin host RPC middleware called next() more than once");
-        index = nextIndex;
-        const current = middleware[nextIndex];
-        if (current) return current(context, () => dispatch(nextIndex + 1));
+      const startedAt = Date.now();
+      let authorizationOutcome = "not-reached";
+      let auditResources;
+      let auditResult;
+      let auditError;
+      const authorizationCleanup = [];
+      try {
         await assertActive();
-        return registration.handler(validatedParams, context);
-      };
-      const result = await dispatch(0);
-      await assertActive();
-      return result;
+        const validatedParams = registration.validateParams
+          ? registration.validateParams(params)
+          : params;
+        if (validatedParams && typeof validatedParams.then === "function") {
+          throw new TypeError("Plugin host RPC parameter validators must be synchronous");
+        }
+        const authorizationContext = Object.freeze({
+          ...transportContext,
+          ...identity,
+          signal,
+          permissionOperation,
+          addAuthorizationGuard: (guard) => authorizationGuards.push(guard),
+          cancelAuthorization: (reason) => operationController.abort(reason),
+          assertActive,
+          kind,
+          method,
+          metadata: registration.metadata,
+          recordAuthorization: (outcome) => {
+            if (["allowed", "denied", "not-required"].includes(outcome)) authorizationOutcome = outcome;
+          },
+          params: validatedParams,
+        });
+        for (const current of middleware) {
+          const cleanup = current.prepareAuthorization?.(authorizationContext);
+          if (typeof cleanup === "function") authorizationCleanup.push(cleanup);
+        }
+        const resolvedAuthorization = typeof registration.authorization === "function"
+          ? await registration.authorization(validatedParams, authorizationContext)
+          : registration.authorization;
+        const authorization = resolvedAuthorization == null
+          ? null
+          : cloneAndFreezeMetadata(resolvedAuthorization);
+        auditResources = authorization?.resources;
+        await assertActive();
+        const context = Object.freeze({
+          ...authorizationContext,
+          authorization,
+        });
+        let index = -1;
+        const dispatch = async (nextIndex) => {
+          if (nextIndex <= index) throw new Error("Plugin host RPC middleware called next() more than once");
+          index = nextIndex;
+          const current = middleware[nextIndex];
+          if (current) return current(context, () => dispatch(nextIndex + 1));
+          await assertActive();
+          return registration.handler(validatedParams, context);
+        };
+        const result = await dispatch(0);
+        await assertActive();
+        auditResult = result;
+        return result;
+      } catch (error) {
+        auditError = error;
+        throw error;
+      } finally {
+        for (const cleanup of authorizationCleanup) cleanup();
+        // Never record params, handler results, error messages or plugin text.
+        const dataBytes = (value) => {
+          if (typeof value === "string") return Buffer.byteLength(value);
+          if (Buffer.isBuffer(value) || value instanceof Uint8Array) return value.byteLength;
+          return null;
+        };
+        const field = (value, key) => value && typeof value === "object"
+          ? Object.getOwnPropertyDescriptor(value, key)?.value : undefined;
+        try { identity.logger?.audit?.({ operation: method, resources: auditResources,
+          authorization: authorizationOutcome, result: auditError ? "error" : "ok",
+          errorCode: auditError?.code, durationMs: Date.now() - startedAt,
+          inputBytes: dataBytes(field(params, "data")), outputBytes: dataBytes(field(auditResult, "data")) }); } catch {}
+      }
     };
     const requestHandlers = Object.freeze(Object.fromEntries(
       [...this.requests].map(([method, registration]) => [
@@ -289,15 +336,31 @@ function createDefaultPluginHostRpcRegistry(options) {
     validateParams: (params) => options.assertStorageParams(params),
   });
   registry.registerRequest("storage.keys", async (params, context) => {
-    return { keys: options.database.listKeys(context.pluginId) };
+    const keys = options.database.listKeys(context.pluginId);
+    const prefix = params?.prefix;
+    return {
+      keys: typeof prefix === "string" && prefix.length > 0
+        ? keys.filter((key) => key.startsWith(prefix))
+        : keys,
+    };
   }, {
     metadata: { capability: "storage", mutating: false, permission: "storage" },
     authorization: { permission: "storage", resources: ["*"], reason: "List plugin storage keys" },
     validateParams: (params) => {
-      if (params && (typeof params !== "object" || Array.isArray(params) || Object.keys(params).length > 0)) {
-        throw new TypeError("storage.keys does not accept parameters");
+      if (params === undefined || params === null) return {};
+      if (typeof params !== "object" || Array.isArray(params)) {
+        throw new TypeError("storage.keys parameters must be an object");
       }
-      return params;
+      const keys = Object.keys(params);
+      if (keys.some((key) => key !== "prefix")) {
+        throw new TypeError("storage.keys only accepts an optional prefix parameter");
+      }
+      if (params.prefix !== undefined) {
+        if (typeof params.prefix !== "string" || params.prefix.length > 256 || params.prefix.includes("\0")) {
+          throw new TypeError("storage.keys prefix is invalid");
+        }
+      }
+      return params.prefix === undefined ? {} : { prefix: params.prefix };
     },
   });
   registry.registerNotification("log.write", async (params, context) => {

@@ -110,6 +110,7 @@ function getAutoUpdater() {
     // Silence the default electron-log transport (we log ourselves).
     autoUpdater.logger = null;
     _autoUpdater = autoUpdater;
+    setupGlobalListeners();
     return autoUpdater;
   } catch (err) {
     console.error("[AutoUpdate] Failed to load electron-updater:", err?.message || err);
@@ -119,12 +120,13 @@ function getAutoUpdater() {
 
 /**
  * Register persistent global IPC event listeners for auto-download flow.
- * Called once in init(). Forwards electron-updater events to the renderer
- * even when no manual download was initiated.
+ * Called lazily the first time electron-updater is loaded so startup does not
+ * eagerly require electron-updater (141 modules / ~5.7 MiB) when unsupported
+ * or before an update check actually runs.
  */
 function setupGlobalListeners() {
   if (_listenersRegistered) return;
-  const updater = getAutoUpdater();
+  const updater = _autoUpdater;
   if (!updater) return;
   _listenersRegistered = true;
 
@@ -180,19 +182,23 @@ function setupGlobalListeners() {
       return;
     }
     _isDownloading = false;
-    const errorMsg = err?.message || "Unknown update error";
-    if (_isInstalling) {
-      _isInstalling = false;
-      cancelQuittingForUpdateWatchdog();
-      setQuittingForUpdate(false);
-    }
-    _lastStatus = { ..._lastStatus, status: 'error', error: errorMsg };
-    broadcastToAllWindows("netcatty:update:error", {
-      error: errorMsg,
-    });
+    reportUpdateFailure(err);
   });
 
   console.log("[AutoUpdate] Global listeners registered");
+}
+
+function reportUpdateFailure(err) {
+  const errorMsg = err?.message || "Unknown update error";
+  if (_isInstalling) {
+    _isInstalling = false;
+    cancelQuittingForUpdateWatchdog();
+    setQuittingForUpdate(false);
+  }
+  _lastStatus = { ..._lastStatus, status: 'error', error: errorMsg };
+  broadcastToAllWindows("netcatty:update:error", {
+    error: errorMsg,
+  });
 }
 
 /**
@@ -385,7 +391,9 @@ function cancelPendingInstall() {
 
 function init(deps) {
   _deps = deps;
-  setupGlobalListeners();
+  // Global updater listeners attach lazily inside getAutoUpdater() on the
+  // first actual update check/download so startup avoids loading 141 modules
+  // of electron-updater when unsupported or idle.
 }
 
 /**
@@ -415,6 +423,9 @@ function broadcastToAllWindows(channel, payload) {
 }
 
 function registerHandlers(ipcMain) {
+  if (!process.versions?.electron) {
+    getAutoUpdater();
+  }
   // ---- Check for updates ------------------------------------------------
   ipcMain.handle("netcatty:update:check", async () => {
     // Cancel any pending auto-check to prevent concurrent checkForUpdates()
@@ -592,9 +603,8 @@ function registerHandlers(ipcMain) {
       // instead of permanently bypassing close-to-tray + the dirty-editor
       // guard (#1215 review).
       console.error("[AutoUpdate] quitAndInstall failed:", err?.message || err);
-      _isInstalling = false;
-      cancelQuittingForUpdateWatchdog();
-      setQuittingForUpdate(false);
+      // Some updaters emit an error before throwing. Notify each window once.
+      if (_isInstalling) reportUpdateFailure(err);
       return;
     }
 
@@ -621,9 +631,8 @@ function registerHandlers(ipcMain) {
   ipcMain.handle("netcatty:update:setAutoUpdate", (_event, { enabled }) => {
     const wasEnabled = _prevAutoDownloadEnabled;
     _prevAutoDownloadEnabled = !!enabled;
-    const updater = getAutoUpdater();
-    if (updater) {
-      updater.autoDownload = !!enabled;
+    if (_autoUpdater) {
+      _autoUpdater.autoDownload = !!enabled;
       console.log("[AutoUpdate] autoDownload set to:", !!enabled);
     }
     // Persist so the preference survives app restarts

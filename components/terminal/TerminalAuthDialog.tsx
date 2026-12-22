@@ -1,19 +1,22 @@
-/**
- * Terminal Authentication Dialog
- * Displays auth form with password/key selection for SSH connection
- */
-import { BadgeCheck, ChevronDown, Eye, EyeOff, Key, Lock, Unplug } from 'lucide-react';
+import { BadgeCheck, ChevronDown, Eye, EyeOff, Key, KeyRound, Lock, Unplug, UserRound } from 'lucide-react';
 import React from 'react';
 import { useI18n } from '../../application/i18n/I18nProvider';
 import { cn } from '../../lib/utils';
-import { SSHKey } from '../../types';
+import { Identity, SSHKey } from '../../types';
+import { listPasswordAuthIdentities } from '../../domain/authIdentityPicker';
 import { Button } from '../ui/button';
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
 import { Dropdown, DropdownContent, DropdownTrigger } from '../ui/dropdown';
 import { Popover, PopoverContent, PopoverTrigger } from '../ui/popover';
 
-export type TerminalAuthMethod = 'password' | 'key' | 'certificate';
+export type TerminalAuthMethod = 'password' | 'key' | 'certificate' | 'agent';
+
+const authTabs = [
+    { method: 'password', icon: Lock, label: 'terminal.auth.password' },
+    { method: 'key', icon: Key, label: 'terminal.auth.sshKey' },
+    { method: 'agent', icon: KeyRound, label: 'terminal.auth.sshAgent' },
+] as const;
 
 export interface TerminalAuthDialogProps {
     authMethod: TerminalAuthMethod;
@@ -32,6 +35,10 @@ export interface TerminalAuthDialogProps {
     setShowAuthPassword: (show: boolean) => void;
     authRetryMessage: string | null;
     keys: SSHKey[];
+    /** Keychain password identities offered for reuse on re-authentication (#3475). */
+    identities?: Identity[];
+    selectedIdentityId?: string | null;
+    onSelectIdentity?: (identityId: string) => void;
     onSubmit: () => void;
     onSubmitWithoutSave?: () => void;
     onCancel: () => void;
@@ -55,6 +62,9 @@ export const TerminalAuthDialog: React.FC<TerminalAuthDialogProps> = ({
     setShowAuthPassword,
     authRetryMessage,
     keys,
+    identities,
+    selectedIdentityId,
+    onSelectIdentity,
     onSubmit,
     onSubmitWithoutSave,
     onCancel,
@@ -63,7 +73,7 @@ export const TerminalAuthDialog: React.FC<TerminalAuthDialogProps> = ({
     const { t } = useI18n();
     const handleContinue = onSubmitWithoutSave ?? onSubmit;
     const handleKeyDown = (e: React.KeyboardEvent) => {
-        if (e.key === 'Enter' && isValid) {
+        if (e.key === 'Enter' && !e.nativeEvent.isComposing && isValid) {
             handleContinue();
         }
     };
@@ -76,37 +86,48 @@ export const TerminalAuthDialog: React.FC<TerminalAuthDialogProps> = ({
 
     const [keyDropdownOpen, setKeyDropdownOpen] = React.useState(false);
     const [submitOptionsOpen, setSubmitOptionsOpen] = React.useState(false);
+    const [identityDropdownOpen, setIdentityDropdownOpen] = React.useState(false);
 
     const selectedKey = authKeyId ? keys.find((k) => k.id === authKeyId) : null;
 
+    // Password identities reusable on re-authentication (#3475). Only rendered
+    // when at least one usable saved password exists; manual entry stays.
+    const passwordIdentities = React.useMemo(
+        () => listPasswordAuthIdentities(identities),
+        [identities],
+    );
+    const selectedIdentity = selectedIdentityId
+        ? passwordIdentities.find((identity) => identity.id === selectedIdentityId && identity.username === authUsername)
+        : null;
+
+    const handleSelectIdentity = (identity: Identity) => {
+        onSelectIdentity?.(identity.id);
+        setIdentityDropdownOpen(false);
+    };
+
     return (
         <>
-            {/* Auth method tabs */}
             <div className="flex gap-1 p-1 bg-secondary/65 rounded-xl border border-border/50">
-                <button
-                    className={cn(
-                        "flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-lg transition-all",
-                        authMethod === 'password'
-                            ? "bg-background text-foreground shadow-sm"
-                            : "text-muted-foreground hover:text-foreground hover:bg-background/40"
-                    )}
-                    onClick={() => setAuthMethod('password')}
-                >
-                    <Lock size={13} />
-                    {t("terminal.auth.password")}
-                </button>
-                <button
-                    className={cn(
-                        "flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-lg transition-all",
-                        authMethod === 'key' || authMethod === 'certificate'
-                            ? "bg-background text-foreground shadow-sm"
-                            : "text-muted-foreground hover:text-foreground hover:bg-background/40"
-                    )}
-                    onClick={() => setAuthMethod('key')}
-                >
-                    <Key size={13} />
-                    {t("terminal.auth.sshKey")}
-                </button>
+                {authTabs.map(({ method, icon: Icon, label }) => {
+                    const active = authMethod === method || (method === 'key' && authMethod === 'certificate');
+                    return (
+                        <button
+                            key={method}
+                            type="button"
+                            aria-pressed={active}
+                            className={cn(
+                                "flex-1 flex items-center justify-center gap-1.5 py-1.5 text-xs font-medium rounded-lg transition-all",
+                                active
+                                    ? "bg-background text-foreground shadow-sm"
+                                    : "text-muted-foreground hover:text-foreground hover:bg-background/40"
+                            )}
+                            onClick={() => setAuthMethod(method)}
+                        >
+                            <Icon size={13} className="shrink-0" />
+                            {t(label)}
+                        </button>
+                    );
+                })}
             </div>
 
             {/* Auth retry error message */}
@@ -129,19 +150,27 @@ export const TerminalAuthDialog: React.FC<TerminalAuthDialogProps> = ({
                         value={authUsername}
                         onChange={(e) => setAuthUsername(e.target.value)}
                         placeholder={t("terminal.auth.username.placeholder")}
+                        onKeyDown={handleKeyDown}
                     />
                 </div>
 
-                {authMethod === 'password' ? (
+                {authMethod === 'agent' ? (
+                    <div className="flex items-start gap-2.5 rounded-lg border border-border/50 bg-secondary/40 px-3 py-2.5 text-xs text-muted-foreground">
+                        <KeyRound size={14} className="mt-0.5 shrink-0 text-primary" />
+                        <span className="leading-relaxed">
+                            {t("terminal.auth.sshAgentHint")}
+                        </span>
+                    </div>
+                ) : authMethod === 'password' ? (
                     <div className="space-y-2">
                         <Label htmlFor="auth-password">{t("terminal.auth.passwordLabel")}</Label>
                         <div className="relative">
                             <Input
                                 id="auth-password"
                                 type={showAuthPassword ? 'text' : 'password'}
-                                value={authPassword}
+                                value={selectedIdentity ? '' : authPassword}
                                 onChange={(e) => setAuthPassword(e.target.value)}
-                                placeholder={t("terminal.auth.password.placeholder")}
+                                placeholder={selectedIdentity ? t("terminal.auth.selectIdentity") : t("terminal.auth.password.placeholder")}
                                 className={cn("pr-10", authRetryMessage && "border-destructive/50")}
                                 autoFocus={!!authRetryMessage}
                                 onKeyDown={handleKeyDown}
@@ -150,10 +179,73 @@ export const TerminalAuthDialog: React.FC<TerminalAuthDialogProps> = ({
                                 type="button"
                                 className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                                 onClick={() => setShowAuthPassword(!showAuthPassword)}
+                                disabled={Boolean(selectedIdentity)}
                             >
                                 {showAuthPassword ? <EyeOff size={16} /> : <Eye size={16} />}
                             </button>
                         </div>
+                        {onSelectIdentity && passwordIdentities.length > 0 && (
+                            <Popover open={identityDropdownOpen} onOpenChange={setIdentityDropdownOpen}>
+                                <PopoverTrigger asChild>
+                                    <button
+                                        type="button"
+                                        className={cn(
+                                            "w-full flex items-center gap-2.5 px-3 py-2 rounded-lg border transition-colors text-left",
+                                            selectedIdentity
+                                                ? "border-primary bg-primary/5"
+                                                : "border-border/50 hover:bg-secondary/50"
+                                        )}
+                                    >
+                                        <div className="h-6 w-6 rounded-md flex items-center justify-center shrink-0 bg-primary/20 text-primary">
+                                            <UserRound size={12} />
+                                        </div>
+                                        <span
+                                            className={cn(
+                                                "flex-1 min-w-0 truncate text-sm",
+                                                selectedIdentity ? "font-medium" : "text-muted-foreground"
+                                            )}
+                                        >
+                                            {selectedIdentity
+                                                ? selectedIdentity.label
+                                                : t("terminal.auth.selectIdentity")}
+                                        </span>
+                                        {selectedIdentity?.username && (
+                                            <span className="shrink-0 font-mono text-xs text-muted-foreground">
+                                                {selectedIdentity.username}
+                                            </span>
+                                        )}
+                                        <ChevronDown size={14} className="text-muted-foreground shrink-0" />
+                                    </button>
+                                </PopoverTrigger>
+                                <PopoverContent className="p-1" align="start" style={{ width: 'var(--radix-popover-trigger-width)' }}>
+                                    <div className="max-h-60 overflow-y-auto">
+                                        {passwordIdentities.map((identity) => (
+                                            <button
+                                                key={identity.id}
+                                                className={cn(
+                                                    "w-full flex items-center gap-3 px-3 py-2 rounded-md transition-colors text-left",
+                                                    selectedIdentity?.id === identity.id
+                                                        ? "bg-primary/10 text-primary"
+                                                        : "hover:bg-secondary/80"
+                                                )}
+                                                onClick={() => handleSelectIdentity(identity)}
+                                            >
+                                                <div className="h-7 w-7 rounded-md flex items-center justify-center shrink-0 bg-primary/20 text-primary">
+                                                    <UserRound size={12} />
+                                                </div>
+                                                <div className="flex-1 min-w-0">
+                                                    <div className="text-sm font-medium truncate">{identity.label}</div>
+                                                    {identity.username && (
+                                                        <div className="text-xs text-muted-foreground truncate">{identity.username}</div>
+                                                    )}
+                                                </div>
+                                                <span className="shrink-0 font-mono text-xs text-muted-foreground">{'\u2022'.repeat(8)}</span>
+                                            </button>
+                                        ))}
+                                    </div>
+                                </PopoverContent>
+                            </Popover>
+                        )}
                     </div>
                 ) : (
                     <>

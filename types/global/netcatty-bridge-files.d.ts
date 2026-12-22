@@ -1,6 +1,17 @@
 import type { SftpFilenameEncoding } from "../../types";
 
 declare global {
+  /**
+   * Opt-in directory hints for native open/save dialogs. The main process
+   * opens `preferredDirectory` when it is an existing absolute directory and
+   * otherwise tries `secondaryDirectory` before the named system folder.
+   */
+  interface NetcattyDialogDirectoryOptions {
+    preferredDirectory?: string;
+    secondaryDirectory?: string;
+    fallbackDirectory?: "downloads";
+  }
+
   interface NetcattyBridge {
     // File opener helpers (for "Open With" feature)
     selectApplication?(): Promise<{ path: string; name: string } | null>;
@@ -15,8 +26,15 @@ declare global {
     ): Promise<{ localPath: string; cancelled: boolean }>;
 
     // Save dialog for file downloads
-    showSaveDialog?(defaultPath: string, filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null>;
-    selectDirectory?(title?: string, defaultPath?: string): Promise<string | null>;
+    aiChatSaveTextFile?(file: { name: string; content: string }): Promise<{
+      status: 'saved' | 'cancelled' | 'invalid' | 'exists' | 'failed';
+    }>;
+    showSaveDialog?(
+      defaultPath: string,
+      filters?: Array<{ name: string; extensions: string[] }>,
+      directoryOptions?: NetcattyDialogDirectoryOptions,
+    ): Promise<string | null>;
+    selectDirectory?(title?: string, defaultPath?: string, directoryOptions?: NetcattyDialogDirectoryOptions): Promise<string | null>;
     selectFile?(title?: string, defaultPath?: string, filters?: Array<{ name: string; extensions: string[] }>): Promise<string | null>;
 
     // File watcher for auto-sync feature
@@ -25,7 +43,7 @@ declare global {
     listFileWatches?(): Promise<Array<{ watchId: string; localPath: string; remotePath: string; sftpId: string }>>;
     registerTempFile?(sftpId: string, localPath: string): Promise<{ success: boolean }>;
     unregisterTempFile?(sftpId: string, localPath: string): Promise<{ success: boolean; retained?: boolean }>;
-    onFileWatchSynced?(cb: (payload: { watchId: string; localPath: string; remotePath: string; bytesWritten: number }) => void): () => void;
+    onFileWatchSynced?(cb: (payload: { watchId: string; localPath: string; remotePath: string; bytesWritten: number; warning?: string }) => void): () => void;
     onFileWatchError?(cb: (payload: { watchId: string; localPath: string; remotePath: string; error: string }) => void): () => void;
     onFileWatchStopped?(cb: (payload: { watchId: string; localPath: string; remotePath: string; sftpId: string }) => void): () => void;
 
@@ -57,7 +75,10 @@ declare global {
     openCrashLogsDir?(): Promise<{ success: boolean }>;
 
     // Temp directory management
-    getTempDirInfo?(): Promise<{ path: string; fileCount: number; totalSize: number }>;
+    getTempDirInfo?(): Promise<{ path: string; fileCount: number; totalSize: number; isCustom: boolean; defaultPath: string }>;
+    chooseTempDir?(): Promise<string | null>;
+    setCustomTempDir?(dir: string): Promise<{ ok: boolean; path?: string; error?: string }>;
+    resetCustomTempDir?(): Promise<{ ok: boolean; path?: string; error?: string }>;
     clearTempDir?(): Promise<{ deletedCount: number; failedCount: number; error?: string }>;
     getTempDirPath?(): Promise<string>;
     openTempDir?(): Promise<{ success: boolean }>;
@@ -94,6 +115,8 @@ declare global {
 
     // Session Logs
     exportSessionLog?(payload: {
+      /** Already rendered screen text; preserve row boundaries without replaying controls. */
+      plainText?: boolean;
       terminalData: string;
       hostLabel: string;
       hostname: string;
@@ -139,21 +162,33 @@ declare global {
     stopManualSessionLog?(payload: {
       sessionId: string;
     }): Promise<{ success: boolean; stopped: boolean; error?: string; filePath?: string }>;
+    prepareSessionLog?(payload: { sessionId: string }): Promise<{ success: boolean; filePath?: string; error?: string }>;
+    revealSessionLog?(payload: { sessionId: string }): Promise<{ success: boolean; error?: string }>;
     getManualSessionLogStatus?(payload: {
       sessionId: string;
-    }): Promise<{ success: boolean; isLogging: boolean; error?: string }>;
+    }): Promise<{ success: boolean; isLogging: boolean; hasSessionLog: boolean; error?: string }>;
 
     // Get file path from File object (for drag-and-drop, uses Electron's webUtils)
     getPathForFile?(file: File): string | undefined;
+    startLocalFileDrag?(payload: { requestId: string; paths: string[] }): Promise<{ started: boolean; error?: string }>;
+    cancelLocalFileDrag?(requestId: string): void;
     showSystemNotification?(payload: {
       title: string;
       body: string;
       sessionId?: string;
+      /** Skip a second notification for the same approval across windows. */
+      dedupeKey?: string;
+      /** Show only when no Netcatty window is focused. */
+      whenUnfocused?: boolean;
     }): Promise<{ shown: boolean; reason?: string }>;
+    setExternalMcpApprovalAlertMode?(payload: {
+      mode: 'off' | 'unfocused' | 'always';
+    }): Promise<{ mode: 'off' | 'unfocused' | 'always' }>;
     readClipboardText?(): Promise<string>;
     writeClipboardText?(text: string): Promise<boolean>;
     readClipboardFiles?(): Promise<Array<{ path: string; name: string; isDirectory: boolean; size?: number }>>;
     readClipboardImage?(): Promise<{ path: string; name: string; mediaType: string; size?: number } | null>;
+    readClipboardImagePng?(): Promise<Uint8Array | null>;
     hasClipboardImage?(): Promise<boolean>;
 
     // Credential encryption (field-level safeStorage for sensitive data at rest)
@@ -165,6 +200,30 @@ declare global {
       sid: string;
       encoding?: string;
     } | null>;
+    previewTotp?(payload: { text?: string; uri?: string }): Promise<{
+      ok: boolean;
+      uri?: string;
+      code?: string;
+      secondsRemaining?: number;
+      period?: number;
+      algorithm?: string;
+      digits?: number;
+      issuer?: string;
+      label?: string;
+      error?: string;
+    }>;
+    scanTotpQrFromScreen?(): Promise<{
+      ok: boolean;
+      uri?: string;
+      code?: string;
+      secondsRemaining?: number;
+      period?: number;
+      algorithm?: string;
+      digits?: number;
+      issuer?: string;
+      label?: string;
+      error?: string;
+    }>;
   }
 }
 

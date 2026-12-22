@@ -10,64 +10,109 @@ const { randomUUID } = require("node:crypto");
 const os = require("node:os");
 const crypto = require("node:crypto");
 const { exec } = require("node:child_process");
-require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
-const { Client: SSHClient, utils: sshUtils } = require("ssh2");
-const { NetcattyAgent } = require("./netcattyAgent.cjs");
+let _ssh2 = null;
+function getSsh2() {
+  if (!_ssh2) {
+    require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
+    _ssh2 = require("ssh2");
+  }
+  return _ssh2;
+}
+if (!process.versions?.electron) {
+  getSsh2();
+}
+let _netcattyAgentCtor = null;
+function getNetcattyAgentCtor() {
+  if (!_netcattyAgentCtor) ({ NetcattyAgent: _netcattyAgentCtor } = require("./netcattyAgent.cjs"));
+  return _netcattyAgentCtor;
+}
 const keyboardInteractiveHandler = require("./keyboardInteractiveHandler.cjs");
 const passphraseHandler = require("./passphraseHandler.cjs");
+const fidoPromptHandler = require("./fidoPromptHandler.cjs");
 const hostKeyVerifier = require("./hostKeyVerifier.cjs");
-const { createProxySocket, runWhenProxyConnectionReady } = require("./proxyUtils.cjs");
-const { attachX11Forwarding } = require("./x11Forwarding.cjs");
+let _proxyUtilsMod = null;
+function getProxyUtils() {
+  if (!_proxyUtilsMod) _proxyUtilsMod = require("./proxyUtils.cjs");
+  return _proxyUtilsMod;
+}
+const createProxySocket = (...args) => getProxyUtils().createProxySocket(...args);
+const runWhenProxyConnectionReady = (...args) => getProxyUtils().runWhenProxyConnectionReady(...args);
+const attachX11Forwarding = (...args) => require("./x11Forwarding.cjs").attachX11Forwarding(...args);
 const { createPtyOutputBuffer } = require("./ptyOutputBuffer.cjs");
-const {
-  buildAuthHandler,
-  createKeyboardInteractiveHandler,
-  createOrderedStringAuthHandler,
-  createAuthPhase,
-  markAuthPhasePartialSuccess,
-  canRepeatKeyboardInteractive,
-  shouldSkipKiPasswordAutoFill,
-  applyAuthToConnOpts,
-  safeSend: authSafeSend,
-  requestPassphrasesForEncryptedKeys,
-  findAllDefaultPrivateKeys: findAllDefaultPrivateKeysFromHelper,
-  getSshAgentSocket,
-  getAvailableAgentSocket: getAvailableSystemAgentSocket,
-  getAvailableForwardingAgentSocket,
-  prepareSystemSshAgentForAuth,
-  readFileNoFollow,
-  expandIdentityFilePath,
-  isAutoFillablePasswordChallenge,
-  preparePrivateKeyForAuth,
-  loadIdentityFileForAuth,
-  loadFirstIdentityFileForAuth,
-  hasUserConfiguredKey,
-  isPasswordProvided,
-  PassphraseCancelledError,
-  isPassphraseCancelledError,
-} = require("./sshAuthHelper.cjs");
+
+const PREFERRED_KEY_NAMES = ["id_ed25519", "id_ecdsa", "id_rsa", "id_dsa"];
+const SSH_KEY_PATTERN = /^id_[a-z0-9_-]+$/i;
+let _sshAuthHelperMod = null;
+function getSshAuthHelper() {
+  if (!_sshAuthHelperMod) _sshAuthHelperMod = require("./sshAuthHelper.cjs");
+  return _sshAuthHelperMod;
+}
+const buildAuthHandler = (...args) => getSshAuthHelper().buildAuthHandler(...args);
+const createKeyboardInteractiveHandler = (...args) => getSshAuthHelper().createKeyboardInteractiveHandler(...args);
+const createOrderedStringAuthHandler = (...args) => getSshAuthHelper().createOrderedStringAuthHandler(...args);
+const createAuthPhase = (...args) => getSshAuthHelper().createAuthPhase(...args);
+const markAuthPhasePartialSuccess = (...args) => getSshAuthHelper().markAuthPhasePartialSuccess(...args);
+const canRepeatKeyboardInteractive = (...args) => getSshAuthHelper().canRepeatKeyboardInteractive(...args);
+const shouldSkipKiPasswordAutoFill = (...args) => getSshAuthHelper().shouldSkipKiPasswordAutoFill(...args);
+const applyAuthToConnOpts = (...args) => getSshAuthHelper().applyAuthToConnOpts(...args);
+const authSafeSend = (...args) => getSshAuthHelper().safeSend(...args);
+const requestPassphrasesForEncryptedKeys = (...args) => getSshAuthHelper().requestPassphrasesForEncryptedKeys(...args);
+const isKeyEncrypted = (...args) => getSshAuthHelper().isKeyEncrypted(...args);
+const findDefaultPrivateKey = (...args) => getSshAuthHelper().findDefaultPrivateKey(...args);
+const findAllDefaultPrivateKeys = (...args) => getSshAuthHelper().findAllDefaultPrivateKeys(...args);
+const findAllDefaultPrivateKeysFromHelper = (...args) => getSshAuthHelper().findAllDefaultPrivateKeys(...args);
+const getAvailableSystemAgentSocket = (...args) => getSshAuthHelper().getAvailableAgentSocket(...args);
+const resolveWindowsAgentSocket = (...args) => getSshAuthHelper().resolveWindowsAgentSocket(...args);
+const getAvailableForwardingAgentSocket = (...args) => getSshAuthHelper().getAvailableForwardingAgentSocket(...args);
+const prepareSystemSshAgentForAuth = (...args) => getSshAuthHelper().prepareSystemSshAgentForAuth(...args);
+const readFileNoFollow = (...args) => getSshAuthHelper().readFileNoFollow(...args);
+const expandIdentityFilePath = (...args) => getSshAuthHelper().expandIdentityFilePath(...args);
+const isAutoFillablePasswordChallenge = (...args) => getSshAuthHelper().isAutoFillablePasswordChallenge(...args);
+const preparePrivateKeyForAuth = (...args) => getSshAuthHelper().preparePrivateKeyForAuth(...args);
+const loadIdentityFileForAuth = (...args) => getSshAuthHelper().loadIdentityFileForAuth(...args);
+const loadFirstIdentityFileForAuth = (...args) => getSshAuthHelper().loadFirstIdentityFileForAuth(...args);
+const hasUserConfiguredKey = (...args) => getSshAuthHelper().hasUserConfiguredKey(...args);
+const isPasswordProvided = (...args) => getSshAuthHelper().isPasswordProvided(...args);
+const looksLikeSkOpenSshMaterial = (...args) => getSshAuthHelper().looksLikeSkOpenSshMaterial(...args);
+const identityFilesLookLikeSk = (...args) => getSshAuthHelper().identityFilesLookLikeSk(...args);
+const isPassphraseCancelledError = (...args) => getSshAuthHelper().isPassphraseCancelledError(...args);
+
 const sessionLogStreamManager = require("./sessionLogStreamManager.cjs");
-const { trackSessionIdlePrompt, looksLikeIdleAutoLogout } = require("./ai/shellUtils.cjs");
-const { createZmodemSentry, waitForWritableDrain } = require("./zmodemHelper.cjs");
+let _shellUtilsMod = null;
+function getShellUtils() {
+  if (!_shellUtilsMod) _shellUtilsMod = require("./ai/shellUtils.cjs");
+  return _shellUtilsMod;
+}
+const trackSessionIdlePrompt = (...args) => getShellUtils().trackSessionIdlePrompt(...args);
+const looksLikeIdleAutoLogout = (...args) => getShellUtils().looksLikeIdleAutoLogout(...args);
+let _zmodemHelperMod = null;
+function getZmodemHelper() {
+  if (!_zmodemHelperMod) _zmodemHelperMod = require("./zmodemHelper.cjs");
+  return _zmodemHelperMod;
+}
+const createZmodemSentry = (...args) => getZmodemHelper().createZmodemSentry(...args);
+const waitForWritableDrain = (...args) => getZmodemHelper().waitForWritableDrain(...args);
 const tempDirBridge = require("./tempDirBridge.cjs");
 const {
   buildAlgorithms,
   _resetAlgorithmSupportCacheForTests,
 } = require("./sshAlgorithms.cjs");
 const { enableSshNoDelay, enableTcpNoDelay } = require("./tcpNoDelay.cjs");
-const { createTcpConnectLatencyProbe } = require("./tcpConnectLatency.cjs");
+const { createSshPingLatencyProbe } = require("./sshBridge/sshPingLatency.cjs");
+const {
+  formatChainHopAddress,
+  resolveChainHopAddress,
+} = require("./sshBridge/chainProgress.cjs");
 const {
   configureTerminalSessionDataEmitter,
 } = require("./emitTerminalSessionData.cjs");
-
-// Default SSH key names in priority order (preferred keys tried first)
-const PREFERRED_KEY_NAMES = ["id_ed25519", "id_ecdsa", "id_rsa"];
-// Match any private key file: id_* but not *.pub
-const SSH_KEY_PATTERN = /^id_[\w-]+$/;
-const {
-  createStartSessionApi,
-  resolveSshConnectionTimeouts,
-} = require("./sshBridge/startSession.cjs");
+let _startSessionMod = null;
+function getStartSessionMod() {
+  if (!_startSessionMod) _startSessionMod = require("./sshBridge/startSession.cjs");
+  return _startSessionMod;
+}
+const cancelTestConnection = (...args) => getStartSessionMod().cancelTestConnection(...args);
+const resolveSshConnectionTimeouts = (...args) => getStartSessionMod().resolveSshConnectionTimeouts(...args);
 const { ensureMacLocalNetworkAccess, attachMacLocalNetworkProbeResult } = require("./macLocalNetworkAccess.cjs");
 
 function quoteShellArg(value) {
@@ -81,210 +126,51 @@ function hasUsableProxy(proxy) {
 }
 
 /**
- * Quick check if file content looks like an SSH private key.
- * Rejects non-key files that happen to match the id_* filename pattern.
+ * 按连接时的选择顺序探测 Windows SSH 代理。
+ * @returns {Promise<{ running: boolean, startupType: string | null, error: string | null, errorCode?: string | null, socketPath?: string | null, identityCount?: number | null }>}
  */
-function looksLikePrivateKey(content) {
-  if (!content || typeof content !== "string") return false;
-  const trimmed = content.trimStart();
-  return trimmed.startsWith("-----BEGIN") ||
-    trimmed.startsWith("openssh-key-v1") ||
-    trimmed.startsWith("PuTTY-User-Key-File");
-}
-
-/**
- * Check if an SSH private key is encrypted (requires passphrase)
- * @param {string} keyContent - The content of the private key file
- * @returns {boolean} - True if the key is encrypted
- */
-function isKeyEncrypted(keyContent) {
-  // Check for PuTTY PPK encrypted format
-  const ppkEncMatch = keyContent.match(/^Encryption:\s*(.+)$/m);
-  if (ppkEncMatch && ppkEncMatch[1].trim() !== "none") {
-    return true;
+async function checkWindowsSshAgent(identityAgent, context = {}) {
+  const platform = context?.platform || process.platform;
+  if (platform !== "win32") {
+    return { running: true, startupType: null, error: null };
   }
-
-  // Check for PKCS#8 encrypted format (-----BEGIN ENCRYPTED PRIVATE KEY-----)
-  if (keyContent.includes("-----BEGIN ENCRYPTED PRIVATE KEY-----")) {
-    return true;
-  }
-
-  // Check for legacy PEM format encryption (e.g., RSA PRIVATE KEY with encryption)
-  if (keyContent.includes("Proc-Type:") && keyContent.includes("ENCRYPTED")) {
-    return true;
-  }
-
-  // Check for OpenSSH format keys
-  if (keyContent.includes("-----BEGIN OPENSSH PRIVATE KEY-----")) {
-    try {
-      // Extract the base64 content between the markers
-      const base64Match = keyContent.match(
-        /-----BEGIN OPENSSH PRIVATE KEY-----\s*([\s\S]*?)\s*-----END OPENSSH PRIVATE KEY-----/
-      );
-      if (base64Match) {
-        const base64Content = base64Match[1].replace(/\s/g, "");
-        const keyBuffer = Buffer.from(base64Content, "base64");
-
-        // OpenSSH key format: "openssh-key-v1\0" followed by cipher name
-        // If ciphername is "none", the key is not encrypted
-        const authMagic = "openssh-key-v1\0";
-        if (keyBuffer.toString("ascii", 0, authMagic.length) === authMagic) {
-          // After magic, read ciphername (length-prefixed string)
-          let offset = authMagic.length;
-          const cipherNameLen = keyBuffer.readUInt32BE(offset);
-          offset += 4;
-          const cipherName = keyBuffer.toString("ascii", offset, offset + cipherNameLen);
-          return cipherName !== "none";
-        }
-      }
-    } catch {
-      // If parsing fails, assume it might be encrypted to be safe
-      return true;
-    }
-  }
-
-  return false;
-}
-
-/**
- * Find default SSH private key from user's ~/.ssh directory
- * Skips encrypted keys that require a passphrase to allow password/keyboard-interactive auth
- * @returns {Promise<{ privateKey: string, keyPath: string, keyName: string } | null>}
- */
-async function findDefaultPrivateKey() {
-  const sshDir = path.join(os.homedir(), ".ssh");
-  // Scan ~/.ssh/ for all files matching id_* (same as Tabby/OpenSSH),
-  // with preferred key types tried first
-  let allNames = [];
-  try {
-    const entries = await fs.promises.readdir(sshDir);
-    allNames = entries.filter(f => SSH_KEY_PATTERN.test(f));
-  } catch {
-    return null;
-  }
-  // Sort: preferred keys first (in order), then rest alphabetically
-  const preferred = PREFERRED_KEY_NAMES.filter(n => allNames.includes(n));
-  const rest = allNames.filter(n => !PREFERRED_KEY_NAMES.includes(n)).sort();
-  const sorted = [...preferred, ...rest];
-  log("Searching for default SSH keys", { sshDir, found: sorted });
-
-  for (const name of sorted) {
-    const keyPath = path.join(sshDir, name);
-    try {
-      const privateKey = await readFileNoFollow(keyPath);
-      if (!privateKey) continue;
-      if (!looksLikePrivateKey(privateKey)) {
-        log("Skipping non-key file", { keyPath, keyName: name });
-        continue;
-      }
-      const encrypted = isKeyEncrypted(privateKey);
-      log("Key file read", { keyPath, keyName: name, encrypted, keyLength: privateKey.length });
-      if (encrypted) {
-        log("Skipping encrypted default key", { keyPath, keyName: name });
-        continue;
-      }
-      log("Found default key", { keyPath, keyName: name });
-      return { privateKey, keyPath, keyName: name };
-    } catch (e) {
-      log("Failed to read default key", { keyPath, error: e.message });
-      continue;
-    }
-  }
-  log("No suitable default SSH key found");
-  return null;
-}
-
-/**
- * Find ALL default SSH private keys from user's ~/.ssh directory
- * Returns all non-encrypted keys for fallback authentication
- * @returns {Promise<Array<{ privateKey: string, keyPath: string, keyName: string }>>}
- */
-async function findAllDefaultPrivateKeys() {
-  const sshDir = path.join(os.homedir(), ".ssh");
-  let allNames = [];
-  try {
-    const entries = await fs.promises.readdir(sshDir);
-    allNames = entries.filter(f => SSH_KEY_PATTERN.test(f));
-  } catch {
-    return [];
-  }
-  const preferred = PREFERRED_KEY_NAMES.filter(n => allNames.includes(n));
-  const rest = allNames.filter(n => !PREFERRED_KEY_NAMES.includes(n)).sort();
-  const sorted = [...preferred, ...rest];
-  log("Searching for ALL default SSH keys", { sshDir, found: sorted });
-
-  const promises = sorted.map(async (name) => {
-    const keyPath = path.join(sshDir, name);
-    try {
-      const privateKey = await readFileNoFollow(keyPath);
-      if (!privateKey) return null;
-      if (!looksLikePrivateKey(privateKey)) {
-        log("Skipping non-key file", { keyPath, keyName: name });
-        return null;
-      }
-      const encrypted = isKeyEncrypted(privateKey);
-      if (!encrypted) {
-        log("Found default key for fallback", { keyPath, keyName: name });
-        return { privateKey, keyPath, keyName: name };
-      } else {
-        log("Skipping encrypted key", { keyPath, keyName: name });
-        return null;
-      }
-    } catch (e) {
-      log("Failed to read key", { keyPath, error: e.message });
-      return null;
-    }
+  const { status } = await resolveWindowsAgentSocket(identityAgent, {
+    ...context,
+    platform: "win32",
   });
-
-  const results = await Promise.all(promises);
-  const keys = results.filter(Boolean);
-  log("Found default SSH keys", { count: keys.length, keyNames: keys.map(k => k.keyName) });
-  return keys;
+  return {
+    running: status.running,
+    startupType: status.startupType,
+    error: status.error,
+    errorCode: status.errorCode,
+    socketPath: status.socketPath,
+    identityCount: status.identityCount,
+  };
 }
 
-const WIN_SSH_AGENT_PIPE = "\\\\.\\pipe\\openssh-ssh-agent";
-
-/**
- * Check if an SSH agent is available on Windows by connecting to the
- * well-known named pipe. fs.statSync is unreliable for named pipes (returns
- * EBUSY even when usable), so we use net.connect() as the authoritative check.
- * @returns {Promise<{ running: boolean, startupType: string | null, error: string | null }>}
- */
-function checkWindowsSshAgent() {
-  if (process.platform !== "win32") {
-    return Promise.resolve({ running: true, startupType: null, error: null });
+async function getAvailableAgentSocket(identityAgent, context = {}) {
+  const activeLogger = typeof context?.logger === "function" ? context.logger : log;
+  const platform = context?.platform || process.platform;
+  if (platform === "win32") {
+    const { socketPath } = await resolveWindowsAgentSocket(identityAgent, {
+      ...context,
+      platform: "win32",
+      logger: activeLogger,
+    });
+    return socketPath;
   }
-  const net = require("net");
-  return new Promise((resolve) => {
-    const socket = net.connect(WIN_SSH_AGENT_PIPE);
-    let settled = false;
-    const finish = (ok, error) => {
-      if (settled) return;
-      settled = true;
-      try { socket.destroy(); } catch {}
-      resolve({
-        running: ok,
-        startupType: ok ? "running" : "stopped",
-        error: ok ? null : (error || "SSH Agent pipe not connectable"),
-      });
-    };
-    socket.setTimeout(1000);
-    socket.once("connect", () => finish(true, null));
-    socket.once("timeout", () => finish(false, "SSH Agent pipe connect timeout"));
-    socket.once("error", (err) => finish(false, err.message));
+
+  const socketPath = await getAvailableSystemAgentSocket(identityAgent, context);
+  activeLogger("SSH Agent check", {
+    platform,
+    identityAgent: identityAgent || null,
+    available: Boolean(socketPath),
+    socketPath: socketPath || null,
   });
+  return socketPath;
 }
 
-async function getAvailableAgentSocket() {
-  if (process.platform === "win32") {
-    const agentStatus = await checkWindowsSshAgent();
-    log("Windows SSH Agent check", agentStatus);
-    return agentStatus.running ? WIN_SSH_AGENT_PIPE : null;
-  }
-
-  return getSshAgentSocket();
-}
-
+const SSH_DEBUG_LOG_PATH_ENV = "NETCATTY_SSH_DEBUG_LOG_PATH";
 const SSH_DEBUG_REDACTED_KEYS = new Set([
   "password",
   "passphrase",
@@ -293,7 +179,13 @@ const SSH_DEBUG_REDACTED_KEYS = new Set([
   "certificate",
 ]);
 let sshDebugLoggingEnabled = process.env.NETCATTY_SSH_DEBUG === "1";
-let sshDebugLogFilePath = tempDirBridge.getTempFilePath("netcatty-ssh.log");
+let sshDebugLogFilePathOverride =
+  typeof process.env[SSH_DEBUG_LOG_PATH_ENV] === "string"
+  && process.env[SSH_DEBUG_LOG_PATH_ENV].trim()
+    ? process.env[SSH_DEBUG_LOG_PATH_ENV].trim()
+    : null;
+let sshDebugLogFilePath = null;
+let sshDebugLogTempDirGeneration = -1;
 
 function sanitizeSshDebugValue(value, key = "") {
   if (SSH_DEBUG_REDACTED_KEYS.has(key)) return "[redacted]";
@@ -308,10 +200,20 @@ function sanitizeSshDebugValue(value, key = "") {
   return value;
 }
 
+function setSshDebugLogFilePath(logFilePath) {
+  if (typeof logFilePath === "string" && logFilePath.trim()) {
+    sshDebugLogFilePathOverride = logFilePath.trim();
+  } else if (logFilePath === null || logFilePath === "") {
+    sshDebugLogFilePathOverride = null;
+    sshDebugLogFilePath = null;
+    sshDebugLogTempDirGeneration = -1;
+  }
+}
+
 function setSshDebugLoggingEnabled(enabled, options = {}) {
   sshDebugLoggingEnabled = !!enabled;
-  if (typeof options.logFilePath === "string" && options.logFilePath.trim()) {
-    sshDebugLogFilePath = options.logFilePath;
+  if (Object.prototype.hasOwnProperty.call(options, "logFilePath")) {
+    setSshDebugLogFilePath(options.logFilePath);
   }
 }
 
@@ -320,6 +222,16 @@ function isSshDebugLoggingEnabled() {
 }
 
 function getSshDebugLogFilePath() {
+  if (sshDebugLogFilePathOverride) {
+    return sshDebugLogFilePathOverride;
+  }
+  if (!sshDebugLogFilePath || sshDebugLogTempDirGeneration !== tempDirBridge.getTempDirRebindGeneration()) {
+    // 同一路径被系统清理再创建时继续使用已传给 Worker 的日志文件名。
+    if (!sshDebugLogFilePath || path.dirname(sshDebugLogFilePath) !== tempDirBridge.getTempDir()) {
+      sshDebugLogFilePath = tempDirBridge.getTempFilePath("netcatty-ssh.log");
+    }
+    sshDebugLogTempDirGeneration = tempDirBridge.getTempDirRebindGeneration();
+  }
   return sshDebugLogFilePath;
 }
 
@@ -328,10 +240,21 @@ function appendSshDiagnosticLog(msg, data, options = {}) {
     ? !!options.enabled
     : isSshDebugLoggingEnabled();
   if (!enabled) return;
-  const safeData = data ? sanitizeSshDebugValue(data) : undefined;
-  const line = `[${new Date().toISOString()}] ${msg} ${safeData ? JSON.stringify(safeData) : ""}\n`;
-  try { fs.appendFileSync(sshDebugLogFilePath, line); } catch { }
-  console.log("[SSH]", msg, safeData ? JSON.stringify(safeData, null, 2) : "");
+  try {
+    const logPath = getSshDebugLogFilePath();
+    const detail = data ? JSON.stringify(sanitizeSshDebugValue(data)) : "";
+    const line = `[${new Date().toISOString()}] ${msg} ${detail}\n`;
+    try {
+      fs.appendFileSync(logPath, line);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      fs.mkdirSync(path.dirname(logPath), { recursive: true, mode: 0o700 });
+      fs.appendFileSync(logPath, line);
+    }
+    console.log("[SSH]", msg, detail);
+  } catch {
+    // 日志目录暂不可用或诊断数据无法序列化时，连接仍须继续。
+  }
 }
 
 const log = appendSshDiagnosticLog;
@@ -369,10 +292,11 @@ function logSshAlgorithms(label, algorithms, extra = {}, logger = log) {
 }
 
 async function getSshDebugLogInfo() {
+  const logPath = getSshDebugLogFilePath();
   let size = 0;
   let exists = false;
   try {
-    const stat = await fs.promises.stat(sshDebugLogFilePath);
+    const stat = await fs.promises.stat(logPath);
     exists = stat.isFile();
     size = stat.size;
   } catch {
@@ -380,7 +304,7 @@ async function getSshDebugLogInfo() {
   }
   return {
     enabled: isSshDebugLoggingEnabled(),
-    path: sshDebugLogFilePath,
+    path: logPath,
     exists,
     size,
   };
@@ -389,8 +313,9 @@ async function getSshDebugLogInfo() {
 async function openSshDebugLogDir() {
   if (!electronModule?.shell?.openPath) return { success: false, error: "shell unavailable" };
   try {
-    await fs.promises.mkdir(path.dirname(sshDebugLogFilePath), { recursive: true });
-    const error = await electronModule.shell.openPath(path.dirname(sshDebugLogFilePath));
+    const logPath = getSshDebugLogFilePath();
+    await fs.promises.mkdir(path.dirname(logPath), { recursive: true });
+    const error = await electronModule.shell.openPath(path.dirname(logPath));
     return error ? { success: false, error } : { success: true };
   } catch (err) {
     return { success: false, error: err?.message || String(err) };
@@ -415,7 +340,11 @@ const authMethodCache = createSshAuthMethodCache();
 const sessionEncodings = new Map();
 // Per-session stateful iconv decoders (keyed by sessionId, value: { stdout, stderr })
 const sessionDecoders = new Map();
-const iconv = require("iconv-lite");
+let _iconv = null;
+function getIconv() {
+  if (!_iconv) _iconv = require("iconv-lite");
+  return _iconv;
+}
 const { encodeTerminalInput, normalizeTerminalEncoding } = require("./terminalEncoding.cjs");
 
 function getSessionDecoder(sessionId, stream) {
@@ -426,15 +355,21 @@ function getSessionDecoder(sessionId, stream) {
   }
   if (!decoders[stream]) {
     const enc = sessionEncodings.get(sessionId) || "utf-8";
-    decoders[stream] = iconv.getDecoder(enc);
+    decoders[stream] = getIconv().getDecoder(enc);
   }
   return decoders[stream];
 }
 
 function resetSessionDecoders(sessionId) {
   const enc = sessionEncodings.get(sessionId) || "utf-8";
-  const decoders = { stdout: iconv.getDecoder(enc), stderr: iconv.getDecoder(enc) };
+  const decoders = { stdout: getIconv().getDecoder(enc), stderr: getIconv().getDecoder(enc) };
   sessionDecoders.set(sessionId, decoders);
+}
+
+function clearSessionEncodingState(sessionId) {
+  if (!sessionId) return;
+  sessionEncodings.delete(sessionId);
+  sessionDecoders.delete(sessionId);
 }
 
 function getAuthCacheKey(username, hostname, port) {
@@ -504,6 +439,10 @@ function init(deps) {
 }
 
 function openTerminalOutputSession(sessionId, webContents) {
+  require("./rendererSessionLifetime.cjs").trackRendererSessionLifetime(
+    sessions, sessionId, webContents,
+    (event, payload) => require("./terminalBridge.cjs").closeSession(event, payload),
+  );
   terminalOutputChannel?.openSession?.(sessionId, webContents);
 }
 
@@ -514,7 +453,7 @@ function closeTerminalOutputSession(sessionId) {
 /**
  * Connect through a chain of jump hosts
  */
-async function connectThroughChain(event, options, jumpHosts, targetHost, targetPort, sessionId) {
+async function connectThroughChain(event, options, jumpHosts, targetHost, targetPort, sessionId, onHostKeyAccepted) {
   const targetConnectionTimeouts = resolveSshConnectionTimeouts(options);
   const sender = event.sender;
   const connections = options?._connectionsRef || [];
@@ -524,7 +463,8 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
 
   const sendProgress = (hop, total, label, status, error) => {
     if (!sender.isDestroyed()) {
-      sender.send("netcatty:chain:progress", { sessionId, hop, total, label, status, error });
+      const address = resolveChainHopAddress(jumpHosts, targetHost, targetPort, hop);
+      sender.send("netcatty:chain:progress", { sessionId, hop, total, label, status, error, address });
     }
   };
 
@@ -536,10 +476,11 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
       const jump = jumpHosts[i];
       const isFirst = i === 0;
       const isLast = i === jumpHosts.length - 1;
-      const hopLabel = jump.label || (jump.hostname.includes(':') && !jump.hostname.startsWith('[') ? `[${jump.hostname}]:${jump.port || 22}` : `${jump.hostname}:${jump.port || 22}`);
+      const hopLabel = jump.label || formatChainHopAddress(jump.hostname, jump.port);
 
       sendProgress(i + 1, totalHops + 1, hopLabel, 'connecting');
 
+      const SSHClient = getSsh2().Client;
       const conn = new SSHClient();
       if (options?._tunnelRef) {
         options._tunnelRef.pendingConn = conn;
@@ -602,6 +543,7 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
         knownHosts: options.knownHosts,
         verifyHostKeys: jump.verifyHostKeys ?? options.verifyHostKeys,
         bootEpoch: options.bootEpoch,
+        onAccepted: onHostKeyAccepted,
       });
       attachSshDebugLogger(connOpts, sshDiagnosticLogger);
       logSshAlgorithms("Jump host", connOpts.algorithms, {
@@ -616,9 +558,39 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
       const hasCertificate =
         typeof jump.certificate === "string" && jump.certificate.trim().length > 0;
 
-      const systemAuthAgent = hasCertificate
+      let isJumpFidoSk = looksLikeSkOpenSshMaterial(jump.privateKey)
+        || (Array.isArray(jump.agentPublicKeys)
+          && jump.agentPublicKeys.some((key) => looksLikeSkOpenSshMaterial(key)))
+        || jump.useFidoAgent === true;
+      if (!isJumpFidoSk && jump.authMethod !== "password"
+        && Array.isArray(jump.identityFilePaths)
+        && jump.identityFilePaths.length > 0) {
+        try {
+          isJumpFidoSk = await identityFilesLookLikeSk(jump.identityFilePaths);
+        } catch {
+          // ignore
+        }
+      }
+      const forceJumpFidoAgent = isJumpFidoSk && jump.authMethod !== "password";
+
+      // FIDO SK + certificate still needs the agent for hardware signing.
+      const systemAuthAgent = (hasCertificate && !forceJumpFidoAgent)
         ? null
-        : await prepareSystemSshAgentForAuth(jump, `[Chain] Hop ${i + 1}:`);
+        : await prepareSystemSshAgentForAuth({
+          ...jump,
+          useSshAgent: forceJumpFidoAgent ? true : jump.useSshAgent,
+          useFidoAgent: forceJumpFidoAgent || jump.useFidoAgent === true,
+          loadIdentityFilesIntoAgent: forceJumpFidoAgent || jump.loadIdentityFilesIntoAgent,
+          addKeysToAgent: jump.addKeysToAgent || (forceJumpFidoAgent ? "yes" : jump.addKeysToAgent),
+          logger: sshDiagnosticLogger,
+          resolveWebContents: () => {
+            try {
+              return sender && !sender.isDestroyed?.() ? sender : null;
+            } catch {
+              return null;
+            }
+          },
+        }, `[Chain] Hop ${i + 1}:`);
 
       const identityFile = !jump.privateKey && !systemAuthAgent
         ? await loadFirstIdentityFileForAuth({
@@ -647,7 +619,9 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
           },
         })
         : null;
-      const inlineKey = jump.privateKey && !systemAuthAgent
+      const inlineKey = jump.privateKey
+        && !systemAuthAgent
+        && !looksLikeSkOpenSshMaterial(jump.privateKey)
         ? await preparePrivateKeyForAuth({
           sender,
           privateKey: jump.privateKey,
@@ -673,8 +647,10 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
       let authAgent = null;
       if (systemAuthAgent) {
         connOpts.agent = systemAuthAgent;
+        require("./attachFidoAgentRelease.cjs").attachFidoAgentRelease(conn, systemAuthAgent);
       }
-      if (hasCertificate) {
+      if (hasCertificate && !forceJumpFidoAgent) {
+        const NetcattyAgent = getNetcattyAgentCtor();
         authAgent = new NetcattyAgent({
           mode: "certificate",
           webContents: event.sender,
@@ -686,7 +662,7 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
           },
         });
         connOpts.agent = authAgent;
-      } else if (effectivePrivateKey) {
+      } else if (effectivePrivateKey && !forceJumpFidoAgent) {
         connOpts.privateKey = effectivePrivateKey;
         if (effectivePassphrase) {
           connOpts.passphrase = effectivePassphrase;
@@ -715,6 +691,7 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
             // key so buildAuthHandler won't try it and stall auth.
             delete connOpts.privateKey;
             if (result?.cancelled) {
+              const { PassphraseCancelledError } = getSshAuthHelper();
               throw new PassphraseCancelledError(hopLabel);
             }
           }
@@ -734,7 +711,12 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
         ? null
         : jump.useSshAgent === true
           ? undefined
-          : await getAvailableAgentSocket();
+          : await getAvailableAgentSocket(jump.identityAgent, {
+              hostname: jump.hostname,
+              port: jump.port,
+              username: jump.username,
+              logger: sshDiagnosticLogger,
+            });
       const authConfig = buildAuthHandler({
         authMethod: jump.authMethod,
         requiresMfa: !!jump.requiresMfa,
@@ -812,7 +794,12 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
           }
           resolve();
         });
-        conn.once('error', (err) => {
+        conn.on('error', (err) => {
+          // ssh2 continues to the next auth method after agent errors.
+          if (err.level === 'agent') {
+            console.log(`[Chain] Hop ${i + 1} non-fatal agent auth error (will try next method):`, err.message);
+            return;
+          }
           if (settled) return;
           settled = true;
           clearAuthReadyTimer();
@@ -855,13 +842,16 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
           hostId: jump.hostId,
           hostname: hopLabel,
           password: jump.password,
+          totp: jump.totp,
           logPrefix: `[Chain] Hop ${i + 1}/${totalHops}`,
           scope: keyboardInteractiveScope,
+          allowSavePassword: options._monitorMode !== true,
           bootEpoch: options.bootEpoch,
           getAuthBanner: () => authBanner,
           shouldSkipAutoFill: () => shouldSkipKiPasswordAutoFill(hopAuthPhase),
-          onAutoFill: () => sendProgress(
-            i + 1, totalHops + 1, hopLabel, 'auth-attempt', 'using saved password',
+          onAutoFill: (kind) => sendProgress(
+            i + 1, totalHops + 1, hopLabel, 'auth-attempt',
+            kind === 'totp' ? 'using authenticator code' : 'using saved password',
           ),
           onPromptShown: () => sendProgress(
             i + 1, totalHops + 1, hopLabel, 'auth-attempt', 'waiting for user input...',
@@ -935,6 +925,10 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
             return;
           }
           console.log(`[Chain] Hop ${i + 1}/${totalHops}: forwardOut from ${hopLabel} to ${nextHost}:${nextPort} SUCCESS`);
+          // This channel carries the next SSH transport. On target EOF, finish
+          // the writable half so ssh2 completes the close handshake and reports
+          // the disconnect to the terminal, as it does for a direct TCP socket.
+          stream.allowHalfOpen = false;
           resolve(stream);
         });
       });
@@ -962,45 +956,64 @@ async function connectThroughChain(event, options, jumpHosts, targetHost, target
 /**
  * Start an SSH session
  */
-const startSessionApi = createStartSessionApi({
-  get sessions() { return sessions; },
-  get electronModule() { return electronModule; },
-  SSHClient, sshUtils, NetcattyAgent, keyboardInteractiveHandler, passphraseHandler, hostKeyVerifier,
-  quoteShellArg,
-  fs, path, os, net, crypto, Buffer, process, console, setTimeout, clearTimeout,
-  createProxySocket, attachX11Forwarding, createPtyOutputBuffer, sessionLogStreamManager,
-  trackSessionIdlePrompt, looksLikeIdleAutoLogout, createZmodemSentry, waitForWritableDrain, enableSshNoDelay, enableTcpNoDelay,
-  iconv, getSessionDecoder, resetSessionDecoders, sessionEncodings, sessionDecoders, encodeTerminalInput,
-  normalizeTerminalEncoding,
-  connectThroughChain, getAvailableAgentSocket, getAvailableForwardingAgentSocket, getCachedAuthMethod, setCachedAuthMethod, clearCachedAuthMethod,
-  attachSshDebugLogger, logSshAlgorithms, safeSend, zmodemOverwritePending,
-  shouldLogSshDebugMessage, log, createSshDiagnosticLogger,
-  buildAlgorithms, randomUUID, findDefaultPrivateKey, findAllDefaultPrivateKeys,
-  openTerminalOutputSession, closeTerminalOutputSession,
-  get selectZmodemUploadFiles() { return selectZmodemUploadFiles; },
-  get selectZmodemDownloadDirectory() { return selectZmodemDownloadDirectory; },
-  preparePrivateKeyForAuth, loadFirstIdentityFileForAuth, prepareSystemSshAgentForAuth, hasUserConfiguredKey, isPasswordProvided, createKeyboardInteractiveHandler, createOrderedStringAuthHandler, createAuthPhase, markAuthPhasePartialSuccess, canRepeatKeyboardInteractive, shouldSkipKiPasswordAutoFill,
-  createConnectionRef, acquireConnectionRef, releaseConnectionRef, transferConnectionRef,
-  consumePendingShellReconnectRisk, markEndpointNoIdlePark,
-  findReusableSession, findTransportByEndpoint, resolveTransportForReuse, discardAllTransports,
-  beginTransportDial, waitForTransportDial, completeTransportDial, failTransportDial,
-  buildConnectionReuseEndpoint,
-  resolveConnectionKeepalivePolicy,
-  normalizeEndpoint,
-  get probeReceiveConflicts() { return probeReceiveConflicts; },
-  get removeRemoteFiles() { return removeRemoteFiles; },
-  get restoreRemoteModes() { return restoreRemoteModes; },
-});
-const { startSSHSession } = startSessionApi;
-const { createExecCommandApi } = require("./sshBridge/execCommand.cjs");
-const execCommandApi = createExecCommandApi({
-  SSHClient, NetcattyAgent, randomUUID, console, setTimeout, clearTimeout, Error,
-  findAllDefaultPrivateKeysFromHelper, preparePrivateKeyForAuth, loadIdentityFileForAuth,
-  prepareSystemSshAgentForAuth, getAvailableAgentSocket,
-  isPassphraseCancelledError, buildAlgorithms, buildAuthHandler, applyAuthToConnOpts,
-  createKeyboardInteractiveHandler, shouldSkipKiPasswordAutoFill, resolveSshConnectionTimeouts,
-});
-const { execCommand } = execCommandApi;
+let _startSessionApi = null;
+function getStartSessionApi() {
+  if (!_startSessionApi) {
+    _startSessionApi = getStartSessionMod().createStartSessionApi({
+      get sessions() { return sessions; },
+      get electronModule() { return electronModule; },
+      get SSHClient() { return getSsh2().Client; },
+      get sshUtils() { return getSsh2().utils; },
+      get NetcattyAgent() { return getNetcattyAgentCtor(); },
+      get iconv() { return getIconv(); },
+      keyboardInteractiveHandler, passphraseHandler, hostKeyVerifier,
+      quoteShellArg,
+      fs, path, os, net, crypto, Buffer, process, console, setTimeout, clearTimeout,
+      createProxySocket, attachX11Forwarding, createPtyOutputBuffer, sessionLogStreamManager,
+      trackSessionIdlePrompt, looksLikeIdleAutoLogout, createZmodemSentry, waitForWritableDrain, enableSshNoDelay, enableTcpNoDelay,
+      getSessionDecoder, resetSessionDecoders, sessionEncodings, sessionDecoders, encodeTerminalInput,
+      normalizeTerminalEncoding,
+      connectThroughChain, getAvailableAgentSocket, getAvailableForwardingAgentSocket, getCachedAuthMethod, setCachedAuthMethod, clearCachedAuthMethod,
+      attachSshDebugLogger, logSshAlgorithms, safeSend, zmodemOverwritePending,
+      shouldLogSshDebugMessage, log, createSshDiagnosticLogger,
+      buildAlgorithms, randomUUID, findDefaultPrivateKey, findAllDefaultPrivateKeys,
+      openTerminalOutputSession, closeTerminalOutputSession,
+      get selectZmodemUploadFiles() { return selectZmodemUploadFiles; },
+      get selectZmodemDownloadDirectory() { return selectZmodemDownloadDirectory; },
+      preparePrivateKeyForAuth, loadFirstIdentityFileForAuth, prepareSystemSshAgentForAuth, hasUserConfiguredKey, isPasswordProvided, createKeyboardInteractiveHandler, createOrderedStringAuthHandler, createAuthPhase, markAuthPhasePartialSuccess, canRepeatKeyboardInteractive, shouldSkipKiPasswordAutoFill,
+      createConnectionRef, acquireConnectionRef, releaseConnectionRef, transferConnectionRef,
+      consumePendingShellReconnectRisk, markEndpointNoIdlePark,
+      findReusableSession, findTransportByEndpoint, resolveTransportForReuse, discardAllTransports,
+      beginTransportDial, waitForTransportDial, completeTransportDial, failTransportDial,
+      buildConnectionReuseEndpoint,
+      resolveConnectionKeepalivePolicy,
+      normalizeEndpoint,
+      get probeReceiveConflicts() { return probeReceiveConflicts; },
+      get removeRemoteFiles() { return removeRemoteFiles; },
+      get restoreRemoteModes() { return restoreRemoteModes; },
+    });
+  }
+  return _startSessionApi;
+}
+const startSSHSession = (...args) => getStartSessionApi().startSSHSession(...args);
+
+let _execCommandApi = null;
+function getExecCommandApi() {
+  if (!_execCommandApi) {
+    const { createExecCommandApi } = require("./sshBridge/execCommand.cjs");
+    _execCommandApi = createExecCommandApi({
+      get SSHClient() { return getSsh2().Client; },
+      get NetcattyAgent() { return getNetcattyAgentCtor(); },
+      randomUUID, console, setTimeout, clearTimeout, Error,
+      findAllDefaultPrivateKeysFromHelper, preparePrivateKeyForAuth, loadIdentityFileForAuth,
+      prepareSystemSshAgentForAuth, getAvailableAgentSocket,
+      isPassphraseCancelledError, buildAlgorithms, buildAuthHandler, applyAuthToConnOpts,
+      createKeyboardInteractiveHandler, shouldSkipKiPasswordAutoFill, resolveSshConnectionTimeouts,
+    });
+  }
+  return _execCommandApi;
+}
+const execCommand = (...args) => getExecCommandApi().execCommand(...args);
 
 /**
  * Generate SSH key pair
@@ -1009,6 +1022,25 @@ async function generateKeyPair(event, options) {
   const { type, bits, comment } = options;
 
   try {
+    // FIDO2 / security-key types require OpenSSH + libfido2 hardware interaction.
+    // Generate via ssh-keygen so the key handle is created on the token.
+    if (type === "ED25519-SK" || type === "ECDSA-SK") {
+      const { generateFidoSshKeyPair } = require("./fidoSshKeygen.cjs");
+      return await generateFidoSshKeyPair({
+        type,
+        comment: comment || "netcatty-fido-key",
+        resident: options?.resident === true,
+        verifyRequired: options?.verifyRequired === true,
+        resolveWebContents: () => {
+          try {
+            return event?.sender && !event.sender.isDestroyed?.() ? event.sender : null;
+          } catch {
+            return null;
+          }
+        },
+      });
+    }
+
     let keyType;
     let keyBits = bits;
 
@@ -1028,7 +1060,7 @@ async function generateKeyPair(event, options) {
         break;
     }
 
-    const result = sshUtils.generateKeyPairSync(keyType, {
+    const result = getSsh2().utils.generateKeyPairSync(keyType, {
       bits: keyBits,
       comment: comment || 'netcatty-generated-key',
     });
@@ -1362,6 +1394,31 @@ async function startSSHSessionWrapper(event, options) {
 }
 
 /**
+ * Headless "test connection" for the host editor. Establishes a fresh SSH
+ * connection through the same dial/auth/host-key/jump-host/proxy machinery as
+ * a terminal session (`startSSHSession`), reports success the moment
+ * authentication completes, and tears down without ever opening a shell.
+ * Connection reuse and retry wrappers are deliberately skipped so a test is
+ * always an honest fresh dial. The renderer consumes `netcatty:test:result`
+ * plus the shared `netcatty:chain:progress` / host-key / keyboard-interactive
+ * channels.
+ */
+async function testConnection(event, options) {
+  const payload = options && typeof options === "object" ? options : {};
+  const sessionId = payload.sessionId || require("node:crypto").randomUUID();
+  // Same macOS Local Network preflight as terminal starts (#2663 / #2673):
+  // trigger the TCC prompt from the main process and carry the resolved
+  // first-hop address so private-LAN / split-DNS failures get annotated.
+  const probeResult = await ensureMacLocalNetworkAccess(payload);
+  return startSSHSession(event, {
+    ...attachMacLocalNetworkProbeResult(payload, probeResult),
+    sessionId,
+    testMode: true,
+    reuseTransport: false,
+  });
+}
+
+/**
  * Get current working directory from an active SSH session
  * This sends 'pwd' to the existing shell stream and captures the output
  * using unique markers to identify the command output boundaries
@@ -1386,39 +1443,68 @@ const { isHostKeyTrustedBySystem } = createSystemKnownHostsApi({
   fs, path, os, crypto, log,
 });
 
-const { createMoshStatsConnectionApi } = require("./sshBridge/moshStatsConnection.cjs");
-const { ensureMoshStatsConnection, ensureEtStatsConnection } = createMoshStatsConnectionApi({
-  get sessions() { return sessions; },
-  SSHClient, sshUtils, NetcattyAgent, buildAlgorithms, getSshAgentSocket, prepareSystemSshAgentForAuth,
-  readFileNoFollow, expandIdentityFilePath, isAutoFillablePasswordChallenge,
-  hostKeyVerifier, isHostKeyTrustedBySystem, log,
-});
+let _moshStatsApi = null;
+function getMoshStatsApi() {
+  if (!_moshStatsApi) {
+    const { createMoshStatsConnectionApi } = require("./sshBridge/moshStatsConnection.cjs");
+    _moshStatsApi = createMoshStatsConnectionApi({
+      get sessions() { return sessions; },
+      get SSHClient() { return getSsh2().Client; },
+      get sshUtils() { return getSsh2().utils; },
+      get NetcattyAgent() { return getNetcattyAgentCtor(); },
+      buildAlgorithms, getAvailableAgentSocket, prepareSystemSshAgentForAuth,
+      readFileNoFollow, expandIdentityFilePath, isAutoFillablePasswordChallenge,
+      hostKeyVerifier, isHostKeyTrustedBySystem, log,
+    });
+  }
+  return _moshStatsApi;
+}
+const ensureMoshStatsConnection = (...args) => getMoshStatsApi().ensureMoshStatsConnection(...args);
+const ensureEtStatsConnection = (...args) => getMoshStatsApi().ensureEtStatsConnection(...args);
 
-const { createSessionOpsApi } = require("./sshBridge/sessionOps.cjs");
-const measureTcpConnectLatency = createTcpConnectLatencyProbe({ net });
-const sessionOpsApi = createSessionOpsApi({
-  get sessions() { return sessions; },
-  get electronModule() { return electronModule; },
-  fs, path, os, exec, randomUUID, iconv, Buffer, process, console, setTimeout, clearTimeout,
-  getSessionDecoder, resetSessionDecoders, sessionEncodings, normalizeTerminalEncoding,
-  safeSend,
-  quoteShellArg, log, ensureMoshStatsConnection, ensureEtStatsConnection,
-  measureTcpConnectLatency,
-  execOnEtSession: (...args) => require("./terminalBridge.cjs").execOnEtSession(...args),
-  getServerStats: undefined,
+const measureSshPingLatency = createSshPingLatencyProbe();
+let _sessionOpsApi = null;
+function getSessionOpsApi() {
+  if (!_sessionOpsApi) {
+    const { createSessionOpsApi } = require("./sshBridge/sessionOps.cjs");
+    _sessionOpsApi = createSessionOpsApi({
+      get sessions() { return sessions; },
+      get electronModule() { return electronModule; },
+      get iconv() { return getIconv(); },
+      fs, path, os, exec, randomUUID, Buffer, process, console, setTimeout, clearTimeout,
+      getSessionDecoder, resetSessionDecoders, sessionEncodings, normalizeTerminalEncoding,
+      safeSend,
+      quoteShellArg, log, ensureMoshStatsConnection, ensureEtStatsConnection,
+      measureSshPingLatency,
+      execOnEtSession: (...args) => require("./terminalBridge.cjs").execOnEtSession(...args),
+      getServerStats: undefined,
+    });
+  }
+  return _sessionOpsApi;
+}
+const getStatsForContext = (...args) => getSessionOpsApi().getStatsForContext(...args);
+const getSessionRemoteInfo = (...args) => getSessionOpsApi().getSessionRemoteInfo(...args);
+const getSessionDistroInfo = (...args) => getSessionOpsApi().getSessionDistroInfo(...args);
+const readRemoteHistory = (...args) => getSessionOpsApi().readRemoteHistory(...args);
+const getSessionPwd = (...args) => getSessionOpsApi().getSessionPwd(...args);
+const probeReceiveConflicts = (...args) => getSessionOpsApi().probeReceiveConflicts(...args);
+const removeRemoteFiles = (...args) => getSessionOpsApi().removeRemoteFiles(...args);
+const restoreRemoteModes = (...args) => getSessionOpsApi().restoreRemoteModes(...args);
+const listSessionDir = (...args) => getSessionOpsApi().listSessionDir(...args);
+const getServerStats = (...args) => getSessionOpsApi().getServerStats(...args);
+const setSessionEncoding = (...args) => getSessionOpsApi().setSessionEncoding(...args);
+
+const { createMonitorService } = require("./monitorBridge.cjs");
+const monitorService = createMonitorService({ startConnection: startSSHSession, cancelConnection: cancelTestConnection, getStats: getStatsForContext,
+  prepareOptions: (options) => require("./sshBridge/startSession.cjs").prepareAgentForwardingOptions(options, getAvailableForwardingAgentSocket),
 });
-const {
-  getSessionRemoteInfo,
-  getSessionDistroInfo,
-  readRemoteHistory,
-  getSessionPwd,
-  probeReceiveConflicts,
-  removeRemoteFiles,
-  restoreRemoteModes,
-  listSessionDir,
-  getServerStats,
-  setSessionEncoding,
-} = sessionOpsApi;
+const monitorHandlers = {
+  "netcatty:monitor:update": (event, payload) => monitorService.reconcile(event, payload),
+  "netcatty:monitor:snapshot": (event, cursor) => monitorService.snapshot(event, cursor),
+  "netcatty:monitor:stop-all": () => monitorService.stopAll(),
+  "netcatty:monitor:owner-close": (_event, owner) => monitorService.removeOwner(owner),
+  "netcatty:monitor:retry": (event, hostId) => monitorService.retry(event, hostId),
+};
 
 /**
  * Register IPC handlers for SSH operations
@@ -1476,6 +1562,93 @@ function registerOwnedAuthResponseHandler(ipcMain, terminalWorkerManager, channe
 
 function registerHandlers(ipcMain, options = {}) {
   const terminalWorkerManager = options.terminalWorkerManager || null;
+  const ensureMacLanAccess = options.ensureMacLocalNetworkAccess || ensureMacLocalNetworkAccess;
+  const trackedMonitorOwners = new WeakSet();
+  const isWorkerRunning = () => (
+    terminalWorkerManager && typeof terminalWorkerManager.isRunning === "function"
+      ? terminalWorkerManager.isRunning()
+      : Boolean(terminalWorkerManager)
+  );
+  for (const [channel, handler] of Object.entries(monitorHandlers)) {
+    ipcMain.handle(channel, (event, payload) => {
+      const owner = event.sender.id;
+      if (typeof event.sender.once === "function" && !trackedMonitorOwners.has(event.sender)) {
+        trackedMonitorOwners.add(event.sender);
+        event.sender.once("destroyed", () => {
+          if (terminalWorkerManager) {
+            if (!isWorkerRunning()) return;
+            void terminalWorkerManager.request("netcatty:monitor:owner-close", owner, { webContentsId: owner }).catch(() => {});
+          } else monitorService.removeOwner(owner);
+        });
+      }
+      if (terminalWorkerManager) {
+        if (!isWorkerRunning()) {
+          if (channel === "netcatty:monitor:update" && (!Array.isArray(payload) || payload.length === 0)) {
+            return handler(event, payload);
+          }
+          if (
+            channel === "netcatty:monitor:snapshot"
+            || channel === "netcatty:monitor:stop-all"
+            || channel === "netcatty:monitor:retry"
+            || channel === "netcatty:monitor:owner-close"
+          ) {
+            return handler(event, payload);
+          }
+        }
+        if (channel === "netcatty:monitor:update" && Array.isArray(payload)) {
+          return (async () => {
+            // macOS TN3179: probe LAN access from the main process for all SSH and
+            // RDP/VNC probe targets before forwarding the demand to utilityProcess.
+            const uniqueTargets = new Map();
+            const collectTarget = (target) => {
+              if (!target || typeof target !== "object") return;
+              const firstHop = target.proxy?.host || target.proxy?.hostname
+                || target.jumpHosts?.[0]?.hostname
+                || target.hostname || target.host || "";
+              const key = String(firstHop).trim().toLowerCase();
+              if (key && !uniqueTargets.has(key)) {
+                uniqueTargets.set(key, target);
+              }
+            };
+            for (const panel of payload) {
+              if (!panel || !Array.isArray(panel.hosts)) continue;
+              for (const host of panel.hosts) {
+                if (host?.options) collectTarget(host.options);
+                if (host?.probe) collectTarget(host.probe);
+              }
+            }
+            if (uniqueTargets.size > 0) {
+              await Promise.allSettled(
+                [...uniqueTargets.values()].map((target) => ensureMacLanAccess(target)),
+              );
+            }
+            const workerPayload = payload.map((panel) => {
+              if (!panel || !Array.isArray(panel.hosts)) return panel;
+              return {
+                ...panel,
+                hosts: panel.hosts.map((host) => {
+                  if (!host || typeof host !== "object") return host;
+                  return {
+                    ...host,
+                    ...(host.options && typeof host.options === "object"
+                      ? { options: { ...host.options, _macLocalNetworkMainProbed: true } }
+                      : {}),
+                    ...(host.probe && typeof host.probe === "object"
+                      ? { probe: { ...host.probe, _macLocalNetworkMainProbed: true } }
+                      : {}),
+                  };
+                }),
+              };
+            });
+            return terminalWorkerManager.request(channel, workerPayload, { webContentsId: owner });
+          })();
+        }
+        return terminalWorkerManager.request(channel, payload, { webContentsId: owner });
+      }
+      return handler(event, payload);
+    });
+  }
+
   if (terminalWorkerManager) {
     [
       "netcatty:start",
@@ -1506,13 +1679,21 @@ function registerHandlers(ipcMain, options = {}) {
       "netcatty:host-key:respond",
       hostKeyVerifier,
     );
+    registerOwnedAuthResponseHandler(
+      ipcMain,
+      terminalWorkerManager,
+      "netcatty:fido-prompt:respond",
+      fidoPromptHandler,
+    );
     ipcMain.on("netcatty:zmodem:overwrite-response", (event, payload) => {
       terminalWorkerManager.send("netcatty:zmodem:overwrite-response", payload, {
         webContentsId: event?.sender?.id,
       });
     });
   } else {
-    ipcMain.handle("netcatty:start", startSSHSessionWrapper);
+    ipcMain.handle("netcatty:start", options.manageSessionLogRestart === true
+      ? sessionLogStreamManager.withSessionLogRestart(startSSHSessionWrapper)
+      : startSSHSessionWrapper);
     ipcMain.handle("netcatty:ssh:exec", execCommand);
     ipcMain.handle("netcatty:ssh:pwd", getSessionPwd);
     ipcMain.handle("netcatty:ssh:remoteInfo", getSessionRemoteInfo);
@@ -1533,20 +1714,30 @@ function registerHandlers(ipcMain, options = {}) {
     keyboardInteractiveHandler.registerHandler(ipcMain);
     // Register the passphrase response handler
     passphraseHandler.registerHandler(ipcMain);
+    // FIDO2 PIN / touch presence prompts (ssh-sk-helper / ssh-add / ssh-keygen)
+    fidoPromptHandler.registerHandler(ipcMain);
     // Register the SSH host key verification response handler
     hostKeyVerifier.registerHandler(ipcMain);
   }
   ipcMain.handle("netcatty:key:generate", generateKeyPair);
+  ipcMain.handle("netcatty:test-connection", testConnection);
+  ipcMain.handle("netcatty:test-connection:cancel", (_event, sessionId) => cancelTestConnection(sessionId));
   ipcMain.handle("netcatty:sshDebugLog:info", getSshDebugLogInfo);
   ipcMain.handle("netcatty:sshDebugLog:openDir", openSshDebugLogDir);
   ipcMain.handle("netcatty:ssh:check-agent", async (_event, options = {}) => {
-    const identityAgent = typeof options === "string" ? options : options.identityAgent;
-    if (process.platform === "win32" && !identityAgent) {
-      return await checkWindowsSshAgent();
+    const normalizedOptions = typeof options === "string" ? {} : (options || {});
+    const identityAgent = typeof options === "string" ? options : normalizedOptions.identityAgent;
+    if (process.platform === "win32") {
+      const effectiveIdentityAgent = normalizedOptions.agentForwarding
+        && typeof identityAgent === "string"
+        && identityAgent.trim().replace(/^["']|["']$/g, "").trim().toLowerCase() === "none"
+        ? undefined
+        : identityAgent;
+      return await checkWindowsSshAgent(effectiveIdentityAgent, normalizedOptions);
     }
-    const socketPath = options?.agentForwarding
-      ? await getAvailableForwardingAgentSocket(identityAgent, typeof options === "string" ? {} : options)
-      : await getAvailableSystemAgentSocket(identityAgent, typeof options === "string" ? {} : options);
+    const socketPath = normalizedOptions.agentForwarding
+      ? await getAvailableForwardingAgentSocket(identityAgent, normalizedOptions)
+      : await getAvailableSystemAgentSocket(identityAgent, normalizedOptions);
     return {
       running: Boolean(socketPath),
       startupType: socketPath ? "running" : "stopped",
@@ -1574,16 +1765,23 @@ function registerHandlers(ipcMain, options = {}) {
 
 module.exports = {
   init,
+  stopAllMonitoring: () => monitorService.stopAll(),
   registerHandlers,
   getServerStats,
   connectThroughChain,
   buildAlgorithms,
   _resetAlgorithmSupportCacheForTests,
+  getSshDebugLogFilePath,
+  setSshDebugLogFilePath,
   _appendSshDiagnosticLog: appendSshDiagnosticLog,
   _createSshDiagnosticLogger: createSshDiagnosticLogger,
   _getSshDebugLogFilePath: getSshDebugLogFilePath,
+  _getSshDebugLogInfo: getSshDebugLogInfo,
+  _setSshDebugLogFilePath: setSshDebugLogFilePath,
   _setSshDebugLoggingEnabled: setSshDebugLoggingEnabled,
   _shouldLogSshDebugMessage: shouldLogSshDebugMessage,
+  _checkWindowsSshAgent: checkWindowsSshAgent,
+  _getAvailableAgentSocket: getAvailableAgentSocket,
   // Exposed for the default-key dedupe characterization test (the connect path
   // derives the preferred default key from findAllDefaultPrivateKeys()[0]).
   _findDefaultPrivateKey: findDefaultPrivateKey,
@@ -1592,4 +1790,8 @@ module.exports = {
   _canRetryWithEncryptedDefaultKeys: canRetryWithEncryptedDefaultKeys,
   _canFailedHopRetryWithEncryptedDefaultKeys: canFailedHopRetryWithEncryptedDefaultKeys,
   ensureMoshStatsConnection,
+  clearSessionEncodingState,
+  _getSessionDecoder: getSessionDecoder,
+  _sessionEncodings: sessionEncodings,
+  _sessionDecoders: sessionDecoders,
 };

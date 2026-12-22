@@ -5,14 +5,39 @@ const path = require("node:path");
 const {
   appendData,
   hasStream,
+  hasSessionLog,
+  prepareSessionLog,
+  forgetSessionLog,
+  getSessionLogToken,
+  forgetInactiveSessionLog,
+  withSessionLogRestart,
   registerProgrammaticCommandLogRewrite,
   registerSudoAutofillInput,
   startStream,
   startStreamToFile,
   stopStream,
+  cleanupAll,
 } = require("./sessionLogStreamManager.cjs");
 
 const TEMP_ROOT = path.join(__dirname, ".tmp-session-log-stream-tests");
+
+test("quit cleanup finishes all pending file captures before resolving", async () => {
+  const directory = path.join(TEMP_ROOT, `quit-${Date.now()}`);
+  try {
+    for (const sessionId of ["quit-one", "quit-two"]) {
+      startStreamToFile(sessionId, { filePath: path.join(directory, `${sessionId}.log`), format: "raw" });
+      appendData(sessionId, `output before quit: ${sessionId}\r\n`);
+    }
+    await cleanupAll();
+    for (const sessionId of ["quit-one", "quit-two"]) {
+      assert.equal(hasStream(sessionId), false);
+      assert.equal(fs.readFileSync(path.join(directory, `${sessionId}.log`), "utf8"), `output before quit: ${sessionId}\r\n`);
+    }
+  } finally {
+    await cleanupAll();
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
 
 test("txt stream live snapshots include pending ED2 cleared screens", async () => {
   const directory = path.join(TEMP_ROOT, `stream-${Date.now()}-${Math.random().toString(16).slice(2)}`);
@@ -708,9 +733,9 @@ test("txt stream timestamps complete lines without duplicating split chunks", as
   const directory = path.join(TEMP_ROOT, `stream-timestamps-${Date.now()}-${Math.random().toString(16).slice(2)}`);
   const sessionId = `session-${Date.now()}-${Math.random().toString(16).slice(2)}`;
   const times = [
-    new Date(2026, 0, 2, 3, 4, 5).getTime(),
-    new Date(2026, 0, 2, 3, 4, 6).getTime(),
-    new Date(2026, 0, 2, 3, 4, 7).getTime(),
+    new Date(2026, 0, 2, 3, 4, 5, 123).getTime(),
+    new Date(2026, 0, 2, 3, 4, 6, 456).getTime(),
+    new Date(2026, 0, 2, 3, 4, 7, 89).getTime(),
   ];
 
   try {
@@ -730,7 +755,7 @@ test("txt stream timestamps complete lines without duplicating split chunks", as
 
     assert.equal(
       fs.readFileSync(filePath, "utf8"),
-      "[2026-01-02 03:04:05] first line\n[2026-01-02 03:04:06] second line\n[2026-01-02 03:04:07] partial",
+      "[2026-01-02 03:04:06.456] first line\n[2026-01-02 03:04:06.456] second line\n[2026-01-02 03:04:06.456] partial",
     );
   } finally {
     await stopStream(sessionId);
@@ -758,7 +783,7 @@ test("txt stream timestamps rendered lines after carriage-return rewrites", asyn
 
     assert.equal(
       fs.readFileSync(filePath, "utf8"),
-      "[2026-01-02 03:04:05] docker denied",
+      "[2026-01-02 03:04:05.000] docker denied",
     );
   } finally {
     await stopStream(sessionId);
@@ -785,14 +810,14 @@ test("txt stream updates a line timestamp when a later snapshot rewrites that li
       timestampProvider: () => times.shift(),
     });
     appendData(sessionId, "old prompt");
-    await waitForFileContent(directory, "[2026-01-02 03:04:05] old prompt");
+    await waitForFileContent(directory, "[2026-01-02 03:04:05.000] old prompt");
     appendData(sessionId, "\rdocker denied");
 
     const filePath = await stopStream(sessionId);
 
     assert.equal(
       fs.readFileSync(filePath, "utf8"),
-      "[2026-01-02 03:04:06] docker denied",
+      "[2026-01-02 03:04:06.000] docker denied",
     );
   } finally {
     await stopStream(sessionId);
@@ -819,7 +844,7 @@ test("html stream includes line timestamps in rendered content", async () => {
     const filePath = await stopStream(sessionId);
     const html = fs.readFileSync(filePath, "utf8");
 
-    assert.match(html, /\[2026-01-02 03:04:05\] line/);
+    assert.match(html, /\[2026-01-02 03:04:05\.000\] line/);
   } finally {
     await stopStream(sessionId);
     fs.rmSync(directory, { recursive: true, force: true });
@@ -845,7 +870,7 @@ test("html stream timestamps rendered lines after carriage-return rewrites", asy
     const filePath = await stopStream(sessionId);
     const html = fs.readFileSync(filePath, "utf8");
 
-    assert.match(html, /\[2026-01-02 03:04:05\] docker denied/);
+    assert.match(html, /\[2026-01-02 03:04:05\.000\] docker denied/);
     assert.doesNotMatch(html, /old prompt/);
   } finally {
     await stopStream(sessionId);
@@ -904,3 +929,496 @@ function findFirstTxtFile(directory) {
   }
   return null;
 }
+
+for (const format of ["txt", "html"]) {
+  test(`${format} timestamps preserve arrival gaps inside one flush interval`, async () => {
+    const directory = path.join(TEMP_ROOT, `arrival-${format}-${Date.now()}`);
+    const sessionId = `arrival-${format}`;
+    let now = new Date(2026, 0, 2, 3, 4, 5, 89).getTime();
+    try {
+      startStream(sessionId, {
+        hostLabel: "host", directory, format, timestampsEnabled: true,
+        timestampProvider: () => now,
+      });
+      appendData(sessionId, "first\r\n");
+      now += 300;
+      appendData(sessionId, "second\r\n");
+      now += 100;
+      const filePath = await stopStream(sessionId);
+      const content = fs.readFileSync(filePath, "utf8");
+      assert.match(content, /\[2026-01-02 03:04:05\.089\] first/);
+      assert.match(content, /\[2026-01-02 03:04:05\.389\] second/);
+    } finally {
+      await stopStream(sessionId);
+      fs.rmSync(directory, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const format of ["txt", "html", "raw"]) {
+  test(`prepare ${format} log flushes current output and leaves recording active`, async (t) => {
+    const directory = path.join(TEMP_ROOT, `prepare-${format}-${Date.now()}`);
+    const filePath = path.join(directory, `session.${format}`);
+    const sessionId = `prepare-${format}`;
+    t.after(async () => {
+      await stopStream(sessionId);
+      forgetSessionLog(sessionId);
+      fs.rmSync(directory, { recursive: true, force: true });
+    });
+    startStreamToFile(sessionId, { filePath, format });
+    assert.equal(await prepareSessionLog(sessionId), filePath, "empty logs must exist before opening");
+    assert.equal(fs.statSync(filePath).isFile(), true);
+    appendData(sessionId, "first\r\n");
+    assert.equal(await prepareSessionLog(sessionId), filePath);
+    assert.match(fs.readFileSync(filePath, "utf8"), /first/);
+    assert.equal(hasStream(sessionId), true);
+    appendData(sessionId, "second\r\n");
+    await prepareSessionLog(sessionId);
+    assert.match(fs.readFileSync(filePath, "utf8"), /first[\s\S]*second/);
+    const stopping = stopStream(sessionId);
+    assert.equal(await prepareSessionLog(sessionId), filePath, "prepare waits for finalization");
+    assert.equal(await stopping, filePath);
+    assert.equal(hasStream(sessionId), false);
+    assert.equal(await prepareSessionLog(sessionId), filePath, "stopped logs remain accessible");
+    assert.equal(await prepareSessionLog(`${sessionId}-wrong`), null);
+    fs.unlinkSync(filePath);
+    await assert.rejects(prepareSessionLog(sessionId), /ENOENT/);
+  });
+}
+
+test("prepare raw log waits for the write callback, including already-queued writes", async (t) => {
+  const { Writable } = require("node:stream");
+  const directory = path.join(TEMP_ROOT, `prepare-raw-barrier-${Date.now()}`);
+  const filePath = path.join(directory, "session.log");
+  const sessionId = "prepare-raw-barrier";
+  let completedWrites = 0;
+  t.mock.method(fs, "createWriteStream", () => new Writable({
+    write(chunk, _encoding, callback) {
+      setTimeout(() => {
+        fs.appendFileSync(filePath, chunk);
+        completedWrites++;
+        callback();
+      }, 15);
+    },
+  }));
+  t.after(async () => {
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  startStreamToFile(sessionId, { filePath, format: "raw" });
+  appendData(sessionId, "x".repeat(64 * 1024));
+  const preparing = prepareSessionLog(sessionId);
+  assert.equal(completedWrites, 0);
+  assert.equal(await preparing, filePath);
+  assert.equal(completedWrites, 2, "data write and barrier callbacks must both complete");
+  assert.equal(fs.readFileSync(filePath, "utf8").length, 64 * 1024);
+});
+
+test("prepare reports snapshot failures promptly and background writes keep retrying", async (t) => {
+  const directory = path.join(TEMP_ROOT, `prepare-error-${Date.now()}`);
+  const filePath = path.join(directory, "session.txt");
+  const sessionId = "prepare-snapshot-error";
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  let fail = true;
+  let attempts = 0;
+  t.mock.method(fs.promises, "writeFile", async (...args) => {
+    if (args[0] === filePath) {
+      attempts++;
+      if (fail) throw new Error("disk full");
+    }
+    return writeFile(...args);
+  });
+  t.after(async () => {
+    fail = false;
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  startStreamToFile(sessionId, { filePath, format: "txt" });
+  appendData(sessionId, "not lost\n");
+  await assert.rejects(prepareSessionLog(sessionId), /disk full/);
+  const attemptsAtReport = attempts;
+  assert.ok(attemptsAtReport >= 1);
+  fail = false;
+  const started = Date.now();
+  while (!fs.existsSync(filePath) || !fs.readFileSync(filePath, "utf8").includes("not lost")) {
+    if (Date.now() - started > 2000) {
+      assert.fail(`snapshot retry did not persist the log (attempts=${attempts})`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(attempts > attemptsAtReport, "a failed snapshot write retries without another prepare");
+  assert.equal(await prepareSessionLog(sessionId), filePath);
+});
+
+test("persistent snapshot failures back off instead of retrying immediately", async (t) => {
+  const directory = path.join(TEMP_ROOT, `snapshot-backoff-${Date.now()}`);
+  const filePath = path.join(directory, "session.txt");
+  const sessionId = "snapshot-backoff";
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  let attempts = 0;
+  t.mock.method(fs.promises, "writeFile", async (...args) => {
+    if (args[0] === filePath) {
+      attempts++;
+      throw new Error("disk full");
+    }
+    return writeFile(...args);
+  });
+  t.after(async () => {
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  startStreamToFile(sessionId, { filePath, format: "txt" });
+  appendData(sessionId, "x".repeat(64 * 1024));
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(attempts, 1, "a failed snapshot must not retry in a tight loop");
+  await new Promise((resolve) => setTimeout(resolve, 400));
+  assert.equal(attempts, 2, "the first retry waits for the backoff delay");
+});
+
+test("finalize ends a raw write stream that a synchronous flush already disabled", async (t) => {
+  const directory = path.join(TEMP_ROOT, `finalize-disabled-${Date.now()}`);
+  const filePath = path.join(directory, "session.log");
+  const sessionId = "finalize-disabled-raw";
+  const stream = {
+    ended: false,
+    on() { return this; },
+    write() { throw new Error("flush failed"); },
+    end(callback) {
+      this.ended = true;
+      if (typeof callback === "function") callback();
+    },
+  };
+  t.mock.method(fs, "createWriteStream", () => stream);
+  t.after(async () => {
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const started = startStreamToFile(sessionId, { filePath, format: "raw" });
+  assert.equal(started.ok, true);
+  appendData(sessionId, "pending");
+  assert.equal(await stopStream(sessionId), null);
+  assert.equal(stream.ended, true);
+});
+
+test("prepare reports raw stream errors rather than opening an empty or stale file", async (t) => {
+  const directory = path.join(TEMP_ROOT, `prepare-raw-error-${Date.now()}`);
+  const filePath = path.join(directory, "directory.log");
+  const sessionId = "prepare-raw-error";
+  fs.mkdirSync(filePath, { recursive: true });
+  t.after(async () => {
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  startStreamToFile(sessionId, { filePath, format: "raw" });
+  appendData(sessionId, "data");
+  await assert.rejects(prepareSessionLog(sessionId), /EISDIR/);
+  assert.equal(await stopStream(sessionId), null);
+  await assert.rejects(prepareSessionLog(sessionId), /EISDIR/);
+});
+
+test("late finalization and stale tokens cannot replace a reconnected session's target", async (t) => {
+  const directory = path.join(TEMP_ROOT, `prepare-reconnect-${Date.now()}`);
+  const oldPath = path.join(directory, "old.txt");
+  const newPath = path.join(directory, "new.txt");
+  const sessionId = "prepare-reconnect";
+  const writeFile = fs.promises.writeFile.bind(fs.promises);
+  let releaseOldWrite;
+  const oldWriteGate = new Promise((resolve) => { releaseOldWrite = resolve; });
+  t.mock.method(fs.promises, "writeFile", async (...args) => {
+    if (args[0] === oldPath) await oldWriteGate;
+    return writeFile(...args);
+  });
+  t.after(async () => {
+    releaseOldWrite();
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  const first = startStreamToFile(sessionId, { filePath: oldPath, format: "txt" });
+  appendData(sessionId, "old\n");
+  const stopping = stopStream(sessionId, first.token);
+  const stalePrepare = prepareSessionLog(sessionId);
+  const second = startStreamToFile(sessionId, { filePath: newPath, format: "txt" });
+  assert.equal(second.ok, true);
+  appendData(sessionId, "new\n");
+  releaseOldWrite();
+  await assert.rejects(stalePrepare, /changed/);
+  assert.equal(await stopping, oldPath);
+  assert.equal(await stopStream(sessionId, first.token), null);
+  assert.equal(await prepareSessionLog(sessionId), newPath);
+  await stopStream(sessionId, second.token);
+  assert.equal(await prepareSessionLog(sessionId), newPath);
+});
+
+test("forgetting a session prevents late finalization from restoring its old path", async (t) => {
+  const directory = path.join(TEMP_ROOT, `prepare-forget-${Date.now()}`);
+  const filePath = path.join(directory, "old.txt");
+  const sessionId = "prepare-forget";
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  startStreamToFile(sessionId, { filePath, format: "txt" });
+  appendData(sessionId, "old\n");
+  const stopping = stopStream(sessionId);
+  forgetSessionLog(sessionId);
+  await stopping;
+  assert.equal(hasSessionLog(sessionId), false);
+  assert.equal(await prepareSessionLog(sessionId), null);
+});
+
+test("conditional log invalidation clears only the observed inactive stream token", async (t) => {
+  const directory = path.join(TEMP_ROOT, `conditional-forget-${Date.now()}`);
+  const sessionId = "conditional-forget";
+  const oldPath = path.join(directory, "old.txt");
+  const newPath = path.join(directory, "new.txt");
+  t.after(async () => {
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+  assert.equal(getSessionLogToken(sessionId), null);
+  assert.equal(forgetInactiveSessionLog(sessionId, null), false);
+  const first = startStreamToFile(sessionId, { filePath: oldPath, format: "txt" });
+  assert.equal(getSessionLogToken(sessionId), first.token);
+  assert.equal(forgetInactiveSessionLog(sessionId, first.token), false, "active recording survives");
+  await stopStream(sessionId);
+  assert.equal(getSessionLogToken(sessionId), first.token, "finalization preserves record identity");
+  assert.equal(forgetInactiveSessionLog(sessionId, Symbol("wrong")), false);
+  assert.equal(forgetInactiveSessionLog(sessionId, first.token), true);
+  assert.equal(await prepareSessionLog(sessionId), null);
+  const second = startStreamToFile(sessionId, { filePath: newPath, format: "txt" });
+  assert.notEqual(second.token, first.token);
+  assert.equal(forgetInactiveSessionLog(sessionId, first.token), false);
+  await stopStream(sessionId);
+  assert.equal(forgetInactiveSessionLog(sessionId, first.token), false, "a new finalized log survives");
+  assert.equal(await prepareSessionLog(sessionId), newPath);
+});
+
+for (const outcome of ["success", "throw", "failure", "different-session", "new-active", "new-finalized", "manual"]) {
+  test(`fallback restart wrapper preserves the correct saved log (${outcome})`, async (t) => {
+    const directory = path.join(TEMP_ROOT, `fallback-${outcome}-${Date.now()}`);
+    const sessionId = `fallback-${outcome}`;
+    const oldPath = path.join(directory, "old.txt");
+    const newPath = path.join(directory, "new.txt");
+    const event = { sender: { id: 9 } };
+    const payload = { sessionId, sessionLog: { enabled: false } };
+    t.after(async () => {
+      await stopStream(sessionId, getSessionLogToken(sessionId));
+      forgetSessionLog(sessionId);
+      fs.rmSync(directory, { recursive: true, force: true });
+    });
+    startStreamToFile(sessionId, { filePath: oldPath, format: "txt", stopRequiresToken: outcome === "manual" });
+    appendData(sessionId, "previous output\n");
+    if (outcome !== "manual") await stopStream(sessionId);
+    const previousToken = getSessionLogToken(sessionId);
+    const start = withSessionLogRestart(async (receivedEvent, receivedPayload) => {
+      assert.equal(receivedEvent, event);
+      assert.equal(receivedPayload, payload);
+      assert.equal(await prepareSessionLog(sessionId), oldPath, "pending starts retain the old target");
+      if (outcome === "throw") throw new Error("authentication failed");
+      if (outcome === "failure") return { sessionId, success: false, error: "connection refused" };
+      if (outcome === "different-session") return { sessionId: "different" };
+      if (outcome.startsWith("new-")) {
+        startStreamToFile(sessionId, { filePath: newPath, format: "txt" });
+        appendData(sessionId, "new output\n");
+        if (outcome === "new-finalized") await stopStream(sessionId);
+      }
+      return { sessionId };
+    });
+    if (outcome === "throw") await assert.rejects(start(event, payload), /authentication failed/);
+    else {
+      const result = await start(event, payload);
+      assert.equal(result.sessionId, outcome === "different-session" ? "different" : sessionId);
+    }
+    if (outcome === "success") {
+      assert.equal(await prepareSessionLog(sessionId), null);
+    } else {
+      const newLog = outcome.startsWith("new-");
+      assert.equal(await prepareSessionLog(sessionId), newLog ? newPath : oldPath);
+      if (newLog) assert.notEqual(getSessionLogToken(sessionId), previousToken);
+      else assert.equal(getSessionLogToken(sessionId), previousToken);
+      assert.equal(hasStream(sessionId), outcome === "manual" || outcome === "new-active");
+    }
+  });
+}
+
+function withPatchedStreamTimers(run) {
+  const originalSetInterval = global.setInterval;
+  const originalClearInterval = global.clearInterval;
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  let nextId = 1;
+  let setIntervalCalls = 0;
+  const timeouts = new Map();
+
+  global.setInterval = (...args) => {
+    setIntervalCalls += 1;
+    return originalSetInterval(...args);
+  };
+
+  global.clearInterval = (id) => originalClearInterval(id);
+
+  global.setTimeout = (fn, delay, ...args) => {
+    const id = nextId++;
+    timeouts.set(id, { fn: () => fn(...args), delay });
+    return id;
+  };
+
+  global.clearTimeout = (id) => {
+    timeouts.delete(id);
+  };
+
+  const runNextTimeout = () => {
+    const entry = timeouts.entries().next().value;
+    if (!entry) return false;
+    const [id, item] = entry;
+    timeouts.delete(id);
+    item.fn();
+    return true;
+  };
+
+  return Promise.resolve()
+    .then(() =>
+      run({
+        getSetIntervalCalls: () => setIntervalCalls,
+        getPendingTimeouts: () => [...timeouts.values()],
+        runNextTimeout,
+      }))
+    .finally(() => {
+      global.setInterval = originalSetInterval;
+      global.clearInterval = originalClearInterval;
+      global.setTimeout = originalSetTimeout;
+      global.clearTimeout = originalClearTimeout;
+    });
+}
+
+test("sessionLogStreamManager uses on-demand flush timeout with zero idle wakeups", async (t) => {
+  const { EventEmitter } = require("node:events");
+  const directory = path.join(TEMP_ROOT, `on-demand-flush-${Date.now()}`);
+  const filePath = path.join(directory, "session.log");
+  const sessionId = "on-demand-flush";
+  const writtenChunks = [];
+
+  class FakeWriteStream extends EventEmitter {
+    write(chunk, cb) {
+      writtenChunks.push(chunk);
+      if (typeof cb === "function") cb();
+      return true;
+    }
+    end(cb) {
+      if (typeof cb === "function") cb();
+    }
+  }
+
+  t.mock.method(fs, "createWriteStream", () => new FakeWriteStream());
+  t.after(async () => {
+    await stopStream(sessionId);
+    forgetSessionLog(sessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  await withPatchedStreamTimers(async ({ getSetIntervalCalls, getPendingTimeouts, runNextTimeout }) => {
+    const started = startStreamToFile(sessionId, { filePath, format: "raw" });
+    assert.equal(started.ok, true);
+    assert.equal(getSetIntervalCalls(), 0, "must never allocate a permanent setInterval");
+    assert.equal(getPendingTimeouts().length, 0, "idle stream must not schedule a flush timer");
+
+    // Small chunks arm a single 500ms one-shot timer without resetting it.
+    appendData(sessionId, "hello ");
+    assert.equal(getPendingTimeouts().length, 1);
+    assert.equal(getPendingTimeouts()[0].delay, 500);
+    appendData(sessionId, "world\n");
+    assert.equal(getPendingTimeouts().length, 1);
+    assert.deepEqual(writtenChunks, []);
+
+    // Firing the one-shot flushes data and leaves 0 timers while idle.
+    assert.equal(runNextTimeout(), true);
+    assert.deepEqual(writtenChunks, ["hello world\n"]);
+    assert.equal(getPendingTimeouts().length, 0, "must not re-arm timer when idle");
+
+    // Exceeding MAX_BUFFER_SIZE flushes immediately and cancels any armed timer.
+    appendData(sessionId, "prefix-");
+    assert.equal(getPendingTimeouts().length, 1);
+    const largeChunk = "x".repeat(64 * 1024);
+    appendData(sessionId, largeChunk);
+    assert.equal(writtenChunks.length, 2);
+    assert.equal(writtenChunks[1], `prefix-${largeChunk}`);
+    assert.equal(getPendingTimeouts().length, 0, "immediate large flush must clear pending timer and stay idle");
+
+    // stopStream cancels any pending timer and flushes final data.
+    appendData(sessionId, "tail");
+    assert.equal(getPendingTimeouts().length, 1);
+    const finalPath = await stopStream(sessionId);
+    assert.equal(finalPath, filePath);
+    assert.equal(writtenChunks.at(-1), "tail");
+    assert.equal(getPendingTimeouts().length, 0);
+  });
+});
+
+test("sessionLogStreamManager clears flush timer on writeStream error and synchronous flush error", async (t) => {
+  const { EventEmitter } = require("node:events");
+  const directory = path.join(TEMP_ROOT, `flush-error-timers-${Date.now()}`);
+  const asyncErrorSessionId = "flush-async-error-timer";
+  const syncErrorSessionId = "flush-sync-error-timer";
+  let currentStream = null;
+
+  t.mock.method(fs, "createWriteStream", () => currentStream);
+  t.after(async () => {
+    await stopStream(asyncErrorSessionId);
+    await stopStream(syncErrorSessionId);
+    forgetSessionLog(asyncErrorSessionId);
+    forgetSessionLog(syncErrorSessionId);
+    fs.rmSync(directory, { recursive: true, force: true });
+  });
+
+  await withPatchedStreamTimers(async ({ getSetIntervalCalls, getPendingTimeouts, runNextTimeout }) => {
+    // 1. Asynchronous writeStream error clears an armed flush timer and prevents re-arming.
+    class AsyncErrorStream extends EventEmitter {
+      write(_chunk, cb) {
+        if (typeof cb === "function") cb();
+        return true;
+      }
+      end(cb) {
+        if (typeof cb === "function") cb();
+      }
+    }
+    currentStream = new AsyncErrorStream();
+    startStreamToFile(asyncErrorSessionId, {
+      filePath: path.join(directory, "async-error.log"),
+      format: "raw",
+    });
+    appendData(asyncErrorSessionId, "buffered");
+    assert.equal(getPendingTimeouts().length, 1);
+    currentStream.emit("error", new Error("disk error"));
+    assert.equal(getPendingTimeouts().length, 0, "writeStream error must clear pending flush timer");
+    appendData(asyncErrorSessionId, "ignored-after-error");
+    assert.equal(getPendingTimeouts().length, 0, "disabled stream must not schedule flush timers");
+    assert.equal(await stopStream(asyncErrorSessionId), null);
+
+    // 2. Synchronous write() failure clears timer state and leaves 0 post-error timers.
+    class SyncErrorStream extends EventEmitter {
+      write() {
+        throw new Error("sync write failed");
+      }
+      end(cb) {
+        if (typeof cb === "function") cb();
+      }
+    }
+    currentStream = new SyncErrorStream();
+    startStreamToFile(syncErrorSessionId, {
+      filePath: path.join(directory, "sync-error.log"),
+      format: "raw",
+    });
+    appendData(syncErrorSessionId, "buffered");
+    assert.equal(getPendingTimeouts().length, 1);
+    assert.equal(runNextTimeout(), true);
+    assert.equal(getPendingTimeouts().length, 0, "failed flush must leave 0 timers");
+    appendData(syncErrorSessionId, "ignored-after-sync-error");
+    assert.equal(getPendingTimeouts().length, 0);
+    assert.equal(await stopStream(syncErrorSessionId), null);
+    assert.equal(getSetIntervalCalls(), 0);
+  });
+});

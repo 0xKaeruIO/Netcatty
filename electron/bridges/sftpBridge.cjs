@@ -8,43 +8,88 @@ const path = require("node:path");
 const net = require("node:net");
 const { createHash, randomUUID } = require("node:crypto");
 const { pipeline } = require("node:stream/promises");
-const { TextDecoder } = require("node:util");
 const { StringDecoder } = require("node:string_decoder");
+const {
+  isValidUtf8,
+  hasThreeOrFourByteUtf8,
+  detectEncodingFromList,
+} = require("./sftpBridge/filenameEncoding.cjs");
 const { executeBoundedSshCommand } = require("./boundedSshExec.cjs");
+const { remoteSoftwareRequiresSingleChannel } = require("../../domain/singleChannelSshBanner.shared.cjs");
 const { openBoundedSftpChannel } = require("./boundedSftpOpen.cjs");
 const { invalidateSshTransport } = require("./sshTransportInvalidation.cjs");
-require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
-const SftpClient = require("ssh2-sftp-client");
-const { Client: SSHClient } = require("ssh2");
-const iconv = require("iconv-lite");
-let SFTPWrapper;
-try {
-  // Try to load SFTPWrapper from ssh2 internals for sudo support
-  const sftpModule = require("ssh2/lib/protocol/SFTP");
-  SFTPWrapper = sftpModule.SFTP || sftpModule;
-} catch (e) {
-  console.warn("[SFTP] Failed to load SFTPWrapper from ssh2, sudo mode will not work:", e.message);
+const _isElectronRuntime = Boolean(process.versions?.electron);
+let _sftpClientCtor = _isElectronRuntime ? null : (require("./boringSslDhCompat.cjs").installBoringSslDhCompat(), require("ssh2-sftp-client"));
+function getSftpClientCtor() {
+  if (!_sftpClientCtor) {
+    require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
+    _sftpClientCtor = require("ssh2-sftp-client");
+  }
+  return _sftpClientCtor;
 }
-const { NetcattyAgent } = require("./netcattyAgent.cjs");
+let _sshClientCtor = _isElectronRuntime ? null : require("ssh2").Client;
+function getSshClientCtor() {
+  if (!_sshClientCtor) {
+    require("./boringSslDhCompat.cjs").installBoringSslDhCompat();
+    ({ Client: _sshClientCtor } = require("ssh2"));
+  }
+  return _sshClientCtor;
+}
+let _iconv = null;
+function getIconv() {
+  if (!_iconv) _iconv = require("iconv-lite");
+  return _iconv;
+}
+let _sftpWrapperResolved = false;
+let _sftpWrapper = undefined;
+function getSftpWrapper() {
+  if (!_sftpWrapperResolved) {
+    _sftpWrapperResolved = true;
+    try {
+      // Try to load SFTPWrapper from ssh2 internals for sudo support
+      const sftpModule = require("ssh2/lib/protocol/SFTP");
+      _sftpWrapper = sftpModule.SFTP || sftpModule;
+    } catch (e) {
+      console.warn("[SFTP] Failed to load SFTPWrapper from ssh2, sudo mode will not work:", e.message);
+    }
+  }
+  return _sftpWrapper;
+}
+if (!_isElectronRuntime) {
+  getSftpWrapper();
+}
+let _netcattyAgentCtor = null;
+function getNetcattyAgentCtor() {
+  if (!_netcattyAgentCtor) ({ NetcattyAgent: _netcattyAgentCtor } = require("./netcattyAgent.cjs"));
+  return _netcattyAgentCtor;
+}
+let _proxyUtilsMod = _isElectronRuntime ? null : require("./proxyUtils.cjs");
+function getProxyUtils() {
+  if (!_proxyUtilsMod) _proxyUtilsMod = require("./proxyUtils.cjs");
+  return _proxyUtilsMod;
+}
+let _sshAuthHelperMod = _isElectronRuntime ? null : require("./sshAuthHelper.cjs");
+function getSshAuthHelper() {
+  if (!_sshAuthHelperMod) _sshAuthHelperMod = require("./sshAuthHelper.cjs");
+  return _sshAuthHelperMod;
+}
 const fileWatcherBridge = require("./fileWatcherBridge.cjs");
 const keyboardInteractiveHandler = require("./keyboardInteractiveHandler.cjs");
 const passphraseHandler = require("./passphraseHandler.cjs");
 const hostKeyVerifier = require("./hostKeyVerifier.cjs");
 const tempDirBridge = require("./tempDirBridge.cjs");
-const { createProxySocket } = require("./proxyUtils.cjs");
-const {
-  buildAuthHandler,
-  createKeyboardInteractiveHandler,
-  applyAuthToConnOpts,
-  shouldSkipKiPasswordAutoFill,
-  safeSend: authSafeSend,
-  isKeyEncrypted,
-  findAllDefaultPrivateKeys: findAllDefaultPrivateKeysFromHelper,
-  getAvailableAgentSocket,
-  prepareSystemSshAgentForAuth,
-  preparePrivateKeyForAuth,
-  loadFirstIdentityFileForAuth,
-} = require("./sshAuthHelper.cjs");
+const createProxySocket = (...args) => getProxyUtils().createProxySocket(...args);
+const buildAuthHandler = (...args) => getSshAuthHelper().buildAuthHandler(...args);
+const createKeyboardInteractiveHandler = (...args) => getSshAuthHelper().createKeyboardInteractiveHandler(...args);
+const applyAuthToConnOpts = (...args) => getSshAuthHelper().applyAuthToConnOpts(...args);
+const shouldSkipKiPasswordAutoFill = (...args) => getSshAuthHelper().shouldSkipKiPasswordAutoFill(...args);
+const authSafeSend = (...args) => getSshAuthHelper().safeSend(...args);
+const isKeyEncrypted = (...args) => getSshAuthHelper().isKeyEncrypted(...args);
+const findAllDefaultPrivateKeysFromHelper = (...args) => getSshAuthHelper().findAllDefaultPrivateKeys(...args);
+const getAvailableAgentSocket = (...args) => getSshAuthHelper().getAvailableAgentSocket(...args);
+const prepareSystemSshAgentForAuth = (...args) => getSshAuthHelper().prepareSystemSshAgentForAuth(...args);
+const preparePrivateKeyForAuth = (...args) => getSshAuthHelper().preparePrivateKeyForAuth(...args);
+const loadFirstIdentityFileForAuth = (...args) => getSshAuthHelper().loadFirstIdentityFileForAuth(...args);
 const {
   buildSftpAlgorithms,
   _resetAlgorithmSupportCacheForTests,
@@ -55,6 +100,7 @@ let sftpClients = null;
 let electronModule = null;
 let sessions = null;
 let reportOpenedSessionActivity = null;
+let reportSuppressedError = null;
 const rendererSftpSourceSessions = new Map();
 const REMOTE_DELETE_EXEC_OPEN_TIMEOUT_MS = 15_000;
 const REMOTE_DELETE_EXEC_RUN_TIMEOUT_MS = 10 * 60_000;
@@ -66,7 +112,6 @@ const jumpConnectionsMap = new Map(); // connId -> { connections: SSHClient[], s
 
 // Track requested/resolved filename encoding per SFTP session
 const sftpEncodingState = new Map(); // stateKey -> { requested: 'auto'|'utf-8'|'gb18030', resolved: 'utf-8'|'gb18030' }
-const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
 const cloneEncodingState = (value) => (
   value && typeof value === "object"
@@ -105,32 +150,6 @@ const normalizeEncoding = (encoding) => {
   return normalized;
 };
 
-const isValidUtf8 = (buffer) => {
-  try {
-    utf8Decoder.decode(buffer);
-    return true;
-  } catch {
-    return false;
-  }
-};
-
-const detectEncodingFromList = (items) => {
-  // Return null if we can't definitively detect encoding (empty list or all valid UTF-8)
-  // This allows the caller to preserve the previous encoding instead of defaulting to UTF-8
-  if (!items || items.length === 0) {
-    return null;
-  }
-  for (const item of items) {
-    const raw = item?.filenameRaw || (item?.filename ? Buffer.from(item.filename, "utf8") : null);
-    if (raw && !isValidUtf8(raw)) {
-      return "gb18030";
-    }
-  }
-  // All filenames are valid UTF-8, but we can't prove they're not GB18030-encoded ASCII
-  // Return null to preserve previous encoding rather than forcing UTF-8
-  return null;
-};
-
 const resolveEncodingForRequest = (sftpId, requestedEncoding) => {
   const requested = normalizeEncoding(requestedEncoding);
   if (requested && requested !== "auto") {
@@ -163,13 +182,13 @@ const encodePath = (input, encoding) => {
   if (encoding === "utf-8") return input;
   // Avoid Buffer paths when ASCII-only; keeps compatibility with unpatched ssh2
   if (isAsciiString(input)) return input;
-  return iconv.encode(input, encoding);
+  return getIconv().encode(input, encoding);
 };
 
 const decodeName = (raw, encoding) => {
   if (!raw) return "";
   if (Buffer.isBuffer(raw)) {
-    return encoding === "utf-8" ? raw.toString("utf8") : iconv.decode(raw, encoding);
+    return encoding === "utf-8" ? raw.toString("utf8") : getIconv().decode(raw, encoding);
   }
   return raw;
 };
@@ -192,6 +211,17 @@ const hasSftpChannelApi = (value) =>
   typeof value.stat === "function" &&
   typeof value.mkdir === "function" &&
   typeof value.unlink === "function";
+
+function bindSftpChannelCleanup(client, channel) {
+  if (!client || !channel || typeof channel.once !== "function") return;
+  const clearIfCurrent = () => {
+    if (client.sftp === channel) {
+      client.sftp = null;
+    }
+  };
+  channel.once("close", clearIfCurrent);
+  channel.once("end", clearIfCurrent);
+}
 
 function createAbortError(signal, fallbackMessage = "The operation was aborted.") {
   const reason = signal?.reason;
@@ -229,9 +259,19 @@ const getSftpChannel = async (client, options = {}) => {
     return null;
   }
 
+  // A second SFTP channel on a single-channel bastion drops the whole login.
+  if (client.__netcattySingleChannelSsh || client.client?.__netcattySingleChannelSsh) {
+    return null;
+  }
+
   // Do not treat ssh2's "client.sftp" method as a channel object.
   // Re-open a fresh channel when the cached channel is stale.
   if (!client.client || typeof client.client.sftp !== "function") {
+    return null;
+  }
+
+  // Fail fast when the underlying SSH TCP socket is already torn down.
+  if (client.client._sock?.destroyed === true) {
     return null;
   }
 
@@ -252,6 +292,7 @@ const getSftpChannel = async (client, options = {}) => {
           return null;
         }
         client.sftp = reopened;
+        bindSftpChannelCleanup(client, reopened);
         return reopened;
       }
     } catch (err) {
@@ -653,6 +694,8 @@ async function execRemoteShellCommand(sshClient, command, optionsOrSignal = null
 async function tryFastShellDirectoryDelete(client, remotePath, encoding = "utf-8", signal = null) {
   const sshClient = client?.client;
   if (!sshClient || typeof sshClient.exec !== "function") return false;
+  // Extra exec drops a single-channel bastion login. Use the SFTP walk instead.
+  if (client.__netcattySingleChannelSsh || sshClient.__netcattySingleChannelSsh) return false;
   const enc = !encoding || encoding === "auto" ? "utf-8" : encoding;
   if (enc !== "utf-8") return false;
   if (typeof remotePath !== "string" || !remotePath || remotePath === "/" || remotePath === ".") {
@@ -751,6 +794,9 @@ function init(deps) {
   reportOpenedSessionActivity = typeof deps.reportOpenedSessionActivity === "function"
     ? deps.reportOpenedSessionActivity
     : null;
+  reportSuppressedError = typeof deps.reportSuppressedError === "function"
+    ? deps.reportSuppressedError
+    : null;
   rendererSftpSourceSessions.clear();
 }
 
@@ -770,9 +816,27 @@ function findRemoteSftpSourceByEndpoint(sourceSessionId, expectedEndpoint, requi
   const requested = sessions?.get(sourceSessionId);
   const matchesExpectedEndpoint = (session) => {
     const actualEndpoint = session?._reuseEndpoint || session?.connRef?.endpoint;
+    // Selecting the original dial profile is not borrowing a channel. A
+    // single-channel peer may match the route while requiring a new transport.
+    // Keep the normal reuse guard for sessions that cannot dial independently.
+    const dedicatedDial = typeof session?._openDedicatedSftp === "function";
+    if (dedicatedDial && typeof session._matchesDedicatedSftpEndpoint === "function") {
+      return session._matchesDedicatedSftpEndpoint(expectedEndpoint);
+    }
+    const matchesIdentity = (requested, existing) => endpointAllowsReuse(
+      dedicatedDial ? { ...requested, singleChannelSsh: false } : requested,
+      dedicatedDial ? { ...existing, singleChannelSsh: false } : existing,
+      "channel",
+    );
     return Boolean(
       actualEndpoint
-      && endpointAllowsReuse(expectedEndpoint, actualEndpoint, "channel"),
+      && (matchesIdentity(expectedEndpoint, actualEndpoint)
+        || (session._sftpReuseEndpoint
+          && matchesIdentity({
+            ...session._sftpReuseEndpoint,
+            authFingerprint: actualEndpoint.authFingerprint,
+          }, actualEndpoint)
+          && matchesIdentity(expectedEndpoint, session._sftpReuseEndpoint))),
     );
   };
   const hasLiveSftpConnection = (session) => {
@@ -955,13 +1019,27 @@ async function distinguishMissingTargetFromBrokenSymlink(sftp, encodedPath) {
 }
 
 /**
+ * Extract numeric uid/gid from raw SFTP attributes. Ownership is preserved
+ * best-effort: a non-root client cannot chown to another owner, so the restore
+ * path must tolerate permission errors.
+ */
+function ownerFromAttrs(attrs) {
+  const uid = Number(attrs?.uid);
+  const gid = Number(attrs?.gid);
+  return {
+    uid: Number.isInteger(uid) && uid >= 0 ? uid : null,
+    gid: Number.isInteger(gid) && gid >= 0 ? gid : null,
+  };
+}
+
+/**
  * Plan overwrite strategy for a remote upload target.
  * - Confirmed symlinks: write in-place so the server follows the link.
  * - When lstat is unavailable but the path exists: write in-place so we never
  *   replace an unknown link node via stage+rename.
  * - Confirmed regular files (new or existing): stage + rename so cancel cannot
- *   keep mutating the final destination. Restore mode bits after promotion
- *   (SFTP v3 cannot portably preserve owner/ACL/xattr/hard-links).
+ *   keep mutating the final destination. Restore mode and ownership bits after
+ *   promotion (owner/ACL/xattr/hard-links remain best-effort over SFTP v3).
  */
 async function planRemoteUploadReplace(client, encodedPath, remotePath, signal = null) {
   try {
@@ -998,9 +1076,12 @@ async function planRemoteUploadReplace(client, encodedPath, remotePath, signal =
       const existingMode = Number.isFinite(mode) && mode > 0
         ? (mode & 0o7777)
         : null;
+      const owner = ownerFromAttrs(attrs);
       return {
         writeInPlace: false,
         existingMode,
+        existingUid: owner.uid,
+        existingGid: owner.gid,
         destinationExisted: true,
         destinationSnapshot: await finalizeDestinationSnapshot(
           client,
@@ -1021,7 +1102,14 @@ async function planRemoteUploadReplace(client, encodedPath, remotePath, signal =
         const existingMode = Number.isFinite(mode) && mode > 0
           ? (mode & 0o7777)
           : null;
-        return { writeInPlace: true, existingMode, destinationExisted: true };
+        const owner = ownerFromAttrs(attrs);
+        return {
+          writeInPlace: true,
+          existingMode,
+          existingUid: owner.uid,
+          existingGid: owner.gid,
+          destinationExisted: true,
+        };
       }
     } catch (statError) {
       if (!isRemoteMissingError(statError)) {
@@ -1097,7 +1185,12 @@ async function hashReadableForDigest(readable, signal = null) {
   }
 }
 
-async function tryRemoteSha256Sum(sshClient, remotePath, signal = null) {
+async function tryRemoteSha256Sum(sshClient, remotePath, signal = null, owner = null) {
+  // The dedicated SFTP login already holds the only session channel.
+  // Hash the file through that SFTP stream instead of opening exec.
+  if (sshClient?.__netcattySingleChannelSsh || owner?.__netcattySingleChannelSsh) {
+    return null;
+  }
   if (!sshClient || typeof sshClient.exec !== "function") return null;
   const escapedPath = String(remotePath).replace(/'/g, "'\\''");
   try {
@@ -1128,7 +1221,7 @@ async function tryRemoteSha256Sum(sshClient, remotePath, signal = null) {
 async function computeRemoteContentDigest(client, encodedPath, remotePath, options = {}) {
   const signal = options.signal || null;
   throwIfAborted(signal);
-  const digest = await tryRemoteSha256Sum(client?.client, remotePath, signal);
+  const digest = await tryRemoteSha256Sum(client?.client, remotePath, signal, client);
   if (digest) {
     throwIfAborted(signal);
     return digest;
@@ -1278,6 +1371,45 @@ async function restoreRemoteMode(client, encodedPath, mode, options = {}) {
         return;
       }
       reject(new Error("Remote server does not support restoring file mode"));
+    });
+  } catch (err) {
+    if (!bestEffort) throw err;
+  }
+}
+
+/**
+ * Restore captured uid/gid ownership onto the remote path. Always best-effort:
+ * SFTP v3 cannot portably preserve ownership, a non-root client cannot chown to
+ * another owner, and a failed chown must never fail an upload whose bytes are
+ * already committed.
+ */
+async function restoreRemoteOwner(client, encodedPath, uid, gid, options = {}) {
+  const effectiveUid = Number.isInteger(uid) && uid >= 0 ? uid : undefined;
+  const effectiveGid = Number.isInteger(gid) && gid >= 0 ? gid : undefined;
+  if (effectiveUid === undefined && effectiveGid === undefined) return;
+  const bestEffort = options?.bestEffort !== false;
+  try {
+    const { isScpModeClient } = require("./sftpBridge/scpBackend.cjs");
+    // SCP stat does not carry numeric uid/gid; there is nothing to restore.
+    if (isScpModeClient(client)) return;
+    if (typeof client.chown === "function") {
+      await client.chown(encodedPath, effectiveUid, effectiveGid);
+      return;
+    }
+    const sftp = await requireSftpChannel(client);
+    await new Promise((resolve, reject) => {
+      if (typeof sftp.chown === "function") {
+        sftp.chown(encodedPath, effectiveUid, effectiveGid, (err) => (err ? reject(err) : resolve()));
+        return;
+      }
+      if (typeof sftp.setstat === "function") {
+        const attrs = {};
+        if (effectiveUid !== undefined) attrs.uid = effectiveUid;
+        if (effectiveGid !== undefined) attrs.gid = effectiveGid;
+        sftp.setstat(encodedPath, attrs, (err) => (err ? reject(err) : resolve()));
+        return;
+      }
+      reject(new Error("Remote server does not support restoring file ownership"));
     });
   } catch (err) {
     if (!bestEffort) throw err;
@@ -1536,6 +1668,15 @@ async function runRemoteUploadTransaction(client, localPath, remotePath, options
     // back. Stop accepting cancellation before the final size verification so
     // a late request cannot report the completed overwrite as cancelled.
     commitPromotion();
+    // Restore ownership before mode bits: on Linux/OpenSSH, chown can clear
+    // setuid/setgid bits even when uid/gid are unchanged. Ownership is
+    // best-effort: bytes are already published and a non-root client cannot
+    // chown to another owner, so a failure must not fail the upload.
+    await restoreRemoteOwner(client, encodedPath, plan.existingUid, plan.existingGid, {
+      bestEffort: true,
+      remotePath,
+      encoding,
+    });
     // Some servers recreate the inode on OPEN|CREAT|TRUNC. Restore captured
     // permission bits after an in-place overwrite (incl. stage→in-place
     // fallback) so executable/setuid bits are not left at umask defaults.
@@ -1570,17 +1711,32 @@ async function runRemoteUploadTransaction(client, localPath, remotePath, options
   }
 
   const cleanupStage = async () => {
+    // The owner channel is already gone. unlink/delete would wait forever for
+    // a callback ssh2 never sends, and the transfer would stay on screen.
+    const channel = client?.sftp;
+    if (channel && (channel.readable === false || channel.destroyed === true)) return;
+    const removeStage = scpMode
+      ? getScpBackendForClient(client).remove(stagedLogical, {
+        recursive: false,
+        encoding,
+      })
+      : typeof client.delete === "function"
+        ? client.delete(encodedStagedPath)
+        : null;
+    if (!removeStage) return;
+    let timer = null;
     try {
-      if (scpMode) {
-        await getScpBackendForClient(client).remove(stagedLogical, {
-          recursive: false,
-          encoding,
-        });
-      } else if (typeof client.delete === "function") {
-        await client.delete(encodedStagedPath);
-      }
+      await Promise.race([
+        Promise.resolve(removeStage),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("SFTP channel closed")), 2000);
+          if (typeof timer.unref === "function") timer.unref();
+        }),
+      ]);
     } catch {
       // Best-effort cleanup of a partial stage.
+    } finally {
+      if (timer) clearTimeout(timer);
     }
   };
 
@@ -1593,6 +1749,7 @@ async function runRemoteUploadTransaction(client, localPath, remotePath, options
     throw err;
   }
 
+  let backupCleanupWarning;
   try {
     assertCanPromote();
     if (Number.isFinite(expectedSize) && expectedSize >= 0) {
@@ -1635,29 +1792,57 @@ async function runRemoteUploadTransaction(client, localPath, remotePath, options
           signal,
         ));
       assertCanPromote();
-      // Apply the old mode to the stage before promotion. A failed chmod must not
-      // replace an executable final with a non-executable file and report success.
-      await restoreRemoteMode(client, encodedStagedPath, plan.existingMode, {
-        bestEffort: false,
-      });
-      assertCanPromote();
-      await runCancelablePreflight(() => assertStagedPromotionTargetSafe(
+      const hasOwnerRestore =
+        (Number.isInteger(plan.existingUid) && plan.existingUid >= 0)
+        || (Number.isInteger(plan.existingGid) && plan.existingGid >= 0);
+      const hasModeRestore = Number.isFinite(plan.existingMode);
+      if (hasOwnerRestore) {
+        // Ownership survives the stage→final rename (same inode), so apply it to
+        // the stage before restoring mode bits (chown can clear setuid/setgid
+        // bits). Best-effort: a non-root client cannot chown to another owner.
+        await runCancelablePreflight(() => restoreRemoteOwner(
           client,
-          encodedPath,
-          remotePath,
-          plan.destinationExisted,
-          plan.destinationSnapshot,
-          signal,
+          encodedStagedPath,
+          plan.existingUid,
+          plan.existingGid,
+          {
+            bestEffort: true,
+            remotePath,
+            encoding,
+          },
         ));
-      assertCanPromote();
+        assertCanPromote();
+      }
+      // Mode restore is a remote chmod on the stage. Recheck the destination
+      // only after metadata round trips. When neither owner nor mode needs to
+      // be restored (e.g. new files), avoid an extra serial lstat RTT.
+      if (hasModeRestore) {
+        // Apply the old mode to the stage before promotion. A failed chmod must not
+        // replace an executable final with a non-executable file and report success.
+        await runCancelablePreflight(() => restoreRemoteMode(client, encodedStagedPath, plan.existingMode, {
+          bestEffort: false,
+        }));
+        assertCanPromote();
+      }
+      if (hasOwnerRestore || hasModeRestore) {
+        await runCancelablePreflight(() => assertStagedPromotionTargetSafe(
+            client,
+            encodedPath,
+            remotePath,
+            plan.destinationExisted,
+            plan.destinationSnapshot,
+            signal,
+          ));
+        assertCanPromote();
+      }
       commitPromotion();
-      await renameRemotePath(client, encodedStagedPath, encodedPath, encodedBackupPath, {
+      backupCleanupWarning = await renameRemotePath(client, encodedStagedPath, encodedPath, encodedBackupPath, {
         stagePath: stagedLogical,
         backupPath: backupLogical,
         finalPath: remotePath,
-      });
+      }, { allowBackupCleanupWarning: true });
     }
-    return { staged: true };
+    return { staged: true, ...(backupCleanupWarning ? { warning: backupCleanupWarning } : {}) };
   } catch (err) {
     if (!err?.preserveStagedUpload) {
       await cleanupStage();
@@ -1675,7 +1860,7 @@ const posixRenameAsync = (sftp, fromPath, toPath) =>
     sftp.ext_openssh_rename(fromPath, toPath, (err) => (err ? reject(err) : resolve()));
   });
 
-async function renameRemotePath(client, fromPath, toPath, backupPath = null, recoveryPaths = {}) {
+async function renameRemotePath(client, fromPath, toPath, backupPath = null, recoveryPaths = {}, options = {}) {
   const sftp = await requireSftpChannel(client);
   if (typeof sftp?.ext_openssh_rename === "function") {
     try {
@@ -1719,13 +1904,27 @@ async function renameRemotePath(client, fromPath, toPath, backupPath = null, rec
     }
 
     if (movedExistingTarget) {
-      await deleteRemoteBackupWithRetry(
-        () => client.delete(backupPath),
-        {
-          finalPath: recoveryPaths.finalPath || toPath,
-          backupPath: recoveryPaths.backupPath || backupPath,
-        },
-      );
+      try {
+        await deleteRemoteBackupWithRetry(
+          () => client.delete(backupPath),
+          {
+            finalPath: recoveryPaths.finalPath || toPath,
+            backupPath: recoveryPaths.backupPath || backupPath,
+          },
+        );
+      } catch (error) {
+        const code = error?.cause?.code;
+        // Only a confirmed permission refusal after stage -> final succeeded is
+        // a warning. Preflight recovery, failed promotion, and transport errors
+        // must still fail; never borrow an interactive shell to bypass refusal.
+        if (!options.allowBackupCleanupWarning
+          || ![3, "3", "EACCES", "EPERM", "SSH_FX_PERMISSION_DENIED"].includes(code)) {
+          throw error;
+        }
+        return `Upload completed: ${String(recoveryPaths.finalPath || toPath)}. `
+          + `Permission denied removing backup: ${String(recoveryPaths.backupPath || backupPath)}. `
+          + "The backup was retained. Check the uploaded file before removing the backup manually.";
+      }
     }
   }
 }
@@ -1808,6 +2007,7 @@ function createSessionBackedSftpClient(sessionId, sshClient, options = {}) {
     client: sshClient,
     sftp: null,
     __netcattySessionBacked: true,
+    __netcattySingleChannelSsh: !!options?.singleChannelSsh,
     __netcattySourceSessionId: options?.sourceSessionId,
     __netcattyRefHolder: refHolder,
     __netcattyDisposed: false,
@@ -1858,6 +2058,16 @@ function createSessionBackedSftpClient(sessionId, sshClient, options = {}) {
       const attrs = await statAsync(sftp, remotePath);
       return statResultFromAttrs(attrs);
     },
+    async lstat(remotePath) {
+      const sftp = await requireSftpChannel(client);
+      // Copy preflights must inspect link nodes, never their followed targets.
+      // lstatAsync falls back to STAT when LSTAT is absent, so reject first.
+      if (typeof sftp.lstat !== "function") {
+        throw Object.assign(new Error("Remote server does not support LSTAT"), { code: "ENOTSUP" });
+      }
+      const attrs = await lstatAsync(sftp, remotePath);
+      return statResultFromAttrs(attrs);
+    },
     async realPath(remotePath) {
       const sftp = await requireSftpChannel(client);
       return await realpathAsync(sftp, remotePath);
@@ -1899,6 +2109,23 @@ function createSessionBackedSftpClient(sessionId, sshClient, options = {}) {
         sftp.setstat(remotePath, { mode }, (err) => (err ? reject(err) : resolve()));
       });
     },
+    async chown(remotePath, uid, gid) {
+      const sftp = await requireSftpChannel(client);
+      await new Promise((resolve, reject) => {
+        if (typeof sftp.chown === "function") {
+          sftp.chown(remotePath, uid, gid, (err) => (err ? reject(err) : resolve()));
+          return;
+        }
+        const attrs = {};
+        if (Number.isInteger(uid) && uid >= 0) attrs.uid = uid;
+        if (Number.isInteger(gid) && gid >= 0) attrs.gid = gid;
+        if (typeof sftp.setstat === "function") {
+          sftp.setstat(remotePath, attrs, (err) => (err ? reject(err) : resolve()));
+          return;
+        }
+        reject(new Error("Remote server does not support restoring file ownership"));
+      });
+    },
     async end() {
       if (ended) return;
       ended = true;
@@ -1930,7 +2157,9 @@ async function openSftpForSession(_event, payload) {
   throwIfAborted(payload?.abortSignal);
   let sourceSessionId = sessionId;
   let source;
-  if (payload?.expectedEndpoint) {
+  if (payload?.reuseExactSessionOnly === true) {
+    source = { sessionId, ...ensureRemoteSftpSupport(sessionId) };
+  } else if (payload?.expectedEndpoint) {
     const expectedEndpoint = buildConnectionReuseEndpoint(payload.expectedEndpoint);
     source = findRemoteSftpSourceByEndpoint(
       sessionId,
@@ -1947,6 +2176,23 @@ async function openSftpForSession(_event, payload) {
     source = { sessionId, ...ensureRemoteSftpSupport(sessionId) };
   }
   const { session, sshClient } = source;
+  if (
+    session.singleChannelSsh
+    || remoteSoftwareRequiresSingleChannel(session.remoteSshVersion || sshClient?._remoteVer)
+  ) {
+    if (payload?.reuseExactSessionOnly !== true && typeof session._openDedicatedSftp === "function") {
+      const opened = await session._openDedicatedSftp(payload);
+      const client = sftpClients?.get(opened.sftpId);
+      if (client) client.__netcattySourceSessionId = sourceSessionId;
+      copySftpEncodingState(payload?.encodingStateKey, opened.sftpId);
+      return opened;
+    }
+    const err = new Error(
+      "This host is configured for single-channel SSH. Opening SFTP on the terminal connection would disconnect it.",
+    );
+    err.code = "ERR_SFTP_SINGLE_CHANNEL_BASTION";
+    throw err;
+  }
   const actualEndpoint = session._reuseEndpoint || session.connRef?.endpoint;
   const sftpId = `${sourceSessionId}-sftp-${randomUUID()}`;
   const refHolder = { id: sftpId, __sshLeaseKind: "sftp" };
@@ -1956,6 +2202,7 @@ async function openSftpForSession(_event, payload) {
   const client = createSessionBackedSftpClient(sourceSessionId, sshClient, {
     refHolder,
     sourceSessionId,
+    singleChannelSsh: !!session.singleChannelSsh,
   });
   client.__netcattyEndpointKey = session.connRef?.endpointKey || buildEndpointKey(actualEndpoint);
   const { normalizeFileProtocol } = require("./sftpBridge/scpShell.cjs");
@@ -2032,10 +2279,15 @@ async function openSftpForSession(_event, payload) {
     }
 
     try {
-      await requireSftpChannel(client, {
+      // This is a fresh client: retain the initial channel-open error instead
+      // of passing through recovery, which replaces it with a generic error.
+      const channel = await tryOpenSftpChannel(client, {
         signal: payload?.abortSignal,
         timeoutMs: payload?.timeoutMs,
       });
+      if (!hasSftpChannelApi(channel)) throw new Error("SFTP channel unavailable");
+      client.sftp = channel;
+      bindSftpChannelCleanup(client, channel);
       client.__netcattyFileProtocol = "sftp";
     } catch (sftpErr) {
       if (fileProtocol === "sftp") throw sftpErr;
@@ -2044,6 +2296,23 @@ async function openSftpForSession(_event, payload) {
         `[SFTP] openSftpForSession SFTP channel failed for ${sessionId}; falling back to SCP mode:`,
         sftpErr?.message || String(sftpErr),
       );
+      // The terminal worker has no Electron app: forward to main's logger.
+      try {
+        const source = "sftpBridge.openSftpForSession";
+        const message = `SFTP channel failed for ${sourceSessionId}; falling back to SCP mode (${fileProtocol})`;
+        if (reportSuppressedError) {
+          reportSuppressedError(source, sftpErr, message);
+        } else {
+          require("./crashLogBridge.cjs").captureDiagnostic(source, message, {
+            sessionId: sourceSessionId,
+            fileProtocol,
+            reason: sftpErr?.message || String(sftpErr),
+            reasonCode: sftpErr?.code ?? sftpErr?.level ?? undefined,
+          });
+        }
+      } catch {
+        // Diagnostic failures must not prevent the fallback.
+      }
       client.__netcattyFileProtocol = "scp";
       client.sftp = null;
       try {
@@ -2126,7 +2395,7 @@ async function runUnifiedSftpTransfer(payload, direction) {
       throw new Error(result.error);
     }
     return direction === "upload"
-      ? { success: true, transferId, remotePath: payload.remotePath }
+      ? { success: true, transferId, remotePath: payload.remotePath, ...(result.warning ? { warning: result.warning } : {}) }
       : { success: true, transferId, localPath: payload.localPath };
   } finally {
     payload.abortSignal?.removeEventListener?.("abort", cancel);
@@ -2147,6 +2416,11 @@ async function acquireUploadSftpChannel(client, options = {}) {
     return { sftp, dispose: false };
   }
   const sshClient = client?.client;
+  // Same constraint as openIsolatedSftpChannel: a second subsystem drops the login.
+  if (client?.__netcattySingleChannelSsh || sshClient?.__netcattySingleChannelSsh) {
+    const shared = await requireSftpChannel(client, options);
+    return { sftp: shared, dispose: false };
+  }
   if (sshClient && typeof sshClient.sftp === "function") {
     // Prefer a disposable channel for cancel, but never fail the whole upload
     // when MaxSessions / server policy refuses another subsystem — fall back to
@@ -2328,7 +2602,44 @@ function sendSftpProgress(sender, sessionId, label, status, detail) {
 /**
  * Connect through a chain of jump hosts for SFTP
  */
-const { createOpenConnectionApi } = require("./sftpBridge/openConnection.cjs");
+const _createOpenConnectionApi = _isElectronRuntime
+  ? null
+  : require("./sftpBridge/openConnection.cjs").createOpenConnectionApi;
+let _openConnectionApi = null;
+function getOpenConnectionApi() {
+  if (!_openConnectionApi) {
+    const createOpenConnectionApi = _createOpenConnectionApi
+      || require("./sftpBridge/openConnection.cjs").createOpenConnectionApi;
+    _openConnectionApi = createOpenConnectionApi({
+      get sftpClients() { return sftpClients; },
+      get sessions() { return sessions; },
+      get electronModule() { return electronModule; },
+      jumpConnectionsMap,
+      get SftpClient() { return getSftpClientCtor(); },
+      get SSHClient() { return getSshClientCtor(); },
+      get NetcattyAgent() { return getNetcattyAgentCtor(); },
+      keyboardInteractiveHandler, passphraseHandler,
+      hostKeyVerifier,
+      fs, path, net, Buffer, process, console, setTimeout, clearTimeout,
+      get SFTPWrapper() { return getSftpWrapper(); },
+      createProxySocket, buildSftpAlgorithms, getAvailableAgentSocket,
+      preparePrivateKeyForAuth, loadFirstIdentityFileForAuth, prepareSystemSshAgentForAuth, findAllDefaultPrivateKeysFromHelper,
+      buildAuthHandler, applyAuthToConnOpts, createKeyboardInteractiveHandler, shouldSkipKiPasswordAutoFill,
+      isKeyEncrypted, randomUUID,
+      sendSftpProgress, safeSend, authSafeSend, copySftpEncodingState, clearSftpEncodingState, normalizeEncoding,
+      resolveEncodingForRequest, updateResolvedEncoding, requireSftpChannel, realpathAsync,
+      connectSudoSftp: undefined,
+      acquireConnectionRef, releaseConnectionRef, findReusableSession, createSessionBackedSftpClient,
+      createTransport, borrowTransport, findTransportByEndpoint,
+      beginTransportDial, waitForTransportDial, completeTransportDial, failTransportDial,
+      buildEndpointKey,
+      buildChannelAdoptionKey,
+      buildConnectionReuseEndpoint,
+      resolveConnectionKeepalivePolicy,
+    });
+  }
+  return _openConnectionApi;
+}
 const {
   acquireConnectionRef,
   releaseConnectionRef,
@@ -2341,32 +2652,39 @@ const {
   completeTransportDial,
   failTransportDial,
   buildEndpointKey,
+  buildChannelAdoptionKey,
   buildConnectionReuseEndpoint,
   resolveConnectionKeepalivePolicy,
   endpointAllowsReuse,
 } = require("./sshConnectionPool.cjs");
-const openConnectionApi = createOpenConnectionApi({
-  get sftpClients() { return sftpClients; },
-  get sessions() { return sessions; },
-  get electronModule() { return electronModule; },
-  jumpConnectionsMap, SftpClient, SSHClient, NetcattyAgent, keyboardInteractiveHandler, passphraseHandler,
-  hostKeyVerifier,
-  fs, path, net, Buffer, process, console, setTimeout, clearTimeout,
-  SFTPWrapper, createProxySocket, buildSftpAlgorithms, getAvailableAgentSocket,
-  preparePrivateKeyForAuth, loadFirstIdentityFileForAuth, prepareSystemSshAgentForAuth, findAllDefaultPrivateKeysFromHelper,
-  buildAuthHandler, applyAuthToConnOpts, createKeyboardInteractiveHandler, shouldSkipKiPasswordAutoFill, passphraseHandler,
-  isKeyEncrypted, randomUUID,
-  sendSftpProgress, safeSend, authSafeSend, copySftpEncodingState, clearSftpEncodingState, normalizeEncoding,
-  resolveEncodingForRequest, updateResolvedEncoding, requireSftpChannel, realpathAsync,
-  connectSudoSftp: undefined,
-  acquireConnectionRef, releaseConnectionRef, findReusableSession, createSessionBackedSftpClient,
-  createTransport, borrowTransport, findTransportByEndpoint,
-  beginTransportDial, waitForTransportDial, completeTransportDial, failTransportDial,
-  buildEndpointKey,
-  buildConnectionReuseEndpoint,
-  resolveConnectionKeepalivePolicy,
-});
-const { connectThroughChainForSftp, connectSudoSftp, openSftp } = openConnectionApi;
+const connectThroughChainForSftp = (...args) => getOpenConnectionApi().connectThroughChainForSftp(...args);
+const connectSudoSftp = (...args) => getOpenConnectionApi().connectSudoSftp(...args);
+async function openSftp(event, options) {
+  // The main SFTP page has no explicit terminal hint. Look for the original
+  // profile of a live, temporarily authenticated terminal before dialing.
+  if (options.reuseTransport !== false) {
+    const endpoint = buildConnectionReuseEndpoint(options);
+    const source = findRemoteSftpSourceByEndpoint(options.sourceSessionId, endpoint);
+    const dedicatedDial = typeof source?.session._openDedicatedSftp === "function";
+    if (source && (source.session._sftpReuseEndpoint
+      || dedicatedDial)) {
+      try {
+        return await openSftpForSession(event, {
+          ...options,
+          sessionId: source.sessionId,
+          expectedEndpoint: options,
+          requireExactSourceSession: true,
+        });
+      } catch (error) {
+        // A dedicated dial owns its trust/lifecycle boundary. Never turn its
+        // rejection into a new login with different trust or cancellation state.
+        if (dedicatedDial) throw error;
+        // Preserve the normal fresh-connection fallback for reusable channels.
+      }
+    }
+  }
+  return getOpenConnectionApi().openSftp(event, options);
+}
 const { createFileOpsApi } = require("./sftpBridge/fileOps.cjs");
 const fileOpsApi = createFileOpsApi({
   get sftpClients() { return sftpClients; },
@@ -2398,8 +2716,33 @@ const {
   lstatSftp,
   chmodSftp,
   extractSftpArchive,
+  createSftpArchive,
   getSftpHomeDir,
 } = fileOpsApi;
+
+const packedDownloads = require("./sftpBridge/packedDownload.cjs");
+
+async function downloadPackedSftp(event, payload) {
+  const transferBridge = require("./transferBridge.cjs");
+  const lease = { sftpId: payload.sftpId, leaseId: payload.transferId };
+  const retained = transferBridge.retainSftpTransferSession(event, lease);
+  if (!retained.success) throw new Error(retained.reason);
+  try {
+    return await packedDownloads.downloadPacked({
+      client: sftpClients.get(payload.sftpId), event, payload,
+      encoding: resolveEncodingForRequest(payload.sftpId, payload.encoding),
+      execProbe: execRemoteShellCommand,
+    });
+  } finally {
+    // Adopt the renderer's existing lease ID. Idempotent release here ensures
+    // a vanished renderer cannot leave its session pinned after this operation.
+    transferBridge.releaseSftpTransferSession(event, lease);
+  }
+}
+
+function cancelPackedSftp(event, payload) {
+  packedDownloads.cancelActive(payload.transferId, event?.sender?.id);
+}
 
 function resolveRendererSftpSourceSession(channel, payload = {}) {
   if (channel === "netcatty:sftp:openForSession") return payload.sessionId || null;
@@ -2564,6 +2907,27 @@ function registerWorkerHandle(ipcMain, terminalWorkerManager, channel, ownership
  */
 function registerHandlers(ipcMain, options = {}) {
   const terminalWorkerManager = options.terminalWorkerManager || null;
+  const lifecycleApi = require("./sftpBridge/packedDownloadLifecycle.cjs");
+  // The worker's Electron shim deliberately has no BrowserWindow. Queue and
+  // owner state live only in main, where all windows can see/control them.
+  const packedLifecycle = terminalWorkerManager || electronModule?.BrowserWindow
+    ? lifecycleApi.createPackedDownloadLifecycle({
+        broadcast: (update) => require("./transferBridge.cjs").broadcastGlobalTransferEvent(update),
+        cancel: (event, transferId) => terminalWorkerManager
+          ? terminalWorkerManager.request("netcatty:sftp:cancelPacked", { transferId }, { webContentsId: event.sender.id })
+          : cancelPackedSftp(event, { transferId }),
+      })
+    : null;
+  if (packedLifecycle) {
+    lifecycleApi.setPackedDownloadLifecycle(packedLifecycle);
+    ipcMain.handle("netcatty:sftp:registerPacked", packedLifecycle.register);
+    ipcMain.handle("netcatty:sftp:finishPacked", packedLifecycle.finish);
+    ipcMain.handle("netcatty:sftp:listActivePacked", () => packedLifecycle.listActive());
+    terminalWorkerManager?.onWorkerRendererEvent?.((message) => {
+      if (message.channel === "netcatty:sftp:packedProgress") packedLifecycle.progress(message.payload);
+    });
+    terminalWorkerManager?.onWorkerExit?.((error) => packedLifecycle.workerExited(error));
+  }
   const ownership = createRendererSftpOwnership((sftpId, webContentsId) => {
     rendererSftpSourceSessions.delete(sftpId);
     return terminalWorkerManager
@@ -2594,8 +2958,15 @@ function registerHandlers(ipcMain, options = {}) {
       "netcatty:sftp:lstat",
       "netcatty:sftp:chmod",
       "netcatty:sftp:extract",
+      "netcatty:sftp:createArchive",
       "netcatty:sftp:homeDir",
     ].forEach((channel) => registerWorkerHandle(ipcMain, terminalWorkerManager, channel, ownership));
+    registerActivityHandle(ipcMain, "netcatty:sftp:downloadPacked", (event, payload) => (
+      packedLifecycle.run(event, payload, (ownerEvent, request) => terminalWorkerManager.request(
+        "netcatty:sftp:downloadPacked", request, { webContentsId: ownerEvent.sender.id },
+      ))
+    ), ownership);
+    ipcMain.handle("netcatty:sftp:cancelPacked", (_event, payload) => packedLifecycle.cancel(payload?.transferId));
     return;
   }
   [
@@ -2617,6 +2988,13 @@ function registerHandlers(ipcMain, options = {}) {
     ["netcatty:sftp:lstat", lstatSftp],
     ["netcatty:sftp:chmod", chmodSftp],
     ["netcatty:sftp:extract", extractSftpArchive],
+    ["netcatty:sftp:createArchive", createSftpArchive],
+    ["netcatty:sftp:downloadPacked", packedLifecycle
+      ? (event, payload) => packedLifecycle.run(event, payload, downloadPackedSftp)
+      : downloadPackedSftp],
+    ["netcatty:sftp:cancelPacked", packedLifecycle
+      ? (_event, payload) => packedLifecycle.cancel(payload?.transferId)
+      : cancelPackedSftp],
     ["netcatty:sftp:homeDir", getSftpHomeDir],
   ].forEach(([channel, handler]) => registerActivityHandle(ipcMain, channel, handler, ownership));
 }
@@ -2665,8 +3043,13 @@ module.exports = {
   lstatSftp,
   chmodSftp,
   extractSftpArchive,
+  createSftpArchive,
   getSftpHomeDir,
+  isValidUtf8,
+  hasThreeOrFourByteUtf8,
+  detectEncodingFromList,
   resolveEncodingForRequest,
+  _tryFastShellDirectoryDeleteForTests: tryFastShellDirectoryDelete,
   _execRemoteShellCommandForTests: execRemoteShellCommand,
   _tryRemoteSha256SumForTests: tryRemoteSha256Sum,
 };

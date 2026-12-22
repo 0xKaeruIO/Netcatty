@@ -198,3 +198,55 @@ test("App Server process keys include executable and environment identity", () =
     buildCodexAppServerKey("/a/codex", { HOME: "/b" }),
   );
 });
+
+test("prompt guard runs after the connection's own startup await and prevents the JSONL write", async () => {
+  const { createAiPrivacyService } = require("../../../shared/aiPrivacyService.cjs");
+  const privacy = createAiPrivacyService();
+  privacy.checkSession("chat");
+  const child = createFakeChild();
+  const writes = [];
+  child.stdin.on("data", (chunk) => writes.push(String(chunk)));
+  const connection = new CodexAppServerConnection({ binPath: "/bin/codex", spawnImpl: () => child });
+  let release;
+  connection.process = child;
+  connection.start = () => new Promise((resolve) => { release = resolve; });
+  const run = connection.request("turn/start", { input: [{ type: "text", text: "raw-secret" }] }, undefined, {
+    beforeSend: () => privacy.checkSession("chat"),
+  });
+  const rejected = assert.rejects(run, /start a new chat/);
+  privacy.configure({ enabled: true });
+  release();
+  await rejected;
+  assert.deepEqual(writes, []);
+  assert.equal(connection.pending.size, 0);
+  connection.close();
+});
+
+test("App Server default JSONL line limit is 64 MiB and overflow reports actionable MESSAGE_TOO_LARGE error", async () => {
+  const { MAX_JSONL_LINE_BYTES } = require("./connection.cjs");
+  assert.equal(MAX_JSONL_LINE_BYTES, 64 * 1024 * 1024);
+
+  const child = createFakeChild();
+  let fatalError = null;
+  const connection = new CodexAppServerConnection({
+    binPath: "/usr/bin/codex",
+    env: {},
+    maxJsonlLineBytes: 128,
+    onFatal: (error) => { fatalError = error; },
+    spawnImpl: () => child,
+  });
+  const startPromise = connection.start();
+  const initialize = await readJsonLine(child.stdin);
+  child.stdout.write(`${JSON.stringify({ id: initialize.id, result: {} })}\n`);
+  await startPromise;
+  await readJsonLine(child.stdin);
+
+  child.stdout.write("x".repeat(200));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+
+  assert.ok(fatalError instanceof Error);
+  assert.equal(fatalError.code, "MESSAGE_TOO_LARGE");
+  assert.match(fatalError.message, /Codex App Server message exceeded 128 bytes/);
+  assert.match(fatalError.message, /Start a new chat or fork/i);
+  connection.close();
+});

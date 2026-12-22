@@ -6,11 +6,14 @@ import { sessionCapabilitiesStore } from '../../application/state/sessionCapabil
 import { useSystemManagerBackend } from '../../application/state/useSystemManagerBackend';
 import { isTerminalSessionEligibleForSftpReuse } from '../../application/state/terminalConnectionReuse';
 import { resolveSystemSidebarSession } from '../../domain/systemManager/resolveSystemSession';
+
 import type { TerminalContextReader } from '../../domain/terminalContextRead';
 import { useSystemCapabilitiesWarmup } from '../../application/state/useSystemManager';
 import { cn } from '../../lib/utils';
 import type { Host, TerminalSession, Workspace } from '../../types';
 import { resolveTerminalHibernateEnabled } from '../../domain/terminalHibernate';
+import { isRemoteDesktopProtocol } from '../../domain/remoteDesktop';
+import { resolveTerminalSftpHost } from '../../domain/sftpTerminalIdentity';
 import { shouldMeasureTerminalLayerLayout } from '../terminalPaneVisibility';
 import { TerminalLayerView } from './TerminalLayerView';
 import { useTerminalAiContexts } from '../../application/state/useTerminalAiContexts';
@@ -25,6 +28,7 @@ import {
   collectSidePanelPanes,
   type SidePanelLayout,
 } from '../../domain/sidePanelLayout';
+import type { PaneMagnificationTarget } from '../../domain/paneMagnification';
 
 type StableRef = React.MutableRefObject<Record<string, any>>;
 
@@ -47,9 +51,18 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
   const sessions = s.sessions as TerminalSession[];
   const sessionHostsMap = s.sessionHostsMap as Map<string, Host>;
   const sftpHostForTab = s.sftpHostForTab as Map<string, Host>;
+  const sftpHostSourceSessionForTab = s.sftpHostSourceSessionForTab as Map<string, string>;
+  const sftpAuthHostBySessionId = s.sftpAuthHostBySessionId as Map<string, Host>;
   const sidePanelOpenTabs = s.sidePanelOpenTabs as Map<string, SidePanelTab>;
   const sidePanelLayouts = s.sidePanelLayouts as Map<string, SidePanelLayout>;
+  const magnifiedPanesByTab = s.magnifiedPanesByTab as ReadonlyMap<string, PaneMagnificationTarget>;
   const showHostTreeSidebar = s.showHostTreeSidebar as boolean | undefined;
+
+  const activeMagnifiedPane = useMemo(() => {
+    if (!activeTabId) return null;
+    const target = magnifiedPanesByTab.get(activeTabId);
+    return target ? { tabId: activeTabId, target } : null;
+  }, [activeTabId, magnifiedPanesByTab]);
 
   const activeWorkspace = useMemo(
     () => (activeTabId ? workspaceById.get(activeTabId) : undefined),
@@ -64,7 +77,11 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
   const hibernateHiddenTabs = resolveTerminalHibernateEnabled(s.terminalSettings);
   const localWorkspaceIds = useMemo(() => new Set(
     sessions
-      .filter((session) => session.workspaceId && sessionHostsMap.get(session.id)?.protocol === 'local')
+      .filter((session) =>
+        session.workspaceId
+        && (sessionHostsMap.get(session.id)?.protocol === 'local'
+          || isRemoteDesktopProtocol(session.protocol)),
+      )
       .map((session) => session.workspaceId as string),
   ), [sessionHostsMap, sessions]);
   const shouldKeepHiddenWorkspaceLaidOut = useCallback(
@@ -93,6 +110,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     dropHint,
     findSplitNode,
     handleWorkspaceDrop,
+    handleWorkspacePanePointerDrop,
     resizing,
     setDropHint,
     setResizing,
@@ -106,9 +124,14 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     activeSession,
     activeWorkspace,
     isFocusMode,
+    hasMagnifiedPane: !!activeWorkspace && activeWorkspace.id === activeMagnifiedPane?.tabId,
     shouldKeepHiddenWorkspaceLaidOut,
     onAddSessionToWorkspace: s.onAddSessionToWorkspace,
     onCreateWorkspaceFromSessions: s.onCreateWorkspaceFromSessions,
+    onMoveWorkspacePane: s.onMoveWorkspacePane,
+    draggingSession: s.draggingSessionId
+      ? sessions.find((session) => session.id === s.draggingSessionId) ?? null
+      : null,
     onSetDraggingSessionId: s.onSetDraggingSessionId,
     onUpdateSplitSizes: s.onUpdateSplitSizes,
     sessions,
@@ -134,14 +157,19 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
 
   const sftpActiveHost = useMemo((): Host | null => {
     if (!isSftpOpenForCurrentTab || !activeTabId) return null;
-    if (activeWorkspace && focusedSessionId) {
-      return sessionHostsMap.get(focusedSessionId) ?? sftpHostForTab.get(activeTabId) ?? null;
-    }
-    if (activeSession) {
-      return sessionHostsMap.get(activeSession.id) ?? sftpHostForTab.get(activeTabId) ?? null;
-    }
-    return sftpHostForTab.get(activeTabId) ?? null;
-  }, [activeSession, activeTabId, activeWorkspace, focusedSessionId, isSftpOpenForCurrentTab, sessionHostsMap, sftpHostForTab]);
+    const sessionId = activeWorkspace ? focusedSessionId : activeSession?.id;
+    const sessionHost = sessionId ? sessionHostsMap.get(sessionId) : null;
+    const stored = sftpHostForTab.get(activeTabId);
+    const authHost = sessionId && sftpHostSourceSessionForTab.has(activeTabId)
+      ? sftpAuthHostBySessionId.get(sessionId)
+      : undefined;
+    return resolveTerminalSftpHost({
+      sessionHost,
+      storedHost: stored,
+      authenticatedHost: authHost,
+      followsTerminal: sftpHostSourceSessionForTab.has(activeTabId),
+    });
+  }, [activeSession?.id, activeTabId, activeWorkspace, focusedSessionId, isSftpOpenForCurrentTab, sessionHostsMap, sftpAuthHostBySessionId, sftpHostForTab, sftpHostSourceSessionForTab]);
 
   // Keep the same-endpoint SSH session id across disconnected/connecting so
   // SftpSidePanel can observe status transitions and rebind after Start over.
@@ -155,11 +183,14 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     const sessionHost = sessionHostsMap.get(session.id);
     if (!sessionHost) return null;
     const sameEndpoint =
-      sessionHost.hostname === sftpActiveHost.hostname
+      sessionHost.id === sftpActiveHost.id
+      && sessionHost.hostname === sftpActiveHost.hostname
       && (sessionHost.port || 22) === (sftpActiveHost.port || 22)
-      && (sessionHost.username || 'root') === (sftpActiveHost.username || 'root');
+      && ((sessionHost.username || 'root') === (sftpActiveHost.username || 'root')
+        || (activeTabId && sftpHostSourceSessionForTab.has(activeTabId)
+          && sftpAuthHostBySessionId.get(session.id) === sftpActiveHost));
     return sameEndpoint ? session.id : null;
-  }, [activeSession?.id, activeWorkspace, focusedSessionId, isSftpOpenForCurrentTab, sessions, sessionHostsMap, sftpActiveHost]);
+  }, [activeSession?.id, activeTabId, activeWorkspace, focusedSessionId, isSftpOpenForCurrentTab, sessions, sessionHostsMap, sftpActiveHost, sftpAuthHostBySessionId, sftpHostSourceSessionForTab]);
 
   const linkedTerminalSessionIdForSftp = useMemo((): string | null => {
     if (!isSftpOpenForCurrentTab) return null;
@@ -188,7 +219,8 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     )
     : undefined;
   const activeTerminalCwdTrusted = activeTerminalCwdSource === 'osc7'
-    || activeTerminalCwdSource === 'backend-strict';
+    || activeTerminalCwdSource === 'backend-strict'
+    || activeTerminalCwdSource === 'inferred';
   void terminalCwdVersion;
 
   const historySessionId = effectiveFocusedSessionId;
@@ -302,7 +334,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     sidePanelLiveStore.update(sidePanelLiveSnapshot);
   }, [sidePanelLiveSnapshot]);
 
-  const { aiContextsByTabId, resolveAIExecutorContext } = useTerminalAiContexts({
+  const { aiContextsByTabId, appTerminalInfos, resolveAIExecutorContext } = useTerminalAiContexts({
     hosts: s.hosts,
     hostsRef: s.hostsRef,
     portForwardingRules: s.portForwardingRules,
@@ -375,6 +407,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     Set,
     setDropHint,
     setSftpHostForTab: s.setSftpHostForTab,
+    setSftpHostSourceSessionForTab: s.setSftpHostSourceSessionForTab,
     setSftpInitialLocationForTab: s.setSftpInitialLocationForTab,
     setSftpPendingUploadsForTab: s.setSftpPendingUploadsForTab,
     setAiMountedTabIds: s.setAiMountedTabIds,
@@ -388,6 +421,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     setWorkspaceArea,
     sidePanelPosition: s.sidePanelPosition,
     sidePanelWidth: s.sidePanelWidth,
+    sidePanelHeight: s.sidePanelHeight,
     sftpActiveHost,
     sftpHostForTab,
     sftpPaneClosedTabIdsRef: s.sftpPaneClosedTabIdsRef,
@@ -421,6 +455,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     AIChatPanelsHost: s.AIChatPanelsHost,
     AISidePanelStateRoot: s.AISidePanelStateRoot,
     aiContextsByTabId,
+    appTerminalInfos,
     Array: s.Array,
     Button: s.Button,
     cn,
@@ -446,6 +481,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     followAppTerminalTheme: s.followAppTerminalTheme,
     handleHistoryPaste: s.handleHistoryPaste,
     handleHistoryDelete: s.handleHistoryDelete,
+    handleHistoryClear: s.handleHistoryClear,
     handleHistoryRun: s.handleHistoryRun,
     handleFocusSidePanelPane: s.handleFocusSidePanelPane,
     handleMagnifySidePanelPane: s.handleMagnifySidePanelPane,
@@ -472,7 +508,12 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     handleFontWeightChangeForFocusedSession: themeState.handleFontWeightChangeForFocusedSession,
     handleFontWeightResetForFocusedSession: themeState.handleFontWeightResetForFocusedSession,
     handleOpenAI: s.handleOpenAI,
+    handleFocusAIScopeTarget: s.handleFocusAIScopeTarget,
     handleOpenNotes: s.handleOpenNotes,
+    getActiveTerminalSessionId: s.getActiveTerminalSessionId,
+    handleSwitchSidePanelTab: s.handleSwitchSidePanelTab,
+    handleWithdrawPluginSidebarPane: s.handleWithdrawPluginSidebarPane,
+    handleOpenBrowser: s.handleOpenBrowser,
     handleOpenSystem: s.handleOpenSystem,
     handleOpenHistory: s.handleOpenHistory,
     handleOpenScripts: s.handleOpenScripts,
@@ -497,6 +538,8 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     handleSftpInitialLocationApplied: s.handleSftpInitialLocationApplied,
     persistSidePanelWidth: s.persistSidePanelWidth,
     setSidePanelWidth: s.setSidePanelWidth,
+    persistSidePanelHeight: s.persistSidePanelHeight,
+    setSidePanelHeight: s.setSidePanelHeight,
     handleSnippetClickForFocusedSession: s.handleSnippetClickForFocusedSession,
     handleSnippetFromPanel: s.handleSnippetFromPanel,
     handleRunScriptFromPanel: s.handleRunScriptFromPanel,
@@ -522,30 +565,36 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     handleToggleWorkspaceComposeBar: s.handleToggleWorkspaceComposeBar,
     handleUpdateHost: s.handleUpdateHost,
     handleWorkspaceDrop,
+    handleWorkspacePanePointerDrop,
     hosts: s.hosts,
     hotkeyScheme: s.hotkeyScheme,
     disableTerminalFontZoom: s.disableTerminalFontZoom,
     restoreTerminalCwd: s.restoreTerminalCwd,
     identities: s.identities,
     isBroadcastEnabled: s.isBroadcastEnabled,
+    isComposeSendToAll: s.isComposeSendToAll,
+    onToggleComposeSendTarget: s.onToggleComposeSendTarget,
     isComposeBarOpen: s.isComposeBarOpen,
     isFocusMode,
     isSidePanelOpenForCurrentTab,
     isTerminalLayerVisible,
+    isVaultInitialized: s.isVaultInitialized,
     keyBindings: s.keyBindings,
     keys: s.keys,
     knownHosts: s.knownHosts,
     MessageSquare: s.MessageSquare,
-    magnifiedPane: s.magnifiedPane,
+    magnifiedPane: activeMagnifiedPane,
     mountedAiTabIds: s.mountedAiTabIds,
     mountedSftpTabIds: s.mountedSftpTabIds,
     notesMountedTabIds: s.notesMountedTabIds,
+    browserMountedTabIds: s.browserMountedTabIds,
     notesOpenNoteByTab: s.notesOpenNoteByTab,
     NotesManager: s.NotesManager,
     scriptsMountedTabIds: s.scriptsMountedTabIds,
     systemMountedTabIds: s.systemMountedTabIds,
     themeMountedTabIds: s.themeMountedTabIds,
     onConnectToHost: s.onConnectToHost,
+    onConnectRemoteDesktop: s.onConnectRemoteDesktop,
     onCreateLocalTerminal: s.onCreateLocalTerminal,
     onHotkeyAction: s.onHotkeyAction,
     onReorderWorkspaceSessions: s.onReorderWorkspaceSessions,
@@ -559,6 +608,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     onRequestAddToWorkspace: s.onRequestAddToWorkspace,
     onAppendHostToWorkspace: s.onAppendHostToWorkspace,
     onSetWorkspaceFocusedSession: s.onSetWorkspaceFocusedSession,
+    onSetWorkspaceAnchorChat: s.onSetWorkspaceAnchorChat,
     onStartSessionRename: s.onStartSessionRename,
     onSubmitSessionRename: s.onSubmitSessionRename,
     onRemoveSessionFromWorkspace: s.onRemoveSessionFromWorkspace,
@@ -566,8 +616,10 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     onOpenVaultHostFromChat: s.onOpenVaultHostFromChat,
     onOpenVaultSectionFromChat: s.onOpenVaultSectionFromChat,
     onOpenVaultSnippetFromChat: s.onOpenVaultSnippetFromChat,
+    onSaveWorkspaceLayoutAsDefault: s.onSaveWorkspaceLayoutAsDefault,
     onStartSessionDrag: s.onStartSessionDrag,
     onEndSessionDrag: s.onEndSessionDrag,
+    onDropWorkspacePane: handleWorkspacePanePointerDrop,
     onSplitSession: s.onSplitSession,
     onToggleWorkspaceViewMode: s.onToggleWorkspaceViewMode,
     Palette: s.Palette,
@@ -583,6 +635,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     ScriptsSidePanel: s.ScriptsSidePanel,
     sessionChainHostsMap: s.sessionChainHostsMap,
     sessionHostsMap,
+    sftpAuthHostBySessionId,
     resolvedSessionHostIds: s.resolvedSessionHostIds,
     sessionLogConfig: s.sessionLogConfig,
     sessionSudoAutofillPasswordsMap: s.sessionSudoAutofillPasswordsMap,
@@ -609,6 +662,7 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     sftpUseCompressedUpload: s.sftpUseCompressedUpload,
     sidePanelPosition: s.sidePanelPosition,
     sidePanelWidth: s.sidePanelWidth,
+    sidePanelHeight: s.sidePanelHeight,
     sidePanelOpenTabs,
     sidePanelLayouts,
     snippetPackages: s.snippetPackages,
@@ -635,6 +689,11 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     validAIScopeTargetIds: s.validAIScopeTargetIds,
     workspaceBroadcastHandlersRef: s.workspaceBroadcastHandlersRef,
     workspaceById,
+    isGlobalBroadcastEnabled: s.isGlobalBroadcastEnabled,
+    isGlobalComposeSendToAll: s.isGlobalComposeSendToAll,
+    onToggleGlobalComposeSendTarget: s.onToggleGlobalComposeSendTarget,
+    canUseGlobalBroadcast: s.canUseGlobalBroadcast,
+    onToggleGlobalBroadcast: s.onToggleGlobalBroadcastRef.current,
     // AI scope maintenance (merge/dissolve handoff) needs the full list; do not
     // rely on workspaceById alone — SidePanelStateRoot reads ctx.workspaces.
     workspaces: s.workspaces,
@@ -645,9 +704,17 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     workspaceRectsById,
     X: s.X,
     Zap: s.Zap,
-    // stableRef fields are intentionally omitted from deps — they update every parent render.
+    // Re-read stableRef fields whenever TerminalLayerInner publishes a new
+    // stableRef.current snapshot (`s`); tab-switch / CWD re-renders keep `s`
+    // identical. Also list vault/auth fields explicitly in case a harness
+    // mutates stableRef.current in place.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }), [
+    s,
+    s.isVaultInitialized,
+    s.keys,
+    s.identities,
+    s.knownHosts,
     activeHostIdForSidebar,
     activeResizers,
     activeSidePanelLayout,
@@ -658,25 +725,33 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     activeTerminalSessionIdForSftp,
     activeWorkspace,
     aiContextsByTabId,
+    appTerminalInfos,
     computeSplitHint,
     dropHint,
+    s.draggingSessionId,
     focusedHost,
     focusedSessionId,
     s.restoreTerminalCwd,
     handleWorkspaceDrop,
+    handleWorkspacePanePointerDrop,
     handleTerminalContextReaderChange,
     hibernateHiddenTabs,
     historySessionId,
+    s.isComposeBarOpen,
     isFocusMode,
     isSidePanelOpenForCurrentTab,
     isTerminalLayerVisible,
-    s.magnifiedPane,
+    activeMagnifiedPane,
     resizing,
     resolveAIExecutorContext,
     sessionHostsMap,
     sidePanelLayouts,
     s.resolvedSessionHostIds,
     sessions,
+    // Dock geometry lives in stableRef state; without these deps the memoized
+    // ctx keeps stale values after dock-cycle / bottom-height-drag updates.
+    s.sidePanelHeight,
+    s.sidePanelPosition,
     s.terminalSettings,
     showHostTreeSidebar,
     sftpActiveHost,
@@ -691,6 +766,9 @@ export function TerminalLayerTabBridge({ stableRef }: { stableRef: StableRef }) 
     s.terminalTheme,
     s.resolveSessionAppearance,
     s.hostMap,
+    s.isGlobalBroadcastEnabled,
+    s.canUseGlobalBroadcast,
+    s.onToggleGlobalBroadcastRef,
   ]);
 
   return <TerminalLayerView ctx={ctx} />;

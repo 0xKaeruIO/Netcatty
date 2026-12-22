@@ -14,6 +14,8 @@ const crypto = require("node:crypto");
 // root. Shared temp roots fall back to a stable directory under the user's home
 // so another OS user cannot claim Netcatty's path before startup.
 const NETCATTY_TEMP_DIR_NAME = "Netcatty";
+const MANAGED_TEMP_MARKER = ".netcatty-managed-temp";
+const ACTIVE_WORKSPACE_NAME = /^\d+_\d+_active-workspace-(\d+)-[a-f0-9]{32}-[A-Za-z0-9_-]+$/;
 const MAX_TOOL_OUTPUT_TEMP_CHARS = 4_000_000;
 const MAX_TOOL_OUTPUT_TEMP_BYTES = 8_000_000;
 const TOOL_OUTPUT_ORPHAN_TTL_MS = 30 * 60 * 1_000;
@@ -23,13 +25,12 @@ const TOOL_OUTPUT_MAX_HANDLES_PER_SESSION = 64;
 const TOOL_OUTPUT_MAX_CHARS_PER_SESSION = 8_000_000;
 const TOOL_OUTPUT_MAX_HANDLES_GLOBAL = 256;
 const TOOL_OUTPUT_MAX_CHARS_GLOBAL = 32_000_000;
-const TOOL_OUTPUT_READ_MAX_CHARS = 12_000;
-const TOOL_OUTPUT_SEARCH_CONTEXT_CHARS = 320;
-const TOOL_OUTPUT_SEARCH_MAX_MATCHES = 20;
 const TOOL_OUTPUT_SIGNING_KEY_FILE = ".tool-output-signing-key";
 const TOOL_OUTPUT_TEMP_DIR_REBOUND = "NETCATTY_TEMP_DIR_REBOUND";
 
 // Cached temp directory path
+let customTempDir = null;
+let tempDirPreferenceFile = null;
 let cachedTempDir = null;
 let cachedTempDirIdentity = null;
 let tempFileCounter = 0;
@@ -294,6 +295,115 @@ function resolvePrivateTempDir(systemTempDir = os.tmpdir(), homeDir = os.homedir
   return path.join(homeDir, ".netcatty", "tmp", NETCATTY_TEMP_DIR_NAME);
 }
 
+function validateTempRoot(input) {
+  if (typeof input !== "string" || !input.trim() || input.includes("\0") || !path.isAbsolute(input.trim())) {
+    throw new Error("Please enter an absolute directory path.");
+  }
+  const selected = path.normalize(path.resolve(input.trim()));
+  const dir = path.basename(selected) === NETCATTY_TEMP_DIR_NAME
+    ? selected : path.join(selected, NETCATTY_TEMP_DIR_NAME);
+  // Reject symlinked ancestors before creating anything beneath them.
+  let parent = dir;
+  while (!fs.existsSync(parent)) {
+    const next = path.dirname(parent);
+    if (next === parent) break;
+    parent = next;
+  }
+  const realParent = fs.realpathSync(parent);
+  if (path.normalize(realParent) !== path.normalize(parent)) {
+    throw new Error("Temporary directory must not traverse symbolic links.");
+  }
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const entries = fs.readdirSync(dir);
+  const hasMarker = entries.includes(MANAGED_TEMP_MARKER)
+    && fs.lstatSync(path.join(dir, MANAGED_TEMP_MARKER)).isFile();
+  if (entries.length && !hasMarker) {
+    throw new Error("Existing Netcatty directory is not empty and is not managed by Netcatty.");
+  }
+  const stat = assertSafeTempDir(dir);
+  if (!hasMarker) {
+    fs.writeFileSync(path.join(dir, MANAGED_TEMP_MARKER), "", { flag: "wx", mode: 0o600 });
+  }
+  return { dir, identity: { dev: stat.dev, ino: stat.ino } };
+}
+
+function rebindTempRoot(custom, validated) {
+  customTempDir = custom;
+  cachedTempDir = validated.dir;
+  cachedTempDirIdentity = validated.identity;
+  tempDirRebindGeneration += 1;
+  toolOutputSigningKeyPromise = Promise.resolve(null);
+}
+
+function isCurrentTempRoot(custom, validated) {
+  return customTempDir === custom && cachedTempDir === validated.dir
+    && cachedTempDirIdentity?.dev === validated.identity.dev
+    && cachedTempDirIdentity?.ino === validated.identity.ino;
+}
+
+function configureTempDirPreference(electronModule) {
+  tempDirPreferenceFile = path.join(electronModule.app.getPath("userData"), "temp-dir-pref.json");
+  customTempDir = null;
+  cachedTempDir = null;
+  cachedTempDirIdentity = null;
+  try {
+    const pref = JSON.parse(fs.readFileSync(tempDirPreferenceFile, "utf8"));
+    if (pref.customTempDir != null) {
+      const validated = validateTempRoot(pref.customTempDir);
+      rebindTempRoot(validated.dir, validated);
+    }
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("[TempDir] Invalid temp directory preference:", error.message);
+  }
+}
+
+function writeTempDirPreference(custom) {
+  if (!tempDirPreferenceFile) throw new Error("Temp directory preferences are unavailable.");
+  const pending = `${tempDirPreferenceFile}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.pending`;
+  try {
+    fs.writeFileSync(pending, JSON.stringify({ customTempDir: custom }), { mode: 0o600, flag: "wx" });
+    fs.renameSync(pending, tempDirPreferenceFile);
+  } finally {
+    try { fs.unlinkSync(pending); } catch {}
+  }
+}
+
+function applyCustomTempDir(input) {
+  if (input) {
+    const validated = validateTempRoot(input);
+    if (isCurrentTempRoot(validated.dir, validated)) return validated.dir;
+    rebindTempRoot(validated.dir, validated);
+    return validated.dir;
+  }
+  const dir = resolvePrivateTempDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = assertSafeTempDir(dir);
+  rebindTempRoot(null, { dir, identity: { dev: stat.dev, ino: stat.ino } });
+  return dir;
+}
+
+function setCustomTempDir(input) {
+  const validated = validateTempRoot(input);
+  assertSafeTempDir(validated.dir, validated.identity);
+  if (isCurrentTempRoot(validated.dir, validated)) return validated.dir;
+  writeTempDirPreference(validated.dir);
+  rebindTempRoot(validated.dir, validated);
+  return validated.dir;
+}
+
+function resetCustomTempDir() {
+  const dir = resolvePrivateTempDir();
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const stat = assertSafeTempDir(dir);
+  const validated = { dir, identity: { dev: stat.dev, ino: stat.ino } };
+  writeTempDirPreference(null);
+  rebindTempRoot(null, validated);
+  return dir;
+}
+
+function getCustomTempDir() { return customTempDir; }
+function getDefaultTempDir() { return resolvePrivateTempDir(); }
+
 /**
  * Get the Netcatty temp directory path
  * Creates the directory if it doesn't exist
@@ -318,12 +428,18 @@ function getTempDir() {
     }
   }
   
-  const netcattyTempDir = resolvePrivateTempDir();
+  const netcattyTempDir = customTempDir || resolvePrivateTempDir();
   
   try {
     if (!fs.existsSync(netcattyTempDir)) {
       fs.mkdirSync(netcattyTempDir, { recursive: true, mode: 0o700 });
       console.log(`[TempDir] Created Netcatty temp directory: ${netcattyTempDir}`);
+    }
+    if (customTempDir) {
+      const validated = validateTempRoot(customTempDir);
+      cachedTempDir = validated.dir;
+      cachedTempDirIdentity = validated.identity;
+      return validated.dir;
     }
     const safeStat = assertSafeTempDir(netcattyTempDir);
     cachedTempDir = netcattyTempDir;
@@ -377,13 +493,22 @@ async function getTempDirInfo() {
     let fileCount = 0;
     
     for (const file of files) {
+      if (file === MANAGED_TEMP_MARKER) continue;
       if (file === TOOL_OUTPUT_SIGNING_KEY_FILE) continue;
       try {
         const filePath = path.join(tempDir, file);
-        const stat = await fs.promises.stat(filePath);
-        if (stat.isFile()) {
-          totalSize += stat.size;
-          fileCount++;
+        const pending = [filePath];
+        while (pending.length) {
+          const current = pending.pop();
+          // Archives may contain symbolic links. Never include their targets in
+          // the managed directory's usage or follow them outside the temp root.
+          const stat = await fs.promises.lstat(current);
+          if (stat.isDirectory()) {
+            for (const child of await fs.promises.readdir(current)) pending.push(path.join(current, child));
+          } else if (stat.isFile() || stat.isSymbolicLink()) {
+            totalSize += stat.size;
+            fileCount++;
+          }
         }
       } catch {
         // Skip files that can't be stat'd
@@ -392,6 +517,8 @@ async function getTempDirInfo() {
     
     return {
       path: tempDir,
+      isCustom: Boolean(customTempDir),
+      defaultPath: resolvePrivateTempDir(),
       totalSize,
       fileCount,
     };
@@ -399,6 +526,8 @@ async function getTempDirInfo() {
     console.error(`[TempDir] Failed to get temp dir info:`, err.message);
     return {
       path: tempDir,
+      isCustom: Boolean(customTempDir),
+      defaultPath: resolvePrivateTempDir(),
       totalSize: 0,
       fileCount: 0,
     };
@@ -420,12 +549,16 @@ async function clearTempDir() {
     const files = await fs.promises.readdir(tempDir);
     
     for (const file of files) {
+      if (file === MANAGED_TEMP_MARKER) continue;
       if (file === TOOL_OUTPUT_SIGNING_KEY_FILE && !resetUnavailableSigningKey) continue;
       try {
         const filePath = path.join(tempDir, file);
-        const stat = await fs.promises.stat(filePath);
-        
-        if (stat.isFile()) {
+        const stat = await fs.promises.lstat(filePath);
+        // The worker and main process share this directory. A workspace's
+        // owner is encoded in its atomic directory name, so cleanup cannot
+        // race a separately written lock file during creation.
+        if (stat.isDirectory() && isActiveTempWorkspace(file)) continue;
+        if (stat.isFile() || stat.isSymbolicLink()) {
           await fs.promises.unlink(filePath);
           deletedCount++;
           console.log(`[TempDir] Deleted: ${file}`);
@@ -463,6 +596,40 @@ function getTempFilePath(fileName) {
   tempFileCounter = (tempFileCounter + 1) % 1000000;
   const safeFileName = fileName.replace(/[<>:"/\\|?*]/g, "_");
   return path.join(tempDir, `${timestamp}_${tempFileCounter}_${safeFileName}`);
+}
+
+function isActiveTempWorkspace(fileName) {
+  const match = ACTIVE_WORKSPACE_NAME.exec(fileName);
+  if (!match) return false;
+  const pid = Number(match[1]);
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  try { process.kill(pid, 0); return true; }
+  catch (error) { return error.code !== "ESRCH"; } // Be conservative if process visibility is denied.
+}
+
+/** A private, managed workspace which Settings can count and clear after its owner exits. */
+function createManagedTempDirectory(label) {
+  if (!/^[A-Za-z0-9_-]+$/.test(label)) throw new Error("Invalid temporary workspace label");
+  const directory = getTempFilePath(`active-workspace-${process.pid}-${crypto.randomBytes(16).toString("hex")}-${label}`);
+  fs.mkdirSync(directory, { mode: 0o700 });
+  const identity = fs.lstatSync(directory);
+  let released = false;
+  return {
+    path: directory,
+    async dispose() {
+      if (released) return;
+      released = true;
+      const actual = await fs.promises.lstat(directory).catch(error => {
+        if (error.code !== "ENOENT") throw error;
+      });
+      if (!actual || actual.dev !== identity.dev || actual.ino !== identity.ino) return;
+      // Release the live-process protection before removal. Failed cleanup is
+      // then visible and removable in Settings even while this process lives.
+      const finished = path.join(path.dirname(directory), path.basename(directory).replace("_active-workspace-", "_finished-workspace-"));
+      await fs.promises.rename(directory, finished);
+      await fs.promises.rm(finished, { recursive: true, force: true, maxRetries: 3 });
+    },
+  };
 }
 
 function getTransferTempFilePath(transferId, fileName) {
@@ -921,96 +1088,39 @@ async function cleanupExpiredToolOutputFiles(now = Date.now()) {
   return deletedCount;
 }
 
-function safeUtf16SliceBounds(content, requestedStart, requestedEnd) {
-  let start = Math.min(content.length, Math.max(0, requestedStart));
-  let end = Math.min(content.length, Math.max(start, requestedEnd));
-  const isHigh = value => value >= 0xd800 && value <= 0xdbff;
-  const isLow = value => value >= 0xdc00 && value <= 0xdfff;
-  if (start > 0 && start < content.length && isLow(content.charCodeAt(start))) start -= 1;
-  if (end > start && end < content.length && isHigh(content.charCodeAt(end - 1))) end -= 1;
-  return [start, end];
-}
-
-async function readToolOutputChunk(content, request) {
-  const storedChars = content.length;
-  const requestedMax = Number.isFinite(request?.maxChars) ? Math.floor(request.maxChars) : TOOL_OUTPUT_READ_MAX_CHARS;
-  const maxChars = Math.min(TOOL_OUTPUT_READ_MAX_CHARS, Math.max(1, requestedMax));
-  const mode = request?.mode ?? "head";
-
-  if (mode === "search") {
-    const query = String(request?.query ?? "");
-    if (!query) {
-      return { mode, content: "Search query is required.", totalChars: storedChars, startOffset: 0, endOffset: 0, nextOffset: 0, hasMore: false, matchOffsets: [] };
-    }
-    const haystack = content.toLocaleLowerCase();
-    const needle = query.toLocaleLowerCase();
-    const offsets = [];
-    let cursor = Math.max(0, Math.floor(request?.offset ?? 0));
-    while (offsets.length < TOOL_OUTPUT_SEARCH_MAX_MATCHES) {
-      const match = haystack.indexOf(needle, cursor);
-      if (match < 0) break;
-      offsets.push(match);
-      cursor = match + Math.max(1, needle.length);
-    }
-    const excerpts = [];
-    const renderedOffsets = [];
-    let renderedChars = 0;
-    for (const match of offsets) {
-      const [start, end] = safeUtf16SliceBounds(content, match - TOOL_OUTPUT_SEARCH_CONTEXT_CHARS, match + query.length + TOOL_OUTPUT_SEARCH_CONTEXT_CHARS);
-      const excerpt = `[match offset=${match}]\n${content.slice(start, end)}`;
-      const separator = excerpts.length > 0 ? "\n\n" : "";
-      const available = maxChars - renderedChars - separator.length;
-      if (available <= 0) break;
-      if (excerpt.length > available) {
-        if (excerpts.length > 0) break;
-        const [, safeEnd] = safeUtf16SliceBounds(excerpt, 0, available);
-        excerpts.push(excerpt.slice(0, safeEnd));
-        renderedOffsets.push(match);
-        renderedChars += safeEnd;
-        break;
-      }
-      excerpts.push(excerpt);
-      renderedOffsets.push(match);
-      renderedChars += separator.length + excerpt.length;
-    }
-    const nextOffset = renderedOffsets.length
-      ? renderedOffsets[renderedOffsets.length - 1] + Math.max(1, query.length)
-      : storedChars;
-    return {
-      mode,
-      content: excerpts.join("\n\n") || `No matches found for "${query}".`,
-      totalChars: storedChars,
-      startOffset: Math.max(0, Math.floor(request?.offset ?? 0)),
-      endOffset: nextOffset,
-      nextOffset,
-      hasMore: haystack.indexOf(needle, nextOffset) >= 0,
-      matchOffsets: renderedOffsets,
-    };
-  }
-
-  let startOffset = mode === "tail"
-    ? Math.max(0, storedChars - maxChars)
-    : mode === "range" ? Math.min(storedChars, Math.max(0, Math.floor(request?.offset ?? 0))) : 0;
-  const readStart = Math.max(0, startOffset - 1);
-  const window = content.slice(readStart, Math.min(storedChars, readStart + maxChars + 2));
-  const relativeStart = startOffset - readStart;
-  const [safeStart, safeEnd] = safeUtf16SliceBounds(window, relativeStart, relativeStart + maxChars);
-  startOffset = readStart + safeStart;
-  const chunk = window.slice(safeStart, safeEnd);
-  const endOffset = startOffset + chunk.length;
-  return { mode, content: chunk, totalChars: storedChars, startOffset, endOffset, nextOffset: endOffset, hasMore: endOffset < storedChars };
-}
-
 /**
  * Register IPC handlers
  */
-function registerHandlers(ipcMain, shell, electronModule) {
+function registerHandlers(ipcMain, shell, electronModule, terminalWorkerManager, options = {}) {
   configureToolOutputSigningKey(electronModule);
   void cleanupExpiredToolOutputFiles();
   ipcMain.handle("netcatty:tempdir:getInfo", async () => {
     return getTempDirInfo();
   });
   
+  ipcMain.handle("netcatty:tempdir:choose", async () => {
+    const result = await electronModule.dialog.showOpenDialog({ properties: ["openDirectory", "createDirectory"] });
+    return result.canceled ? null : (result.filePaths[0] || null);
+  });
+  ipcMain.handle("netcatty:tempdir:setCustom", (_event, dir) => {
+    try {
+      const result = setCustomTempDir(dir);
+      terminalWorkerManager?.setCustomTempDir(result);
+      options.onTempDirChanged?.(result);
+      return { ok: true, path: result };
+    }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
+  ipcMain.handle("netcatty:tempdir:resetCustom", () => {
+    try {
+      const result = resetCustomTempDir();
+      terminalWorkerManager?.setCustomTempDir(null);
+      options.onTempDirChanged?.(null);
+      return { ok: true, path: result };
+    }
+    catch (error) { return { ok: false, error: error.message }; }
+  });
+
   ipcMain.handle("netcatty:tempdir:clear", async () => {
     return clearTempDir();
   });
@@ -1022,6 +1132,90 @@ function registerHandlers(ipcMain, shell, electronModule) {
   ipcMain.handle("netcatty:tempdir:createUploadPath", (_event, payload = {}) => (
     getTransferTempFilePath(payload.transferId, payload.fileName)
   ));
+
+  const activeUploadStages = new Map();
+  const cleanupUploadStage = async (stageId, { deleteFile = false } = {}) => {
+    const stage = activeUploadStages.get(stageId);
+    if (!stage) return;
+    activeUploadStages.delete(stageId);
+    try {
+      if (stage.sender && stage.onDestroyed) {
+        stage.sender.removeListener?.("destroyed", stage.onDestroyed);
+      }
+    } catch {
+      // ignore
+    }
+    await stage.handle?.close?.().catch(() => {});
+    if (deleteFile && stage.localPath) {
+      await fs.promises.unlink(stage.localPath).catch(() => {});
+    }
+  };
+
+  ipcMain.handle("netcatty:tempdir:stageUploadOpen", async (event, payload = {}) => {
+    const localPath = getTransferTempFilePath(payload.transferId, payload.fileName);
+    const handle = await fs.promises.open(localPath, "wx", 0o600);
+    const stageId = crypto.randomUUID();
+    const sender = event?.sender;
+    const senderId = sender?.id ?? null;
+    const onDestroyed = () => {
+      void cleanupUploadStage(stageId, { deleteFile: true });
+    };
+    activeUploadStages.set(stageId, {
+      handle,
+      localPath,
+      sender,
+      senderId,
+      onDestroyed,
+      bytesWritten: 0,
+    });
+    sender?.once?.("destroyed", onDestroyed);
+    return { stageId, localPath };
+  });
+
+  ipcMain.handle("netcatty:tempdir:stageUploadWrite", async (event, payload = {}) => {
+    const stage = activeUploadStages.get(payload.stageId);
+    if (!stage || (stage.senderId !== null && stage.senderId !== event?.sender?.id)) {
+      throw new Error("Upload staging handle is closed or invalid");
+    }
+    const raw = payload.chunk;
+    if (!raw || typeof raw.byteLength !== "number") {
+      return { bytesWritten: 0 };
+    }
+    const buf = Buffer.isBuffer(raw)
+      ? raw
+      : Buffer.from(raw.buffer, raw.byteOffset ?? 0, raw.byteLength);
+    let offset = 0;
+    while (offset < buf.length) {
+      const remaining = buf.length - offset;
+      const result = await stage.handle.write(buf, offset, remaining, stage.bytesWritten);
+      const written = result?.bytesWritten;
+      if (!Number.isSafeInteger(written) || written <= 0 || written > remaining) {
+        throw new Error("Unable to stage the complete upload file");
+      }
+      offset += written;
+      stage.bytesWritten += written;
+    }
+    return { bytesWritten: buf.length };
+  });
+
+  ipcMain.handle("netcatty:tempdir:stageUploadClose", async (event, payload = {}) => {
+    const stage = activeUploadStages.get(payload.stageId);
+    if (!stage || (stage.senderId !== null && stage.senderId !== event?.sender?.id)) {
+      throw new Error("Upload staging handle is closed or invalid");
+    }
+    const localPath = stage.localPath;
+    await cleanupUploadStage(payload.stageId, { deleteFile: false });
+    return { localPath };
+  });
+
+  ipcMain.handle("netcatty:tempdir:stageUploadAbort", async (event, payload = {}) => {
+    const stage = activeUploadStages.get(payload.stageId);
+    if (!stage || (stage.senderId !== null && stage.senderId !== event?.sender?.id)) {
+      return { success: false };
+    }
+    await cleanupUploadStage(payload.stageId, { deleteFile: true });
+    return { success: true };
+  });
   
   ipcMain.handle("netcatty:tempdir:open", async () => {
     const tempDir = getTempDir();
@@ -1260,7 +1454,11 @@ function registerHandlers(ipcMain, shell, electronModule) {
         return null;
       }
       const content = verified.contentBuffer.toString("utf16le");
-      const result = !payload.request ? content : await readToolOutputChunk(content, payload.request);
+      let result = content;
+      if (payload.request) {
+        const { readToolOutputChunk } = await import("../../domain/toolOutputRead.shared.mjs");
+        result = readToolOutputChunk(content, payload.request);
+      }
       await touchToolOutputEntry(manifestEntry);
       if (getToolOutputChatDeletionGeneration(chatSessionId) !== chatDeletionGeneration) {
         await deletePairIfCurrentGeneration();
@@ -1324,11 +1522,18 @@ function registerHandlers(ipcMain, shell, electronModule) {
 
 module.exports = {
   getTempDir,
+  configureTempDirPreference,
+  applyCustomTempDir,
+  setCustomTempDir,
+  resetCustomTempDir,
+  getCustomTempDir,
+  getDefaultTempDir,
   getTempDirRebindGeneration,
   ensureTempDir,
   getTempDirInfo,
   clearTempDir,
   getTempFilePath,
+  createManagedTempDirectory,
   getTransferTempFilePath,
   cleanupExpiredToolOutputFiles,
   registerHandlers,

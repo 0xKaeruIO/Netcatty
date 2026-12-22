@@ -11,27 +11,13 @@ import {
   selectStartablePortForwardingRules,
   selectStoppablePortForwardingRules,
 } from '../../domain/portForwardingBulkActions';
-import { isEncryptedCredentialPlaceholder, sanitizeCredentialValue } from '../../domain/credentials';
-import { resolveBridgeKeyAuth, resolveBridgeSshAgentAuth, resolveHostAuth } from '../../domain/sshAuth';
-import { resolveHostKeepalive } from '../../domain/host';
-import { resolveHostSshConnectionTimeouts } from '../../domain/sshConnectionTimeouts';
 import {
-  findIncompleteProxyIdentityId,
-  findMissingProxyIdentityId,
-  formatIncompleteProxyIdentityMessage,
-  formatMissingProxyIdentityMessage,
-  hasUnreadableProxyCredential,
-  hasUsableProxyConfig,
-  resolveProxyConfigAuth,
-} from '../../domain/proxyProfiles';
-
-// Fallback matching DEFAULT_TERMINAL_SETTINGS so older call sites that don't
-// thread terminalSettings still get the cloud-friendly defaults.
-const FALLBACK_TERMINAL_SETTINGS = {
-  verifyHostKeys: true,
-  keepaliveInterval: 30,
-  keepaliveCountMax: 10,
-};
+  computePortForwardReconnectDelayMs,
+  formatPortForwardReconnectMessage,
+  isPortForwardingAutoReconnectEnabled,
+  isPortForwardingNonRetryableError,
+} from '../../domain/portForwardingReconnect';
+import { buildSshConnectionCredentials } from '../../domain/sshConnectionCredentials';
 import { logger } from '../../lib/logger';
 import { localStorageAdapter } from '../persistence/localStorageAdapter';
 import { STORAGE_KEY_PF_RECONNECT_CANCEL } from '../config/storageKeys';
@@ -46,6 +32,7 @@ export interface PortForwardingConnection {
   locallyInitiated?: boolean;
   // Reconnect state
   reconnectAttempts?: number;
+  reconnectDelayMs?: number;
   reconnectTimeoutId?: ReturnType<typeof setTimeout>;
   reconnectDueAt?: number;
   reconnectTimerCallback?: () => void;
@@ -60,10 +47,11 @@ export interface PortForwardingConnection {
 
 // Map to track active connections
 const activeConnections = new Map<string, PortForwardingConnection>();
-// Rules are added only when their bounded automatic reconnect cycle is
-// exhausted. This distinguishes a local-outage failure from a tunnel that the
-// user intentionally stopped while leaving auto-start enabled for next launch.
-const exhaustedReconnectRules = new Set<string>();
+// Rules that stopped due to a non-retryable error (bad auth, rejected host key,
+// local port conflict, invalid config). Preserved across duplicate failure
+// events for the same failed dial (#3679) until an explicit start or confirmed
+// active backend adoption clears it.
+const nonRetryableReconnectRules = new Set<string>();
 const rulesPendingCleanup = new Set<string>();
 const manualStopsInProgress = new Set<string>();
 const stopAllInProgress = new Set<string>();
@@ -71,25 +59,25 @@ const ruleCleanupPromises = new Map<string, Promise<{ success: boolean; error?: 
 const deferredReconnects = new Map<string, {
   enableReconnect: boolean;
   onStatusChange: (status: PortForwardingRule['status'], error?: string) => void;
+  error?: string | null;
 }>();
-
-// Reconnect configuration
-const MAX_RECONNECT_ATTEMPTS = 5;
-const RECONNECT_DELAY_MS = 3000; // 3 seconds between reconnection attempts
 
 // Callbacks for auto-reconnect - will be set by the state hook
 let reconnectCallback: ((
   ruleId: string,
   onStatusChange: (status: PortForwardingRule['status'], error?: string) => void
 ) => Promise<{ success: boolean; error?: string }>) | null = null;
+let shouldReconnectRule: ((ruleId: string) => boolean) | undefined;
 
 /**
  * Set the reconnect callback (called by state hook to enable auto-reconnect)
  */
 export const setReconnectCallback = (
-  callback: typeof reconnectCallback
+  callback: typeof reconnectCallback,
+  shouldReconnect?: (ruleId: string) => boolean,
 ): void => {
   reconnectCallback = callback;
+  shouldReconnectRule = callback ? shouldReconnect : undefined;
 };
 
 /**
@@ -103,26 +91,68 @@ export const clearReconnectTimer = (ruleId: string): void => {
   if (conn) {
     conn.reconnectTimeoutId = undefined;
     conn.reconnectDueAt = undefined;
+    conn.reconnectDelayMs = undefined;
     conn.reconnectTimerCallback = undefined;
   }
 };
 
 /**
- * Give a failed/retrying auto-start rule a fresh bounded retry cycle after
- * local network recovery. Returns false for inactive rules that were stopped
- * manually and therefore must stay stopped until the next app launch.
+ * Reset backoff attempts for a retrying rule after local network recovery.
+ * Returns false for manually stopped rules, healthy active tunnels, and rules
+ * that failed with a non-retryable error.
  */
 export const resetReconnectAttempts = (ruleId: string): boolean => {
+  if (
+    nonRetryableReconnectRules.has(ruleId)
+    || manualStopsInProgress.has(ruleId)
+    || rulesPendingCleanup.has(ruleId)
+  ) {
+    return false;
+  }
   const connection = activeConnections.get(ruleId);
-  const shouldRecover = exhaustedReconnectRules.has(ruleId) ||
-    (connection?.reconnectAttempts ?? 0) > 0;
-  if (connection) connection.reconnectAttempts = 0;
+  if (!connection || connection.reconnectSuppressed) return false;
+  const shouldRecover = (connection.reconnectAttempts ?? 0) > 0
+    || Boolean(connection.reconnectTimerCallback);
+  if (shouldRecover) {
+    connection.reconnectAttempts = 0;
+    connection.reconnectDelayMs = undefined;
+  }
   return shouldRecover;
 };
 
 /** Re-check recovery eligibility after asynchronous backend reconciliation. */
 export const isReconnectRecoveryEligible = (ruleId: string): boolean => {
-  return exhaustedReconnectRules.has(ruleId);
+  if (
+    nonRetryableReconnectRules.has(ruleId)
+    || manualStopsInProgress.has(ruleId)
+    || rulesPendingCleanup.has(ruleId)
+  ) {
+    return false;
+  }
+  const connection = activeConnections.get(ruleId);
+  return Boolean(
+    connection?.reconnectTimerCallback
+    && !connection.reconnectSuppressed,
+  );
+};
+
+/**
+ * Immediately trigger a pending backoff timer (e.g. when the OS reports the
+ * network is back online) instead of waiting out a long backoff delay.
+ */
+export const nudgePendingReconnect = (ruleId: string): boolean => {
+  if (!isReconnectRecoveryEligible(ruleId)) return false;
+  const connection = activeConnections.get(ruleId);
+  if (!connection?.reconnectTimerCallback) return false;
+  if (connection.reconnectTimeoutId) {
+    clearTimeout(connection.reconnectTimeoutId);
+  }
+  connection.reconnectTimeoutId = undefined;
+  connection.reconnectDueAt = undefined;
+  connection.reconnectDelayMs = undefined;
+  const callback = connection.reconnectTimerCallback;
+  callback();
+  return true;
 };
 
 interface PausedReconnectTimer {
@@ -180,7 +210,7 @@ export const initReconnectCancelListener = (): (() => void) => {
   const handler = (e: StorageEvent) => {
     if (e.key !== STORAGE_KEY_PF_RECONNECT_CANCEL || !e.newValue) return;
     const ruleId = e.newValue;
-    exhaustedReconnectRules.delete(ruleId);
+    nonRetryableReconnectRules.delete(ruleId);
     clearReconnectTimer(ruleId);
 
     const conn = activeConnections.get(ruleId);
@@ -204,67 +234,118 @@ export const initReconnectCancelListener = (): (() => void) => {
 };
 
 /**
- * Helper function to schedule a reconnection attempt
- * Returns true if a reconnect was scheduled, false otherwise
+ * Helper function to schedule a reconnection attempt using capped exponential
+ * backoff for transient errors. Stops immediately on non-retryable errors.
+ * Returns true if a reconnect was scheduled (or already pending), false otherwise.
  */
 const scheduleReconnectIfNeeded = (
   ruleId: string,
   enableReconnect: boolean,
   onStatusChange: (status: PortForwardingRule['status'], error?: string) => void,
+  error?: string | null,
 ): boolean => {
-  if (!enableReconnect || !reconnectCallback) {
+  // The rule's autoReconnect setting may change while the tunnel is running
+  // (e.g. toggled in the edit panel).  The start-time flag alone would keep
+  // rejecting reconnects after such a change, so also consult the dynamic
+  // rule gate, which reads fresh rule state.
+  const effectiveEnableReconnect =
+    enableReconnect || shouldReconnectRule?.(ruleId) === true;
+  if (
+    !effectiveEnableReconnect ||
+    !reconnectCallback ||
+    shouldReconnectRule?.(ruleId) === false
+  ) {
     return false;
   }
+
+  // Stop immediately on permanent errors (auth failure, rejected host key,
+  // local port conflict, invalid config) so we never hammer servers or loop.
+  if (isPortForwardingNonRetryableError(error)) {
+    logger.warn(
+      `[PortForwardingService] Stopping auto-reconnect for rule ${ruleId} due to non-retryable error: ${error}`,
+    );
+    clearReconnectTimer(ruleId);
+    deferredReconnects.delete(ruleId);
+    nonRetryableReconnectRules.add(ruleId);
+    const conn = activeConnections.get(ruleId);
+    if (conn) {
+      conn.reconnectAttempts = 0;
+      conn.reconnectDelayMs = undefined;
+      conn.reconnectSuppressed = true;
+    }
+    return false;
+  }
+
   if (rulesPendingCleanup.has(ruleId)) {
-    deferredReconnects.set(ruleId, { enableReconnect, onStatusChange });
+    deferredReconnects.set(ruleId, {
+      enableReconnect: effectiveEnableReconnect,
+      onStatusChange,
+      error,
+    });
     return true;
   }
+
+  // One failed dial can report both a status event and a rejected start (or a
+  // follow-up inactive close). Once a non-retryable failure stops retries,
+  // neither follow-up notification may start another retry cycle (#3679).
+  if (nonRetryableReconnectRules.has(ruleId)) return false;
 
   const currentConn = activeConnections.get(ruleId);
   if (currentConn?.reconnectSuppressed) return false;
-  const attempts = (currentConn?.reconnectAttempts ?? 0) + 1;
-
-  if (attempts <= MAX_RECONNECT_ATTEMPTS) {
-    // If the activeConnections entry was already deleted (e.g. by
-    // stopAndCleanupRule while the handshake was in-flight), we
-    // can't actually schedule a reconnect.  Return false so the
-    // caller transitions to 'inactive' instead of stuck 'connecting'.
-    if (!currentConn) {
-      return false;
-    }
-
-    logger.info(`[PortForwardingService] Scheduling reconnect ${attempts}/${MAX_RECONNECT_ATTEMPTS}`);
-
-    currentConn.reconnectAttempts = attempts;
-    exhaustedReconnectRules.delete(ruleId);
-    const runReconnect = () => {
-      if (currentConn.reconnectTimerCallback !== runReconnect) return;
-      currentConn.reconnectTimeoutId = undefined;
-      currentConn.reconnectDueAt = undefined;
-      currentConn.reconnectTimerCallback = undefined;
-      if (reconnectCallback) {
-        currentConn.reconnectStartAuthorized = true;
-        reconnectCallback(ruleId, onStatusChange);
-      }
-    };
-    currentConn.reconnectDueAt = Date.now() + RECONNECT_DELAY_MS;
-    currentConn.reconnectTimerCallback = runReconnect;
-    currentConn.reconnectTimeoutId = setTimeout(runReconnect, RECONNECT_DELAY_MS);
-
-    const reconnectMessage = `Reconnecting (${attempts}/${MAX_RECONNECT_ATTEMPTS})...`;
+  if (currentConn?.reconnectTimerCallback) {
+    const pendingAttempt = currentConn.reconnectAttempts ?? 1;
+    const pendingDelayMs =
+      currentConn.reconnectDelayMs ?? computePortForwardReconnectDelayMs(pendingAttempt);
     currentConn.status = 'connecting';
-    currentConn.error = reconnectMessage;
-    onStatusChange('connecting', reconnectMessage);
+    currentConn.error = formatPortForwardReconnectMessage(pendingAttempt, pendingDelayMs);
     return true;
   }
 
-  logger.warn(`[PortForwardingService] Max reconnect attempts (${MAX_RECONNECT_ATTEMPTS}) reached for rule ${ruleId}`);
-  exhaustedReconnectRules.add(ruleId);
-  // Reset reconnect attempts
-  if (currentConn) {
-    currentConn.reconnectAttempts = 0;
+  // If the activeConnections entry was already deleted (e.g. by
+  // stopAndCleanupRule while the handshake was in-flight), we
+  // can't actually schedule a reconnect. Return false so the
+  // caller transitions to 'inactive' instead of stuck 'connecting'.
+  if (!currentConn) {
+    return false;
   }
-  return false;
+
+  const attempts = (currentConn.reconnectAttempts ?? 0) + 1;
+  const delayMs = computePortForwardReconnectDelayMs(attempts);
+
+  logger.info(
+    `[PortForwardingService] Scheduling reconnect attempt #${attempts} in ${Math.round(delayMs / 1000)}s for rule ${ruleId}`,
+  );
+
+  currentConn.reconnectAttempts = attempts;
+  currentConn.reconnectDelayMs = delayMs;
+  nonRetryableReconnectRules.delete(ruleId);
+  const runReconnect = () => {
+    if (currentConn.reconnectTimerCallback !== runReconnect) return;
+    currentConn.reconnectTimeoutId = undefined;
+    currentConn.reconnectDueAt = undefined;
+    currentConn.reconnectDelayMs = undefined;
+    currentConn.reconnectTimerCallback = undefined;
+    if (activeConnections.get(ruleId) !== currentConn) return;
+    if (shouldReconnectRule?.(ruleId) === false) {
+      currentConn.unsubscribe?.();
+      activeConnections.delete(ruleId);
+      onStatusChange('inactive');
+      return;
+    }
+    if (reconnectCallback) {
+      currentConn.reconnectStartAuthorized = true;
+      reconnectCallback(ruleId, onStatusChange);
+    }
+  };
+  currentConn.reconnectDueAt = Date.now() + delayMs;
+  currentConn.reconnectTimerCallback = runReconnect;
+  currentConn.reconnectTimeoutId = setTimeout(runReconnect, delayMs);
+
+  const reconnectMessage = formatPortForwardReconnectMessage(attempts, delayMs);
+  currentConn.status = 'connecting';
+  currentConn.error = reconnectMessage;
+  onStatusChange('connecting', reconnectMessage);
+  return true;
 };
 
 /**
@@ -290,7 +371,7 @@ export const hasActivePortForwardRuntime = (): boolean =>
   );
 
 const finishRuleCleanup = (ruleId: string): void => {
-  exhaustedReconnectRules.delete(ruleId);
+  nonRetryableReconnectRules.delete(ruleId);
   rulesPendingCleanup.delete(ruleId);
   deferredReconnects.delete(ruleId);
   clearReconnectTimer(ruleId);
@@ -333,6 +414,7 @@ const resumeReconnectAfterFailedCleanup = (
       ruleId,
       deferredReconnect.enableReconnect,
       deferredReconnect.onStatusChange,
+      deferredReconnect.error,
     );
   }
 };
@@ -600,6 +682,7 @@ const subscribeSyncedConnection = async (
           if (
             !manualStopsInProgress.has(ruleId)
             && !rulesPendingCleanup.has(ruleId)
+            && !nonRetryableReconnectRules.has(ruleId)
           ) {
             const reconnectScheduled = scheduleReconnectIfNeeded(
               ruleId,
@@ -621,6 +704,11 @@ const subscribeSyncedConnection = async (
 
         current.status = status;
         current.error = error ?? undefined;
+        if (status === 'active') {
+          nonRetryableReconnectRules.delete(ruleId);
+          current.reconnectAttempts = 0;
+          current.reconnectDelayMs = undefined;
+        }
         if (status === 'error') {
           if (stopAllInProgress.has(ruleId)) {
             onStatusChange(status, error ?? undefined);
@@ -630,6 +718,7 @@ const subscribeSyncedConnection = async (
             ruleId,
             connection.syncedShouldReconnect?.() ?? false,
             onStatusChange,
+            error,
           );
           if (reconnectScheduled) return;
         }
@@ -654,6 +743,11 @@ const subscribeSyncedConnection = async (
   if (snapshot) {
     connection.status = resolveBackendStatus(snapshot.status);
     connection.error = snapshot.error;
+  }
+  if (connection.status === 'active') {
+    nonRetryableReconnectRules.delete(ruleId);
+    connection.reconnectAttempts = 0;
+    connection.reconnectDelayMs = undefined;
   }
   return true;
 };
@@ -682,7 +776,10 @@ export const syncWithBackend = async (
       const ruleId = resolveBackendRuleId(tunnel);
       if (ruleId) {
         const existing = activeConnections.get(ruleId);
-        if (existing?.tunnelId !== tunnel.tunnelId) existing?.unsubscribe?.();
+        if (existing?.tunnelId !== tunnel.tunnelId) {
+          existing?.unsubscribe?.();
+          clearReconnectTimer(ruleId);
+        }
 
         // Update local connection tracking
         const connection: PortForwardingConnection = existing?.tunnelId === tunnel.tunnelId
@@ -775,6 +872,7 @@ export const reconcileWithBackend = async (): Promise<{
           const backendStatus = resolveBackendStatus(tunnel.status);
           if (existing.tunnelId !== tunnel.tunnelId) {
             existing.unsubscribe?.();
+            clearReconnectTimer(ruleId);
             const replacement: PortForwardingConnection = {
               ruleId,
               tunnelId: tunnel.tunnelId,
@@ -794,6 +892,11 @@ export const reconcileWithBackend = async (): Promise<{
           if (existing.status !== backendStatus || existing.error !== tunnel.error) {
             existing.status = backendStatus;
             existing.error = tunnel.error;
+            if (backendStatus === 'active') {
+              nonRetryableReconnectRules.delete(ruleId);
+              existing.reconnectAttempts = 0;
+              existing.reconnectDelayMs = undefined;
+            }
             result.appeared.push(ruleId);
           }
         }
@@ -845,8 +948,8 @@ export const startPortForward = async (
   enableReconnect = false,
   terminalSettings?: Pick<TerminalSettings, 'verifyHostKeys' | 'keepaliveInterval' | 'keepaliveCountMax'>,
   knownHosts?: KnownHost[],
-): Promise<{ success: boolean; error?: string }> => {
-  const globalTerminalSettings = { ...FALLBACK_TERMINAL_SETTINGS, ...(terminalSettings ?? {}) };
+  options?: { dedicatedTransport?: boolean; prepareOnly?: boolean },
+): Promise<{ success: boolean; error?: string; localPort?: number; tunnelId?: string; connectionOptions?: PortForwardOptions }> => {
   const bridge = netcattyBridge.get();
   if (rulesPendingCleanup.has(rule.id)) {
     return { success: false, error: 'This port forwarding rule is currently being stopped.' };
@@ -867,7 +970,9 @@ export const startPortForward = async (
   
   // Clear any existing reconnect timer
   clearReconnectTimer(rule.id);
-  
+  // Explicit starts authorize a fresh retry cycle (e.g. after fixing auth or freeing a port).
+  nonRetryableReconnectRules.delete(rule.id);
+
   if (!bridge?.startPortForward) {
     // Fallback for browser/dev mode - simulate the connection
     logger.warn('[PortForwardingService] Backend not available, simulating connection...');
@@ -878,145 +983,49 @@ export const startPortForward = async (
     // Generate a unique tunnel ID
     const tunnelId = `pf-${rule.id}-${Date.now()}`;
 
-    if (host.proxyProfileId && !host.proxyConfig) {
-      throw new Error(`Saved proxy for host "${host.label || host.hostname}" is missing. Open host settings and select a valid proxy.`);
-    }
-    if (findMissingProxyIdentityId(host.proxyConfig, identities)) {
-      throw new Error(formatMissingProxyIdentityMessage(host.label || host.hostname));
-    }
-    if (findIncompleteProxyIdentityId(host.proxyConfig, identities)) {
-      throw new Error(formatIncompleteProxyIdentityMessage(host.label || host.hostname));
-    }
-
-    const resolved = resolveHostAuth({ host, keys, identities });
-    const key = resolved.key;
-    const proxy = host.proxyConfig
-      ? resolveProxyConfigAuth(host.proxyConfig, identities)
-      : undefined;
-    let jumpHosts: NetcattyJumpHost[] | undefined;
-    if (host.hostChain?.hostIds?.length) {
-      const resolvedJumpHosts = host.hostChain.hostIds.map((hostId) =>
-        hosts.find((candidate) => candidate.id === hostId),
-      );
-      const missingJumpHostIds = host.hostChain.hostIds.filter((_, index) => !resolvedJumpHosts[index]);
-      if (missingJumpHostIds.length > 0) {
-        throw new Error(`Missing jump host configuration for host chain: ${missingJumpHostIds.join(", ")}`);
-      }
-      jumpHosts = resolvedJumpHosts
-        .filter((jumpHost): jumpHost is Host => Boolean(jumpHost))
-        .map((jumpHost, index) => {
-          if (jumpHost.proxyProfileId && !jumpHost.proxyConfig) {
-            throw new Error(`Saved proxy for jump host "${jumpHost.label || jumpHost.hostname}" is missing. Open host settings and select a valid proxy.`);
-          }
-          if (findMissingProxyIdentityId(jumpHost.proxyConfig, identities)) {
-            throw new Error(formatMissingProxyIdentityMessage(jumpHost.label || jumpHost.hostname));
-          }
-          if (findIncompleteProxyIdentityId(jumpHost.proxyConfig, identities)) {
-            throw new Error(formatIncompleteProxyIdentityMessage(jumpHost.label || jumpHost.hostname));
-          }
-          const hasConfiguredJumpProxyEndpoint =
-            index === 0 &&
-            hasUsableProxyConfig(jumpHost.proxyConfig);
-          if (
-            hasConfiguredJumpProxyEndpoint &&
-            hasUnreadableProxyCredential(jumpHost.proxyConfig, identities)
-          ) {
-            throw new Error(`Proxy credentials for jump host "${jumpHost.label || jumpHost.hostname}" cannot be decrypted on this device. Open host settings and re-enter the proxy password.`);
-          }
-          const jumpResolved = resolveHostAuth({ host: jumpHost, keys, identities });
-          const jumpKey = jumpResolved.key;
-          const jumpPassword = sanitizeCredentialValue(jumpResolved.password);
-          const jumpKeyAuth = resolveBridgeKeyAuth({
-            key: jumpKey,
-            fallbackIdentityFilePaths: jumpResolved.authMethod === "password" || jumpResolved.keyId
-              ? undefined
-              : jumpHost.identityFilePaths,
-            passphrase: jumpResolved.passphrase,
-          });
-          const jumpAgentAuth = resolveBridgeSshAgentAuth(jumpHost, jumpKey, jumpResolved.authMethod);
-          const hasJumpKeyMaterial = Boolean(
-            jumpAgentAuth.useSshAgent || jumpKeyAuth.privateKey || jumpKeyAuth.identityFilePaths?.length,
-          );
-          const hasUnreadableJumpCredential =
-            isEncryptedCredentialPlaceholder(jumpResolved.password) ||
-            isEncryptedCredentialPlaceholder(jumpKey?.privateKey) ||
-            isEncryptedCredentialPlaceholder(jumpResolved.passphrase);
-          if (
-            (jumpResolved.authMethod === "password" && isEncryptedCredentialPlaceholder(jumpResolved.password) && !jumpPassword) ||
-            (jumpResolved.authMethod !== "password" && jumpResolved.authMethod !== "auto" && hasUnreadableJumpCredential && !jumpPassword && !hasJumpKeyMaterial)
-          ) {
-            throw new Error(`Saved credentials for jump host "${jumpHost.label || jumpHost.hostname}" cannot be decrypted on this device. Open host settings and re-enter them.`);
-          }
-          const hopKeepalive = resolveHostKeepalive(jumpHost, globalTerminalSettings);
-          const hopConnectionTimeouts = resolveHostSshConnectionTimeouts(jumpHost);
-          return {
-            hostname: jumpHost.hostname,
-            hostId: jumpHost.id,
-            port: jumpHost.port || 22,
-            username: jumpResolved.username || 'root',
-            authMethod: jumpResolved.authMethod,
-            requiresMfa: !!jumpHost.requiresMfa,
-            password: jumpPassword,
-            privateKey: jumpKeyAuth.privateKey,
-            certificate: jumpKey?.certificate,
-            passphrase: jumpKeyAuth.passphrase,
-            publicKey: jumpKey?.publicKey,
-            keyId: jumpResolved.keyId,
-            keySource: jumpKey?.source,
-            label: jumpHost.label,
-            proxy: hasUsableProxyConfig(jumpHost.proxyConfig)
-              ? resolveProxyConfigAuth(jumpHost.proxyConfig, identities)
-              : undefined,
-            identityFilePaths: jumpKeyAuth.identityFilePaths,
-            ...jumpAgentAuth,
-            keepaliveInterval: hopKeepalive.interval,
-            keepaliveCountMax: hopKeepalive.countMax,
-            sshTcpConnectTimeoutMs: hopConnectionTimeouts.tcpConnectTimeoutSeconds * 1000,
-            sshAuthReadyTimeoutMs: hopConnectionTimeouts.authReadyTimeoutSeconds * 1000,
-            verifyHostKeys: globalTerminalSettings.verifyHostKeys,
-            legacyAlgorithms: jumpHost.legacyAlgorithms,
-            skipEcdsaHostKey: jumpHost.skipEcdsaHostKey,
-            algorithmOverrides: jumpHost.algorithms,
-          };
-        });
-    }
-    const usesTargetProxyForFirstHop = !!proxy && !jumpHosts?.[0]?.proxy;
-    if (usesTargetProxyForFirstHop && hasUnreadableProxyCredential(host.proxyConfig, identities)) {
-      throw new Error('Proxy credentials cannot be decrypted on this device. Open host settings and re-enter the proxy password.');
-    }
-    
-    const keyAuth = resolveBridgeKeyAuth({
-      key,
-      fallbackIdentityFilePaths: resolved.authMethod === "password" || resolved.keyId
-        ? undefined
-        : host.identityFilePaths,
-      passphrase: resolved.passphrase,
+    const sshCredentials = buildSshConnectionCredentials({
+      host,
+      hosts,
+      keys,
+      identities,
+      knownHosts,
+      terminalSettings,
+      formatMissingJumpHostsError: (missingJumpHostIds) =>
+        `Missing jump host configuration for host chain: ${missingJumpHostIds.join(", ")}`,
     });
-    const targetAgentAuth = resolveBridgeSshAgentAuth(host, key, resolved.authMethod);
-    const password = sanitizeCredentialValue(resolved.password);
-    const hasKeyMaterial = Boolean(
-      targetAgentAuth.useSshAgent || keyAuth.privateKey || keyAuth.identityFilePaths?.length,
-    );
-    const hasUnreadableCredential =
-      isEncryptedCredentialPlaceholder(resolved.password) ||
-      isEncryptedCredentialPlaceholder(key?.privateKey) ||
-      isEncryptedCredentialPlaceholder(resolved.passphrase);
-    if (
-      (resolved.authMethod === "password" && isEncryptedCredentialPlaceholder(resolved.password) && !password) ||
-      (resolved.authMethod !== "password" && resolved.authMethod !== "auto" && hasUnreadableCredential && !password && !hasKeyMaterial)
-    ) {
-      throw new Error('Saved credentials cannot be decrypted on this device. Open host settings and re-enter them.');
-    }
+    const {
+      publicKey: _publicKey,
+      keySource: _keySource,
+      ...portForwardSshCredentials
+    } = sshCredentials;
 
     // Subscribe to status updates first
+    let expectedTunnelId = tunnelId;
     const handleTunnelStatus = (status: PortForwardingRule['status'], error?: string | null) => {
       const conn = activeConnections.get(rule.id);
+      if (conn && conn.tunnelId !== expectedTunnelId) return;
       if (status === 'inactive') {
         if (conn?.reconnectTimerCallback) {
           conn.unsubscribe?.();
           conn.unsubscribe = undefined;
           conn.locallyInitiated = false;
           return;
+        }
+        if (
+          !manualStopsInProgress.has(rule.id)
+          && !rulesPendingCleanup.has(rule.id)
+          && !nonRetryableReconnectRules.has(rule.id)
+        ) {
+          const reconnectScheduled = scheduleReconnectIfNeeded(
+            rule.id,
+            enableReconnect,
+            onStatusChange,
+          );
+          if (reconnectScheduled) {
+            conn?.unsubscribe?.();
+            if (conn) conn.unsubscribe = undefined;
+            return;
+          }
         }
         conn?.unsubscribe?.();
         clearReconnectTimer(rule.id);
@@ -1028,6 +1037,11 @@ export const startPortForward = async (
         conn.status = status;
         conn.error = error ?? undefined;
         if (status !== 'connecting') conn.locallyInitiated = false;
+        if (status === 'active') {
+          nonRetryableReconnectRules.delete(rule.id);
+          conn.reconnectAttempts = 0;
+          conn.reconnectDelayMs = undefined;
+        }
       }
       
       // Handle auto-reconnect on error/disconnect
@@ -1036,7 +1050,12 @@ export const startPortForward = async (
           onStatusChange(status, error ?? undefined);
           return;
         }
-        const reconnectScheduled = scheduleReconnectIfNeeded(rule.id, enableReconnect, onStatusChange);
+        const reconnectScheduled = scheduleReconnectIfNeeded(
+          rule.id,
+          enableReconnect,
+          onStatusChange,
+          error,
+        );
         if (reconnectScheduled) {
           return;
         }
@@ -1060,8 +1079,8 @@ export const startPortForward = async (
     onStatusChange('connecting');
     
     // Start the tunnel
-    const connectionTimeouts = resolveHostSshConnectionTimeouts(host);
-    const result = await bridge.startPortForward({
+    const connectionOptions: PortForwardOptions = {
+      ...portForwardSshCredentials,
       ruleId: rule.id,
       tunnelId,
       type: rule.type,
@@ -1069,31 +1088,16 @@ export const startPortForward = async (
       bindAddress: rule.bindAddress,
       remoteHost: rule.remoteHost,
       remotePort: rule.remotePort,
-      hostname: host.hostname,
-      hostId: host.id,
       port: host.port,
-      username: resolved.username,
-      authMethod: resolved.authMethod,
-      requiresMfa: !!host.requiresMfa,
-      password,
-      privateKey: keyAuth.privateKey,
-      certificate: key?.certificate,
-      keyId: resolved.keyId,
-      passphrase: keyAuth.passphrase,
-      knownHosts,
-      verifyHostKeys: globalTerminalSettings.verifyHostKeys,
-      proxy,
-      jumpHosts: jumpHosts && jumpHosts.length > 0 ? jumpHosts : undefined,
-      identityFilePaths: keyAuth.identityFilePaths,
-      ...targetAgentAuth,
-      legacyAlgorithms: host.legacyAlgorithms,
-      skipEcdsaHostKey: host.skipEcdsaHostKey,
-      algorithmOverrides: host.algorithms,
-      keepaliveInterval: resolveHostKeepalive(host, globalTerminalSettings).interval,
-      keepaliveCountMax: resolveHostKeepalive(host, globalTerminalSettings).countMax,
-      sshTcpConnectTimeoutMs: connectionTimeouts.tcpConnectTimeoutSeconds * 1000,
-      sshAuthReadyTimeoutMs: connectionTimeouts.authReadyTimeoutSeconds * 1000,
-    });
+      reuseTransport: !options?.dedicatedTransport,
+    };
+    if (options?.prepareOnly) {
+      activeConnections.delete(rule.id);
+      unsubscribe?.();
+      onStatusChange('inactive');
+      return { success: true, connectionOptions };
+    }
+    const result = await bridge.startPortForward(connectionOptions);
     
     if (!result.success) {
       // Intentional cancellation (rule deleted/replaced during handshake).
@@ -1118,7 +1122,12 @@ export const startPortForward = async (
       }
 
       // Check if we should attempt reconnect
-      const reconnectScheduled = scheduleReconnectIfNeeded(rule.id, enableReconnect, onStatusChange);
+      const reconnectScheduled = scheduleReconnectIfNeeded(
+        rule.id,
+        enableReconnect,
+        onStatusChange,
+        result.error,
+      );
       if (reconnectScheduled) {
         return { success: false, error: result.error };
       }
@@ -1133,6 +1142,7 @@ export const startPortForward = async (
       // A different window won the start race. Adopt the backend's durable
       // tunnel instead of keeping this renderer's unused attempt id.
       unsubscribe?.();
+      expectedTunnelId = result.tunnelId;
       const adoptedStatus = result.status === 'active' ? 'active' : 'connecting';
       const adoptedUnsubscribe = bridge.onPortForwardStatus?.(
         result.tunnelId,
@@ -1169,30 +1179,44 @@ export const startPortForward = async (
           error: 'Port forwarding tunnel stopped before adoption completed',
         };
       }
+      if (current.status === 'active') {
+        nonRetryableReconnectRules.delete(rule.id);
+        current.reconnectAttempts = 0;
+        current.reconnectDelayMs = undefined;
+      }
       onStatusChange(current.status, current.error);
       return { success: true };
     }
     
     // Reset reconnect attempts on successful connection
     const conn = activeConnections.get(rule.id);
-    if (conn) {
+    if (conn && !conn.reconnectTimerCallback) {
       conn.reconnectAttempts = 0;
+      conn.reconnectDelayMs = undefined;
     }
-    exhaustedReconnectRules.delete(rule.id);
+    nonRetryableReconnectRules.delete(rule.id);
     
-    return { success: true };
+    return { success: true, localPort: result.localPort, tunnelId: result.tunnelId };
     
   } catch (err) {
     const error = err instanceof Error ? err.message : 'Unknown error';
     
     // Check if we should attempt reconnect
-    const reconnectScheduled = scheduleReconnectIfNeeded(rule.id, enableReconnect, onStatusChange);
+    const reconnectScheduled = scheduleReconnectIfNeeded(
+      rule.id,
+      enableReconnect,
+      onStatusChange,
+      error,
+    );
     if (reconnectScheduled) {
       return { success: false, error };
     }
     
-    onStatusChange('error', error);
+    const conn = activeConnections.get(rule.id);
+    conn?.unsubscribe?.();
+    clearReconnectTimer(rule.id);
     activeConnections.delete(rule.id);
+    onStatusChange('error', error);
     return { success: false, error };
   }
 };
@@ -1209,7 +1233,7 @@ export const stopPortForward = async (
 
   // User intent takes effect immediately. Do not let an already queued network
   // recovery restart this rule while the backend stop request is still pending.
-  exhaustedReconnectRules.delete(ruleId);
+  nonRetryableReconnectRules.delete(ruleId);
   
   // Clear any pending reconnect timer
   clearReconnectTimer(ruleId);
@@ -1361,7 +1385,7 @@ export const startAllPortForwards = async (
       keys,
       identities,
       (status, error) => onStatusChange(rule.id, status, error),
-      Boolean(rule.autoStart),
+      isPortForwardingAutoReconnectEnabled(rule),
       terminalSettings,
       knownHosts,
     );

@@ -11,6 +11,7 @@ const { spawn } = require("node:child_process");
 const { StringDecoder } = require("node:string_decoder");
 const { getTempFilePath } = require("./tempDirBridge.cjs");
 const { invalidateSshTransport } = require("./sshTransportInvalidation.cjs");
+const { registerWorkerHandle } = require("./workerIpcProxy.cjs");
 
 /**
  * Escape shell arguments to prevent injection attacks
@@ -52,13 +53,16 @@ function buildAtomicRemoteExtractionCommand({
     `staged_final=${escapeShellArg(stagedFinalDir)}`,
     "rollback_compressed_upload() {",
     "  status=$1",
-    "  trap - EXIT HUP INT TERM",
+    // Ignore cancellation during rollback, including in cleanup children.
+    // Resetting these signals to defaults would let another TERM abort cleanup.
+    "  trap - EXIT",
+    "  trap '' HUP INT TERM",
+    "  rm -f -- \"$archive\" || true",
     "  if [ ! -e \"$final\" ] && [ ! -L \"$final\" ] && { [ -e \"$backup\" ] || [ -L \"$backup\" ]; }; then",
     "    mv -- \"$backup\" \"$final\" 2>/dev/null || true",
     "  fi",
-    "  make_tree_writable \"$stage\"",
-    "  rm -rf -- \"$stage\"",
-    "  rm -f -- \"$archive\"",
+    "  make_tree_writable \"$stage\" || true",
+    "  rm -rf -- \"$stage\" || true",
     "  exit \"$status\"",
     "}",
     "make_tree_writable() {",
@@ -396,11 +400,20 @@ function init(deps) {
 }
 
 /**
+ * Resolve Windows tar before switching to an upload-controlled directory.
+ */
+function resolveLocalTarCommand() {
+  return process.platform === 'win32'
+    ? path.join(process.env.SystemRoot || process.env.windir || 'C:\\Windows', 'System32', 'tar.exe')
+    : 'tar';
+}
+
+/**
  * Check if tar command is available on the system
  */
 async function checkTarAvailable(signal) {
   return new Promise((resolve) => {
-    const tar = spawn('tar', ['--version'], { stdio: 'ignore' });
+    const tar = spawn(resolveLocalTarCommand(), ['--version'], { stdio: 'ignore' });
     let settled = false;
     let childClosed = false;
     let forceKillTimer = null;
@@ -444,6 +457,7 @@ async function checkTarAvailable(signal) {
   });
 }
 
+
 /**
  * Check if tar command is available on remote server
  */
@@ -451,7 +465,12 @@ async function checkRemoteTarAvailable(sftpId, signal) {
   try {
     const client = sftpClients.get(sftpId);
     if (!client) throw new Error("SFTP session not found");
-    
+    // Probing tar would open a second channel and drop this SFTP login.
+    // The renderer then uploads the folder file by file.
+    if (client.__netcattySingleChannelSsh || client.client?.__netcattySingleChannelSsh) {
+      return false;
+    }
+
     // Try to execute tar --version via SSH
     const sshClient = client.client; // Get underlying SSH2 client
     if (!sshClient) throw new Error("SSH client not available");
@@ -478,24 +497,41 @@ async function compressFolder(folderPath, outputPath, compressionId, sendProgres
     }
 
     // Use tar with gzip compression, excluding macOS resource fork files
-    // -czf: create, gzip, file
-    // -C: change to directory (so we don't include the full path in archive)
+    // -czf -: create, gzip, write to stdout (the opened output file)
+    // cwd: run in the parent directory (so we don't include the full path in archive)
     // --exclude='._*': exclude macOS resource fork files
     // --exclude='.DS_Store': exclude macOS folder metadata files
+    // Windows tar.exe converts argv to the ANSI code page, so local paths are
+    // passed via cwd and a file descriptor instead of -C and -f. Explicitly
+    // exclude the archive when it lies inside the source tree.
     const folderName = path.basename(folderPath);
     const parentDir = path.dirname(folderPath);
-    
-    const tar = spawn('tar', [
-      '-czf', outputPath, 
-      '-C', parentDir, 
+
+    let outputFd;
+    try {
+      outputFd = fs.openSync(outputPath, 'w');
+    } catch (err) {
+      reject(new Error(`Failed to create tar archive: ${err.message}`));
+      return;
+    }
+    const tarArgs = [
+      '-czf', '-',
       '--exclude=._*',
       '--exclude=.DS_Store',
       '--exclude=.Spotlight-V100',
-      '--exclude=.Trashes',
-      folderName
-    ], {
-      stdio: ['ignore', 'pipe', 'pipe']
+      '--exclude=.Trashes'
+    ];
+    const relativeOutputPath = path.relative(folderPath, outputPath);
+    if (relativeOutputPath !== '..' && !relativeOutputPath.startsWith(`..${path.sep}`) && !path.isAbsolute(relativeOutputPath)) {
+      tarArgs.push(`--exclude=${path.relative(parentDir, outputPath).split(path.sep).join('/')}`);
+    }
+    tarArgs.push(folderName);
+    const tar = spawn(resolveLocalTarCommand(), tarArgs, {
+      cwd: parentDir,
+      stdio: ['ignore', outputFd, 'pipe']
     });
+    // tar holds its own handle; close ours so the archive can be removed later.
+    fs.closeSync(outputFd);
 
     compression.process = tar;
     const stderr = createBoundedUtf8Collector(MAX_LOCAL_TAR_STDERR_BYTES);
@@ -567,6 +603,11 @@ async function extractRemoteArchive(
 
   const sshClient = client.client;
   if (!sshClient) throw new Error("SSH client not available");
+  if (client.__netcattySingleChannelSsh === true || sshClient.__netcattySingleChannelSsh === true) {
+    throw new Error(
+      "This host is configured for single-channel SSH. Compressed extraction cannot open a shell on the file-transfer login.",
+    );
+  }
 
   // Calculate timeout based on archive size
   // Base: 60 seconds minimum
@@ -769,8 +810,10 @@ async function startCompressedUpload(event, payload) {
     sendProgress('compressing', 30, 100);
 
     // Phase 2: Upload (30-90%)
+    // Until the gate opens, repeated pauses must not target a nonexistent stream.
+    while (compression.paused && !compression.cancelled) await waitWhilePaused(compression);
+    if (compression.cancelled) throw new Error('Upload cancelled');
     compression.phase = 'uploading';
-    await waitWhilePaused(compression);
     sendProgress('uploading', 30, 100);
 
     const remoteArchivePath = buildRemoteArchivePath(targetPath, folderName, compressionId);
@@ -842,7 +885,7 @@ async function startCompressedUpload(event, payload) {
     // pre-existing files whose names happen to begin with "._".
     try {
       const client = sftpClients.get(sftpId);
-      if (client && client.client && client.client.writable !== false) {
+      if (client && !client.__netcattySingleChannelSsh && client.client && client.client.writable !== false) {
         await runRemoteExec(client.client, `rm -f ${escapeShellArg(remoteArchivePath)}`, {
           timeoutMs: REMOTE_CLEANUP_TIMEOUT_MS,
           signal: compression.remoteExecAbortController.signal,
@@ -931,19 +974,43 @@ async function cancelCompression(event, payload) {
     }
   }
 
+  // A missing registry entry means the compression already settled and was
+  // cleaned up: cancelling it is an idempotent no-op, not a failure. Report
+  // success so UI cancel paths do not revert settled rows back to attention.
   return compression
     ? { success: true }
-    : { success: false, reason: 'Compression is not active' };
+    : { success: true, inactive: true };
+}
+
+async function controlCompressedStream(compression, event, action) {
+  const control = Symbol(action);
+  compression.control = control;
+  const payload = { transferId: `compress-${compression.compressionId}` };
+  let result;
+  try {
+    result = action === 'pause'
+      ? await transferBridge.pauseTransfer(event, payload)
+      : await transferBridge.resumeTransfer(event, payload);
+  } catch (error) {
+    result = { success: false, reason: error?.message };
+  }
+  if (compression.terminalState || compression.control !== control) {
+    return { success: false, superseded: true };
+  }
+  return result;
 }
 
 async function pauseCompression(event, payload) {
   const { compressionId } = payload;
   const compression = activeCompressions.get(compressionId);
-  if (!compression || compression.cancelled) {
+  if (!compression || compression.terminalState) {
     return { success: false, reason: 'Compression is not active' };
   }
 
-  if (compression.paused) return { success: true, deferred: compression.phase === 'extracting' };
+  // Forward a new pause during stream resume verification.
+  if (compression.paused && compression.phase !== 'uploading') {
+    return { success: true, deferred: compression.lifecycleState === 'pausing', lifecycleEpoch: compression.lifecycleEpoch };
+  }
   compression.paused = true;
   compression.lifecycleEpoch += 1;
   compression.lifecycleState = 'pausing';
@@ -956,9 +1023,10 @@ async function pauseCompression(event, payload) {
     }
   }
   if (compression.phase === 'uploading' && transferBridge?.pauseTransfer) {
-    const result = await transferBridge.pauseTransfer(event, { transferId: `compress-${compressionId}` });
+    const result = await controlCompressedStream(compression, event, 'pause');
+    if (result?.superseded) return result;
     if (!result?.success) {
-      compression.paused = false;
+      releasePausedCompression(compression);
       compression.lifecycleEpoch += 1;
       compression.lifecycleState = 'transferring';
       broadcastCompressionEvent({
@@ -987,7 +1055,7 @@ async function pauseCompression(event, payload) {
 async function resumeCompression(event, payload) {
   const { compressionId } = payload;
   const compression = activeCompressions.get(compressionId);
-  if (!compression || compression.cancelled) {
+  if (!compression || compression.terminalState) {
     return { success: false, reason: 'Compression is not active' };
   }
 
@@ -999,7 +1067,7 @@ async function resumeCompression(event, payload) {
     }
   }
   if (compression.phase === 'uploading' && transferBridge?.resumeTransfer) {
-    const result = await transferBridge.resumeTransfer(event, { transferId: `compress-${compressionId}` });
+    const result = await controlCompressedStream(compression, event, 'resume');
     if (!result?.success) return result || { success: false, reason: 'Upload resume is unavailable' };
   }
   compression.lifecycleEpoch += 1;
@@ -1033,12 +1101,6 @@ async function checkCompressedUploadSupport(event, payload) {
   }
 }
 
-function registerWorkerHandle(ipcMain, terminalWorkerManager, channel) {
-  ipcMain.handle(channel, (event, payload) => terminalWorkerManager.request(channel, payload, {
-    webContentsId: event?.sender?.id,
-  }));
-}
-
 /**
  * Register IPC handlers
  */
@@ -1048,6 +1110,13 @@ function registerHandlers(ipcMain, options = {}) {
     const workerRequest = (event, channel, payload) => terminalWorkerManager.request(channel, payload, {
       webContentsId: event?.sender?.id,
     });
+    // Scope replies to both this start and its latest control, including pending resumes.
+    const beginControl = (id) => {
+      const entry = workerCompressionLifecycleEpochs.get(id);
+      const token = Symbol();
+      if (entry) entry.control = token;
+      return () => workerCompressionLifecycleEpochs.get(id) === entry && (!entry || entry.control === token);
+    };
     const nextEpoch = (compressionId, suggestedEpoch) => {
       const entry = workerCompressionLifecycleEpochs.get(compressionId);
       const current = Math.max(0, Number(entry?.epoch) || 0);
@@ -1081,6 +1150,7 @@ function registerHandlers(ipcMain, options = {}) {
       }
     });
     ipcMain.handle("netcatty:compress:pause", async (event, payload) => {
+      const isCurrent = beginControl(payload?.compressionId);
       const lifecycleEpoch = nextEpoch(payload?.compressionId);
       broadcastCompressionEvent({
         type: 'pausing',
@@ -1090,6 +1160,7 @@ function registerHandlers(ipcMain, options = {}) {
       });
       try {
         const result = await workerRequest(event, "netcatty:compress:pause", payload);
+        if (!isCurrent() || result?.superseded) return { success: false, superseded: true };
         if (!result?.success) {
           const rollbackEpoch = nextEpoch(payload?.compressionId);
           broadcastCompressionEvent({
@@ -1107,8 +1178,9 @@ function registerHandlers(ipcMain, options = {}) {
           lifecycleEpoch,
           lifecycleState,
         });
-        return result;
+        return { ...result, lifecycleEpoch };
       } catch (error) {
+        if (!isCurrent()) return { success: false, superseded: true };
         const rollbackEpoch = nextEpoch(payload?.compressionId);
         broadcastCompressionEvent({
           type: 'resumed',
@@ -1120,7 +1192,9 @@ function registerHandlers(ipcMain, options = {}) {
       }
     });
     ipcMain.handle("netcatty:compress:resume", async (event, payload) => {
+      const isCurrent = beginControl(payload?.compressionId);
       const result = await workerRequest(event, "netcatty:compress:resume", payload);
+      if (!isCurrent() || result?.superseded) return { success: false, superseded: true };
       if (result?.success) {
         const lifecycleEpoch = nextEpoch(payload?.compressionId, result.lifecycleEpoch);
         broadcastCompressionEvent({
@@ -1129,6 +1203,7 @@ function registerHandlers(ipcMain, options = {}) {
           lifecycleEpoch,
           lifecycleState: 'transferring',
         });
+        return { ...result, lifecycleEpoch };
       }
       return result;
     });
@@ -1150,6 +1225,7 @@ module.exports = {
   registerHandlers,
   pauseCompression,
   resumeCompression,
+  _checkCompressedUploadSupportForTests: checkCompressedUploadSupport,
   _runRemoteExecForTests: runRemoteExec,
   _buildAtomicRemoteExtractionCommandForTests: buildAtomicRemoteExtractionCommand,
   _buildRemoteArchivePathForTests: buildRemoteArchivePath,

@@ -48,6 +48,18 @@ function formatBoundedToolOutput(value, totalLength = String(value || "").length
   return `${kept}\n[output truncated: ${Math.max(totalLength, text.length)} characters total]`;
 }
 
+function isUnsupportedExcludeTurnsError(error) {
+  if (!error || typeof error !== "object") return false;
+  if (error.code !== -32602) return false;
+  let dataText = "";
+  if (typeof error.data === "string") {
+    dataText = error.data;
+  } else if (error.data !== undefined) {
+    try { dataText = JSON.stringify(error.data); } catch {}
+  }
+  return /excludeTurns/i.test(`${error.message || ""} ${dataText}`);
+}
+
 function resolveCodexPermissionConfig(permissionMode) {
   if (permissionMode === "observer") {
     return {
@@ -73,7 +85,7 @@ function resolveCodexPermissionConfig(permissionMode) {
   };
 }
 
-function buildThreadConfig(injectedMcpServers) {
+function buildThreadConfig(injectedMcpServers, allowNativeUserQuestions) {
   return {
     // Netcatty already applies its Observer/Confirm/Auto policy inside the MCP
     // bridge. Tell Codex not to add a second MCP approval prompt: App Server
@@ -84,6 +96,8 @@ function buildThreadConfig(injectedMcpServers) {
       defaultToolsApprovalMode: "approve",
     }),
     model_reasoning_summary: "concise",
+    ...(typeof allowNativeUserQuestions === "boolean"
+      ? { "features.default_mode_request_user_input": allowNativeUserQuestions } : {}),
   };
 }
 
@@ -180,6 +194,7 @@ class CodexAppServerRuntime {
     connectionFactory,
     sendInteractionRequest,
     sendInteractionCleared,
+    transformUserInputAnswers,
     interruptRequestTimeoutMs = INTERRUPT_REQUEST_TIMEOUT_MS,
     interruptGraceMs = INTERRUPT_GRACE_MS,
   } = {}) {
@@ -187,6 +202,7 @@ class CodexAppServerRuntime {
     this.connectionFactory = connectionFactory;
     this.sendInteractionRequest = sendInteractionRequest;
     this.sendInteractionCleared = sendInteractionCleared;
+    this.transformUserInputAnswers = transformUserInputAnswers;
     this.interruptRequestTimeoutMs = interruptRequestTimeoutMs;
     this.interruptGraceMs = interruptGraceMs;
     this.connections = new Map();
@@ -250,6 +266,7 @@ class CodexAppServerRuntime {
     cwd,
     model,
     permissionMode,
+    allowNativeUserQuestions,
     env,
     binPath,
     injectedMcpServers,
@@ -257,6 +274,7 @@ class CodexAppServerRuntime {
     emitter,
     signal,
     sender,
+    assertSessionValid,
   }) {
     const throwIfAborted = () => {
       if (!signal?.aborted) return;
@@ -276,12 +294,37 @@ class CodexAppServerRuntime {
       approvalPolicy: permission.approvalPolicy,
       approvalsReviewer: permission.approvalsReviewer,
       sandbox: permission.sandbox,
-      config: buildThreadConfig(injectedMcpServers),
+      config: buildThreadConfig(injectedMcpServers, allowNativeUserQuestions),
     };
 
-    const threadResult = resumeThreadId
-      ? await connection.request("thread/resume", { threadId: resumeThreadId, ...threadParams })
-      : await connection.request("thread/start", threadParams);
+    assertSessionValid?.();
+    const requestOptions = { beforeSend: assertSessionValid };
+    // Request metadata-only resume when supported: Netcatty only needs
+    // thread.id, and full thread.turns payloads can grow past tens of MB on
+    // long-lived or repeatedly compacted threads.
+    let threadResult;
+    if (resumeThreadId) {
+      try {
+        threadResult = await connection.request(
+          "thread/resume",
+          { threadId: resumeThreadId, excludeTurns: true, ...threadParams },
+          undefined,
+          requestOptions,
+        );
+      } catch (error) {
+        if (!isUnsupportedExcludeTurnsError(error)) throw error;
+        assertSessionValid?.();
+        throwIfAborted();
+        threadResult = await connection.request(
+          "thread/resume",
+          { threadId: resumeThreadId, ...threadParams },
+          undefined,
+          requestOptions,
+        );
+      }
+    } else {
+      threadResult = await connection.request("thread/start", threadParams, undefined, requestOptions);
+    }
     throwIfAborted();
     const threadId = threadResult?.thread?.id || resumeThreadId;
     if (!threadId) throw new Error("Codex App Server did not return a thread id");
@@ -297,6 +340,7 @@ class CodexAppServerRuntime {
       emitter,
       signal,
       sender,
+      assertSessionValid,
       lastError: null,
       settled: false,
       cancelRequested: false,
@@ -325,6 +369,7 @@ class CodexAppServerRuntime {
     }
 
     try {
+      assertSessionValid?.();
       const turnResult = await connection.request("turn/start", {
         threadId,
         input: buildTurnInput(prompt, attachments),
@@ -335,7 +380,7 @@ class CodexAppServerRuntime {
         model: selection.model || null,
         effort: selection.effort || null,
         summary: "concise",
-      });
+      }, undefined, requestOptions);
       const turnId = turnResult?.turn?.id;
       if (turnId) this.#assignTurnId(context, turnId);
       await completion;
@@ -388,12 +433,13 @@ class CodexAppServerRuntime {
 
     const steerPromise = (async () => {
       try {
+        context.assertSessionValid?.();
         const response = await context.connection.request("turn/steer", {
           threadId: context.threadId,
           expectedTurnId: context.turnId,
           input: buildTurnInput(prompt, attachments),
           clientUserMessageId: clientUserMessageId || null,
-        });
+        }, undefined, { beforeSend: context.assertSessionValid });
         if (context.cancelRequested || context.signal?.aborted || context.settled) {
           return { status: "cancelled" };
         }
@@ -861,7 +907,13 @@ class CodexAppServerRuntime {
   respondInteraction(interactionId, response, sender) {
     const pending = this.pendingInteractions.get(interactionId);
     if (sender && pending?.context?.sender && pending.context.sender !== sender) return false;
-    return this.#resolveInteraction(interactionId, response);
+    const safeResponse = pending?.kind === "user-input" && this.transformUserInputAnswers
+      ? {
+          ...response,
+          answers: this.transformUserInputAnswers(response?.answers || {}, pending.context),
+        }
+      : response;
+    return this.#resolveInteraction(interactionId, safeResponse);
   }
 
   /**

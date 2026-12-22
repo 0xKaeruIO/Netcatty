@@ -9,7 +9,7 @@
 
 import type { NetcattyBridge, ExecutorContext } from '../cattyAgent/executor';
 import type { AIPermissionMode, WebSearchConfig } from '../types';
-import { checkCommandSafety } from '../cattyAgent/safety';
+import { checkCommandSafety, checkCommandSafetyCommonOnly } from '../cattyAgent/safety';
 import { executeWebSearchProvider } from './webSearchProviders';
 
 // ---------------------------------------------------------------------------
@@ -19,7 +19,7 @@ import { executeWebSearchProvider } from './webSearchProviders';
 /** Discriminated union returned by every shared executor. */
 export type ToolExecResult<T = unknown> =
   | { ok: true; data: T }
-  | { ok: false; error: string; data?: T };
+  | { ok: false; error: string; data?: T; code?: string };
 
 // ---------------------------------------------------------------------------
 // Dependencies bundle
@@ -98,18 +98,26 @@ export async function executeTerminalExecute(
   const isSshOrSerial = proto === 'ssh' || proto === 'serial';
   const isNetworkDevice = proto === 'serial' || (targetSession?.deviceType === 'network' && isSshOrSerial);
   if (!isNetworkDevice) {
-    const safety = checkCommandSafety(command, commandBlocklist);
+    // Remote renderer metadata often has no shell type until the main/worker
+    // process probes the live session. Pre-filter user/common rules here and
+    // defer shell-specific defaults to that authoritative live check.
+    const safety = targetSession?.shellType
+      ? checkCommandSafety(command, commandBlocklist, targetSession.shellType)
+      : checkCommandSafetyCommonOnly(command, commandBlocklist);
     if (safety.blocked) {
       return { ok: false, error: `Command blocked by safety policy. Matched pattern: ${safety.matchedPattern}` };
     }
   }
 
   const result = await bridge.aiExec(sessionId, command, deps.chatSessionId);
-  // Real execution failures (timeout, disconnect, no stream) have an `error` field
+  // Real execution failures (timeout, disconnect, no stream) have an `error` field.
+  // Propagate `code` so consumers can distinguish an actionable, non-terminal
+  // SHELL_READINESS_UNKNOWN from a fatal error (#4195).
   if (!result.ok && result.error) {
     return {
       ok: false,
       error: result.error,
+      code: result.code,
       data: {
         stdout: result.stdout || '',
         stderr: result.stderr || '',

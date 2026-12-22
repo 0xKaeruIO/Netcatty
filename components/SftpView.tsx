@@ -38,6 +38,7 @@ import { useRenderTracker } from "../lib/useRenderTracker";
 import { cn } from "../lib/utils";
 import { Host, Identity, KnownHost, ProxyProfile, SSHKey, TransferTask } from "../types";
 import { resolveGroupDefaults, applyGroupDefaults } from "../domain/groupConfig";
+import { useActiveGlobalDefaultProxyProfileId } from "../application/state/useGlobalDefaultProxyProfileId";
 import { materializeHostProxyProfile } from "../domain/proxyProfiles";
 import { useSftpFileAssociations } from "../application/state/useSftpFileAssociations";
 import { registerEditorSftpWriterScoped } from "../application/state/editorSftpBridge";
@@ -51,11 +52,30 @@ import { Loader2 } from "lucide-react";
 
 // Import context hooks
 import { SftpContextProvider, activeTabStore } from "./sftp";
+import { useIsSftpSideFocused } from "./sftp/SftpContext";
 import { useSftpViewPaneCallbacks } from "./sftp/hooks/useSftpViewPaneCallbacks";
 import { useSftpViewTabs } from "./sftp/hooks/useSftpViewTabs";
 import { useSftpKeyboardShortcuts } from "./sftp/hooks/useSftpKeyboardShortcuts";
-import { sftpFocusStore, SftpFocusedSide, useSftpFocusedSide } from "../application/state/sftp/sftpFocusStore";
+import { sftpFocusStore, SftpFocusedSide } from "../application/state/sftp/sftpFocusStore";
 import { keepOnlyActivePaneSelections, keepOnlyPaneSelections } from "./sftp/hooks/selectionScope";
+
+const SftpPaneFocusIndicator = memo<{ side: SftpFocusedSide }>(({ side }) => {
+  const isFocused = useIsSftpSideFocused(side);
+  if (!isFocused) return null;
+  return (
+    <div
+      className="absolute top-0 left-0 z-50 pointer-events-none"
+      style={{
+        width: 0,
+        height: 0,
+        borderStyle: 'solid',
+        borderWidth: '12px 12px 0 0',
+        borderColor: 'hsl(var(--primary)) transparent transparent transparent',
+      }}
+    />
+  );
+});
+SftpPaneFocusIndicator.displayName = "SftpPaneFocusIndicator";
 
 
 // Wrapper component that subscribes to activeTabId for CSS visibility
@@ -118,9 +138,10 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
 
   // File watch event handlers (stable refs to avoid re-creating the useSftpState options)
   const fileWatchHandlers = useMemo(() => ({
-    onFileWatchSynced: (payload: { remotePath: string }) => {
+    onFileWatchSynced: (payload: { remotePath: string; warning?: string }) => {
       const fileName = payload.remotePath.split('/').pop() || payload.remotePath;
-      toast.success(t('sftp.autoSync.success', { fileName }));
+      if (payload.warning) toast.warning(payload.warning);
+      else toast.success(t('sftp.autoSync.success', { fileName }));
       logger.info("[SFTP] File auto-synced to remote", payload);
     },
     onFileWatchError: (payload: { error: string }) => {
@@ -161,16 +182,19 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
     resolveTransferSourceSessionId,
   ]);
 
-  // Pre-resolve group defaults so SFTP connections inherit group config
+  // Memoized on vault props, so this subscription is what refreshes the list
+  // after the global default changes.
+  const globalDefaultProxyProfileId = useActiveGlobalDefaultProxyProfileId();
   const effectiveHosts = useMemo(() => {
     const validProxyProfileIds = new Set(proxyProfiles.map((profile) => profile.id));
+    const inheritanceOptions = { validProxyProfileIds, globalProxyProfileId: globalDefaultProxyProfileId };
     return hosts.map(h => {
       const withGroupDefaults = h.group
-        ? applyGroupDefaults(h, resolveGroupDefaults(h.group, groupConfigs, { validProxyProfileIds }), { validProxyProfileIds })
-        : applyGroupDefaults(h, {}, { validProxyProfileIds });
+        ? applyGroupDefaults(h, resolveGroupDefaults(h.group, groupConfigs, inheritanceOptions), inheritanceOptions)
+        : applyGroupDefaults(h, {}, inheritanceOptions);
       return materializeHostProxyProfile(withGroupDefaults, proxyProfiles);
     });
-  }, [hosts, groupConfigs, proxyProfiles]);
+  }, [hosts, groupConfigs, proxyProfiles, globalDefaultProxyProfileId]);
 
   const hostWriteSource = writableHosts ?? hosts;
 
@@ -193,6 +217,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
     listLocalDir,
     listDrives,
     openPath,
+    statSftp,
   } = useSftpBackend();
 
   // Store sftp in a ref so callbacks can access the latest instance
@@ -282,12 +307,8 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
     isActive,
   });
 
-  // Subscribe to focused side for visual indicator
-  const focusedSide = useSftpFocusedSide();
   const [magnifiedSide, setMagnifiedSide] = useState<SftpFocusedSide | null>(null);
-  const focusedSideRef = useRef(focusedSide);
   const magnifiedSideRef = useRef(magnifiedSide);
-  focusedSideRef.current = focusedSide;
   magnifiedSideRef.current = magnifiedSide;
   const [isWideSplit, setIsWideSplit] = useState(true);
   const [showMagnificationHint, setShowMagnificationHint] = useState(false);
@@ -323,7 +344,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
       },
       focus: () => {
         if (globalActiveTabStore.getActiveTabId() !== 'sftp' || magnifiedSideRef.current) return false;
-        setMagnifiedSide(focusedSideRef.current);
+        setMagnifiedSide(sftpFocusStore.getFocusedSide());
         return true;
       },
       restore: () => {
@@ -333,7 +354,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
       },
       toggle: () => {
         if (globalActiveTabStore.getActiveTabId() !== 'sftp') return false;
-        setMagnifiedSide((current) => current ? null : focusedSideRef.current);
+        setMagnifiedSide((current) => current ? null : sftpFocusStore.getFocusedSide());
         return true;
       },
     };
@@ -409,6 +430,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
     setFileOpenerTarget,
     handleSaveTextFile,
     onPromoteToTab,
+    onPopOut,
     handleFileOpenerSelect,
     handleSelectSystemApp,
   } = useSftpViewPaneCallbacks({
@@ -424,6 +446,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
     showSaveDialog,
     selectDirectory,
     getSftpIdForConnection: sftp.getSftpIdForConnection,
+    statSftp,
     listLocalFiles: listLocalDir,
     listDrives,
   });
@@ -624,18 +647,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
             onFocusCapture={() => handlePaneFocus("left")}
           >
             {/* Focus indicator triangle */}
-            {focusedSide === "left" && (
-              <div
-                className="absolute top-0 left-0 z-50 pointer-events-none"
-                style={{
-                  width: 0,
-                  height: 0,
-                  borderStyle: 'solid',
-                  borderWidth: '12px 12px 0 0',
-                  borderColor: 'hsl(var(--primary)) transparent transparent transparent',
-                }}
-              />
-            )}
+            <SftpPaneFocusIndicator side="left" />
             {/* Left side tab bar - only show when there are tabs */}
             {leftTabsInfo.length > 0 && (
               <SftpTabBar
@@ -661,11 +673,10 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
                     side="left"
                     pane={pane}
                     dialogActionScopeId={dialogActionScopeIdRef.current}
-                    isPaneFocused={focusedSide === "left"}
                     sftpDefaultViewMode={sftpDefaultViewMode}
                     showHeader
                     showEmptyHeader={false}
-                    onToggleShowHiddenFiles={() => handleToggleHiddenFiles("left", pane.id)}
+                    onToggleShowHiddenFiles={handleToggleHiddenFiles}
                   />
                 </SftpPaneWrapper>
               ))}
@@ -689,18 +700,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
             onFocusCapture={() => handlePaneFocus("right")}
           >
             {/* Focus indicator triangle */}
-            {focusedSide === "right" && (
-              <div
-                className="absolute top-0 left-0 z-50 pointer-events-none"
-                style={{
-                  width: 0,
-                  height: 0,
-                  borderStyle: 'solid',
-                  borderWidth: '12px 12px 0 0',
-                  borderColor: 'hsl(var(--primary)) transparent transparent transparent',
-                }}
-              />
-            )}
+            <SftpPaneFocusIndicator side="right" />
             {/* Right side tab bar - only show when there are tabs */}
             {rightTabsInfo.length > 0 && (
               <SftpTabBar
@@ -726,11 +726,10 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
                     side="right"
                     pane={pane}
                     dialogActionScopeId={dialogActionScopeIdRef.current}
-                    isPaneFocused={focusedSide === "right"}
                     sftpDefaultViewMode={sftpDefaultViewMode}
                     showHeader
                     showEmptyHeader={false}
-                    onToggleShowHiddenFiles={() => handleToggleHiddenFiles("right", pane.id)}
+                    onToggleShowHiddenFiles={handleToggleHiddenFiles}
                   />
                 </SftpPaneWrapper>
               ))}
@@ -751,7 +750,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
               data-section="pane-magnification-hint"
             >
               {t('terminal.paneMagnification.hint')}: {t('terminal.layer.sftp')}
-              {paneMagnificationShortcutLabel ? ` · ${paneMagnificationShortcutLabel} / Esc` : ' · Esc'}
+              {paneMagnificationShortcutLabel ? ` · ${paneMagnificationShortcutLabel}` : ''}
             </div>
           )}
         </div>
@@ -795,6 +794,7 @@ const SftpViewInner: React.FC<SftpViewProps> = ({
           handleFileOpenerSelect={handleFileOpenerSelect}
           handleSelectSystemApp={handleSelectSystemApp}
           onPromoteToTab={onPromoteToTab}
+          onPopOut={onPopOut}
           t={t}
         />
       </div>

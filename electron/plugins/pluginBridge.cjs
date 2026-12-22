@@ -3,23 +3,61 @@
 const fs = require("node:fs/promises");
 const { randomUUID } = require("node:crypto");
 
-const { isPluginDevelopmentEnabled } = require("./constants.cjs");
+const { createDefinitionValidator } = require("./contractValidator.cjs");
+const validateManagedPluginId = createDefinitionValidator("PluginId");
+const validatePluginViewResourceRequest = createDefinitionValidator("PluginViewResourceRequest");
+
 const { raceWithAbort } = require("./rpcRouter.cjs");
-const {
-  INLINE_SYNC_OBJECT_SAFE_BYTES,
-  MAX_SYNC_OBJECT_BYTES,
-  STREAM_WINDOW_BYTES,
-} = require("./extensionProviderService.cjs");
+const extensionProviderServiceModule = require("./extensionProviderService.cjs");
+const { STREAM_WINDOW_BYTES } = extensionProviderServiceModule;
 const { assertSecretKey } = require("./secretStore.cjs");
 
 const CHANNELS = Object.freeze({
+  themeCatalog: "netcatty:plugins:theme-catalog",
+  themeApply: "netcatty:plugins:theme-apply",
+  themesChanged: "netcatty:plugins:themes-changed",
   status: "netcatty:plugins:status",
+  logStatus: "netcatty:plugins:log-status",
+  logConfigure: "netcatty:plugins:log-configure",
+  logOpen: "netcatty:plugins:log-open",
+  logExport: "netcatty:plugins:log-export",
+  logClear: "netcatty:plugins:log-clear",
+  terminalTarget: "netcatty:plugins:terminal-target",
+  interactionReady: "netcatty:plugins:interaction-ready",
+  hostStreamOpen: "netcatty:plugins:host-stream-open",
+  interactionResponse: "netcatty:plugins:interaction-response",
+  vaultDataReady: "netcatty:plugins:vault-data-ready",
+  vaultDataResponse: "netcatty:plugins:vault-data-response",
   list: "netcatty:plugins:list",
+  permissions: "netcatty:plugins:permissions",
+  setPermissionMode: "netcatty:plugins:set-permission-mode",
+  permissionReady: "netcatty:plugins:permission-ready",
+  permissionResponse: "netcatty:plugins:permission-response",
+  aiHostReady: "netcatty:plugins:ai-host-ready",
+  agentHostReady: "netcatty:plugins:agent-host-ready",
+  revokePermissions: "netcatty:plugins:revoke-permissions",
+  resetSource: "netcatty:plugins:reset-source",
+  sourceBinding: "netcatty:plugins:source-binding",
+  sources: "netcatty:plugins:sources",
+  addSource: "netcatty:plugins:add-source",
+  updateSource: "netcatty:plugins:update-source",
+  removeSource: "netcatty:plugins:remove-source",
+  catalog: "netcatty:plugins:catalog",
+  catalogChanged: "netcatty:plugins:catalog-changed",
+  catalogReadme: "netcatty:plugins:catalog-readme",
+  catalogReadmeImages: "netcatty:plugins:catalog-readme-images",
+  catalogBrandIcon: "netcatty:plugins:catalog-brand-icon",
+  author: "netcatty:plugins:author",
+  catalogInstall: "netcatty:plugins:catalog-install",
   install: "netcatty:plugins:install",
+  githubPrepare: "netcatty:plugins:github-prepare",
+  githubInstall: "netcatty:plugins:github-install",
+  githubDiscard: "netcatty:plugins:github-discard",
   setEnabled: "netcatty:plugins:set-enabled",
   restart: "netcatty:plugins:restart",
   uninstall: "netcatty:plugins:uninstall",
   contributions: "netcatty:plugins:contributions",
+  brandIcon: "netcatty:plugins:brand-icon",
   contributionIcon: "netcatty:plugins:contribution-icon",
   contributionsChanged: "netcatty:plugins:contributions-changed",
   executeCommand: "netcatty:plugins:execute-command",
@@ -63,13 +101,16 @@ const CHANNELS = Object.freeze({
   importerReleaseFile: "netcatty:plugins:importer-release-file",
   importerParseFile: "netcatty:plugins:importer-parse-file",
   importerProgress: "netcatty:plugins:importer-progress",
-  openView: "netcatty:plugins:open-view",
-  closeView: "netcatty:plugins:close-view",
-  setViewBounds: "netcatty:plugins:set-view-bounds",
-  setViewVisibility: "netcatty:plugins:set-view-visibility",
-  viewMessage: "netcatty:plugins:view-message",
-  viewMessagePosted: "netcatty:plugins:view-message-posted",
-  viewClosed: "netcatty:plugins:view-closed",
+  hostDrawnOpen: "netcatty:plugins:host-ui-open",
+  hostDrawnPrewarm: "netcatty:plugins:host-ui-prewarm",
+  hostDrawnClose: "netcatty:plugins:host-ui-close",
+  hostDrawnEvent: "netcatty:plugins:host-ui-event",
+  viewBadges: "netcatty:plugins:view-badges",
+  viewBadgesChanged: "netcatty:plugins:view-badges-changed",
+  aiSidebarState: "netcatty:plugins:ai-sidebar-state",
+  aiSidebarStateChanged: "netcatty:plugins:ai-sidebar-state-changed",
+  aiSidebarCommand: "netcatty:plugins:ai-sidebar-command",
+  aiSidebarInvokeTool: "netcatty:plugins:ai-sidebar-invoke-tool",
   getScopeCatalog: "netcatty:plugins:get-scope-catalog",
   setScopeCatalog: "netcatty:plugins:set-scope-catalog",
   scopeCatalogChanged: "netcatty:plugins:scope-catalog-changed",
@@ -181,6 +222,8 @@ function mergePluginScopeCatalogs(catalogs) {
 function createTrustedPluginBridgeSender(options = {}) {
   const devServerOrigin = options.devServerUrl ? new URL(options.devServerUrl).origin : null;
   return (event) => {
+    // The app may embed untrusted frames; a trusted URL alone is not authority.
+    if (event?.sender?.mainFrame && event.senderFrame !== event.sender.mainFrame) return false;
     const senderUrl = event?.senderFrame?.url || event?.sender?.getURL?.() || "";
     try {
       const url = new URL(senderUrl);
@@ -194,6 +237,35 @@ function createTrustedPluginBridgeSender(options = {}) {
 
 function registerPluginBridge(ipcMain, options) {
   const manager = options.manager;
+  const observeSenderReset = (sender, onReset) => {
+    const run = () => {
+      try { onReset(); } catch { /* ignore */ }
+    };
+    const onNavigate = (details, _url, isInPlace, isMainFrame) => {
+      const main = details?.isMainFrame ?? isMainFrame;
+      const sameDocument = details?.isSameDocument ?? isInPlace;
+      if (main !== false && sameDocument !== true) run();
+    };
+    const onDestroyed = () => {
+      sender.removeListener?.("render-process-gone", run);
+      sender.removeListener?.("did-start-navigation", onNavigate);
+      run();
+    };
+    sender.once?.("destroyed", onDestroyed);
+    sender.on?.("render-process-gone", run);
+    sender.on?.("did-start-navigation", onNavigate);
+  };
+  let githubService;
+  const githubOwners = new WeakSet();
+  const githubFor = (activeManager, event) => {
+    const { GitHubInstallService } = require("./githubInstallService.cjs");
+    githubService ??= new GitHubInstallService({ manager: activeManager });
+    if (!githubOwners.has(event.sender)) {
+      githubOwners.add(event.sender);
+      observeSenderReset(event.sender, () => { void githubService.discard(event.sender).catch(() => {}); });
+    }
+    return githubService;
+  };
   const contributionService = options.contributionService;
   const terminalProviderService = options.terminalProviderService;
   const terminalDataPipelineService = options.terminalDataPipelineService;
@@ -208,8 +280,9 @@ function registerPluginBridge(ipcMain, options) {
     : DEFAULT_CONNECTION_STATUS_POLL_MS;
   const getTerminalWorkerManager = options.getTerminalWorkerManager ?? (() => null);
   const selectImporterFile = options.selectImporterFile;
-  const viewHost = options.viewHost;
-  const env = options.env ?? process.env;
+  const hostDrawnViewHost = options.hostDrawnViewHost;
+  const viewBadgeService = options.viewBadgeService;
+  const aiSidebarService = options.aiSidebarService;
   const isTrustedSender = options.isTrustedSender;
   const defaultScopeCatalog = normalizePluginScopeCatalog({ device: [{ id: "device", label: "This device" }] });
   const scopeCatalogs = new Map();
@@ -251,15 +324,14 @@ function registerPluginBridge(ipcMain, options) {
       if (scopeCatalogs.delete(key)) publishScopeCatalog();
     });
   };
-  const configured = isPluginDevelopmentEnabled(env)
-    && Boolean(manager)
+  const configured = Boolean(manager)
     && typeof manager.initialize === "function";
   const resolveManager = async () => {
-    if (!configured) throw new Error("Plugin development runtime is disabled or unavailable");
+    if (!configured) throw new Error("Plugin runtime is disabled or unavailable");
     try {
       await manager.initialize();
     } catch (cause) {
-      throw new Error("Plugin development runtime is disabled or unavailable", { cause });
+      throw new Error("Plugin runtime is disabled or unavailable", { cause });
     }
     return manager;
   };
@@ -295,7 +367,7 @@ function registerPluginBridge(ipcMain, options) {
     }
     if (!observedTerminalRequestSenders.has(sender)) {
       observedTerminalRequestSenders.add(sender);
-      sender.once?.("destroyed", () => {
+      observeSenderReset(sender, () => {
         for (const controller of requests.values()) controller.abort();
         requests.clear();
       });
@@ -311,7 +383,7 @@ function registerPluginBridge(ipcMain, options) {
     }
     if (!observedExtensionRequestSenders.has(sender)) {
       observedExtensionRequestSenders.add(sender);
-      sender.once?.("destroyed", () => {
+      observeSenderReset(sender, () => {
         for (const controller of requests.values()) controller.abort();
         requests.clear();
       });
@@ -347,7 +419,7 @@ function registerPluginBridge(ipcMain, options) {
     }
     if (!observedConnectionSenders.has(sender)) {
       observedConnectionSenders.add(sender);
-      sender.once?.("destroyed", () => {
+      observeSenderReset(sender, () => {
         const monitors = connectionMonitorsBySender.get(sender);
         for (const monitor of monitors?.values?.() ?? []) monitor.controller.abort();
         monitors?.clear?.();
@@ -387,7 +459,7 @@ function registerPluginBridge(ipcMain, options) {
     }
     if (!observedAuthenticationSenders.has(sender)) {
       observedAuthenticationSenders.add(sender);
-      sender.once?.("destroyed", () => {
+      observeSenderReset(sender, () => {
         for (const pending of challenges.values()) pending.reject(new Error("Plugin authentication window closed"));
         challenges.clear();
       });
@@ -546,7 +618,7 @@ function registerPluginBridge(ipcMain, options) {
     }
     if (!observedImporterSelectionSenders.has(sender)) {
       observedImporterSelectionSenders.add(sender);
-      sender.once?.("destroyed", () => {
+      observeSenderReset(sender, () => {
         for (const selection of selections.values()) closeImporterSelection(selection);
         selections.clear();
       });
@@ -569,7 +641,7 @@ function registerPluginBridge(ipcMain, options) {
     }
     if (!observedSyncTransferSenders.has(sender)) {
       observedSyncTransferSenders.add(sender);
-      sender.once?.("destroyed", () => {
+      observeSenderReset(sender, () => {
         for (const [transferId, transfer] of [...transfers.entries()]) {
           try {
             transfer.controller?.abort();
@@ -641,22 +713,174 @@ function registerPluginBridge(ipcMain, options) {
       await resolveManager();
       available = true;
     } catch {}
-    return { available, experimental: true };
+    return { available, experimental: true,
+      ...(typeof credentialResolver?.isAvailable === "function"
+        ? { credentialStorageAvailable: credentialResolver.isAvailable() } : {}),
+    };
+  });
+  handle(CHANNELS.sources, async () => options.catalogService?.listSources() ?? []);
+  handle(CHANNELS.addSource, async (_manager, payload) => options.catalogService.addSource(payload));
+  handle(CHANNELS.updateSource, async (_manager, payload) => options.catalogService.updateSource(payload));
+  handle(CHANNELS.removeSource, async (_manager, payload) => options.catalogService.removeSource(payload));
+  handle(CHANNELS.catalog, async (_manager, payload) => options.catalogService?.list(payload?.sourceId) ?? { entries: [], source: "builtin", error: "Plugin catalog unavailable" });
+  handle(CHANNELS.author, async (_manager, payload) => {
+    if (!options.catalogService) throw new Error("Plugin catalog unavailable");
+    return options.catalogService.author(payload);
+  });
+  handle(CHANNELS.catalogReadme, async (_manager, payload) => {
+    if (!options.catalogService) throw new Error("Plugin catalog unavailable");
+    return options.catalogService.readme(payload?.id, payload?.selectionToken, payload?.sourceId);
+  });
+  handle(CHANNELS.catalogReadmeImages, async (_manager, payload) => {
+    if (!options.catalogService) throw new Error("Plugin catalog unavailable");
+    return options.catalogService.readmeImages(payload?.id, payload?.selectionToken, payload?.sourceId);
+  });
+  handle(CHANNELS.catalogBrandIcon, async (_manager, payload) => {
+    if (!options.catalogService) throw new Error("Plugin catalog unavailable");
+    return options.catalogService.brandIcon(payload?.id, payload?.selectionToken, payload?.sourceId);
+  });
+  handle(CHANNELS.catalogInstall, async (_manager, payload) => {
+    if (!options.catalogService) throw new Error("Plugin catalog unavailable");
+    return options.catalogService.install(payload?.id, payload?.selectionToken, payload?.sourceId, payload?.acceptedSourceId);
+  });
+  handlePassive(CHANNELS.interactionReady, false, async (_manager, payload, event) => {
+    if (!options.interactionService) throw new Error("Host interactions are unavailable");
+    return options.interactionService.setReady(event.sender, payload?.ready);
+  });
+  handle(CHANNELS.hostStreamOpen, async (_manager, payload, event) => {
+    if (!options.interactionService || !payload?.connectionOptions || payload?.response?.action !== "commit") throw new Error("Reviewed host connection is unavailable");
+    return options.interactionService.respond(event.sender, payload.response, payload.connectionOptions);
+  });
+  handle(CHANNELS.interactionResponse, async (_manager, payload, event) => {
+    if (!options.interactionService) throw new Error("Host interactions are unavailable");
+    return options.interactionService.respond(event.sender, payload);
+  });
+  handlePassive(CHANNELS.vaultDataReady, false, async (_manager, payload, event) => {
+    const bridge = options.vaultDataBridge ?? options.interactionService?.vaultService?.vaultDataBridge;
+    if (!bridge) return false;
+    return bridge.setReady(event.sender, payload?.ready === true);
+  });
+  handle(CHANNELS.vaultDataResponse, async (_manager, payload, event) => {
+    const bridge = options.vaultDataBridge ?? options.interactionService?.vaultService?.vaultDataBridge;
+    if (!bridge) throw new Error("Vault data host is unavailable");
+    return bridge.respond(event.sender, payload);
   });
   handle(CHANNELS.list, async (activeManager) => activeManager.list());
+  handle(CHANNELS.sourceBinding, async (activeManager, payload) => activeManager.database.getRetainedPluginSource(assertManagedPluginId(payload)));
+  handle(CHANNELS.resetSource, async (activeManager, payload) => activeManager.resetUninstalledSource(assertManagedPluginId(payload), payload?.expectedSourceId));
+  const assertManagedPluginId = (payload) => {
+    const id = payload?.pluginId;
+    if (!validateManagedPluginId(id)) {
+      throw new TypeError("Plugin ID is invalid");
+    }
+    return id;
+  };
+  for (const [channel, action] of [
+    [CHANNELS.logStatus, "status"], [CHANNELS.logConfigure, "configure"],
+    [CHANNELS.logOpen, "openFolder"], [CHANNELS.logExport, "exportLogs"], [CHANNELS.logClear, "clear"],
+  ]) handle(channel, async (_manager, payload) => {
+    if (!options.logService) throw new Error("Local plugin logging is unavailable");
+    await options.logService.ready;
+    return options.logService[action](payload);
+  });
+  const permissionSender = (event) => {
+    if ("senderFrame" in event && (!event.senderFrame || event.senderFrame !== event.sender?.mainFrame)) throw new Error("Untrusted permission UI frame");
+    return event.sender;
+  };
+  handlePassive(
+    CHANNELS.permissionReady,
+    (_payload, event) => {
+      permissionSender(event);
+      return false;
+    },
+    async (_manager, payload, event) => options.permissionDecisionHost?.setReady(permissionSender(event), payload?.ready),
+  );
+  handle(CHANNELS.permissionResponse, async (_manager, payload, event) => options.permissionDecisionHost?.respond(permissionSender(event), payload));
+  handle(CHANNELS.setPermissionMode, async (_manager, payload) => {
+    const pluginId = assertManagedPluginId(payload);
+    const plugin = options.database?.getActivePlugin(pluginId);
+    if (!plugin || !options.permissionEngine) throw new Error("Plugin permissions are unavailable");
+    if (typeof payload?.policyRevision !== "string" || payload.policyRevision !== options.permissionEngine.getPolicyRevision(plugin)) {
+      throw new Error("Plugin permissions changed; refresh before editing");
+    }
+    await options.permissionEngine.setMode(plugin, payload?.permission, payload?.mode);
+    return true;
+  });
+  handle(CHANNELS.permissions, async (_manager, payload) => {
+    const pluginId = assertManagedPluginId(payload);
+    if (!options.permissionEngine || !options.database) throw new Error("Plugin permissions are unavailable");
+    const plugin = options.database.getActivePlugin(pluginId);
+    const identity = options.runtimeSupervisor?.getRuntimeIdentity(pluginId);
+    // A stored grant is effective only for its matching host-owned activation.
+    // Disabled/lazy/stopped plugins retain saved grants without claiming they
+    // currently apply. Never infer a principal from plugin-provided metadata.
+    const context = plugin?.enabled && identity?.pluginVersion === plugin.activeVersion
+      ? { ...identity, manifest: plugin.manifest }
+      : null;
+    const groups = options.permissionEngine.describeGrants(pluginId, context);
+    // Host-only summaries: never return arbitrary audit details, reasons,
+    // operation IDs, credentials, terminal content or future database columns.
+    const grants = ["always", "application", "session"].flatMap((scope) => (
+      (groups[scope] ?? []).map((grant) => ({
+        permission: grant.permission, resource: grant.resource,
+        resourceKind: grant.resourceKind, scope,
+        sessionId: grant.sessionId ?? null, grantedAt: grant.grantedAt,
+        matchesCurrentActivation: grant.matchesCurrentActivation,
+      }))
+    ));
+    const audit = options.database.listSecurityAudit(pluginId, 100).map((entry) => ({
+      event: entry.event, createdAt: entry.createdAt,
+      ...(typeof entry.details?.permission === "string" ? { permission: entry.details.permission } : {}),
+      ...(typeof entry.details?.scope === "string" ? { scope: entry.details.scope } : {}),
+      ...(["allow", "ask", "deny"].includes(entry.details?.mode) ? { mode: entry.details.mode } : {}),
+      ...(["completed", "cancelled", "preview-confirmed", "share-confirmed", "copy-confirmed", "draft-reviewed", "action-confirmed", "action-claimed"].includes(entry.details?.action)
+        ? { action: entry.details.action } : {}),
+    }));
+    return { grants, audit, ...(options.permissionEngine.describePolicies && plugin
+      ? { policies: options.permissionEngine.describePolicies(plugin), policyRevision: options.permissionEngine.getPolicyRevision(plugin) } : {}) };
+  });
+  handle(CHANNELS.revokePermissions, async (activeManager, payload) => (
+    activeManager.revokePermissions(assertManagedPluginId(payload))
+  ));
   handle(CHANNELS.install, async (activeManager, payload) => activeManager.install(
     payload?.archivePath,
-    { enable: payload?.enable === true },
+    { enable: typeof payload?.enable === "boolean" ? payload.enable : undefined },
   ));
+  handle(CHANNELS.githubPrepare, (activeManager, payload, event) => githubFor(activeManager, event).prepare(event.sender, payload?.repository));
+  handle(CHANNELS.githubInstall, (activeManager, payload, event) => githubFor(activeManager, event).install(event.sender, payload?.token));
+  handle(CHANNELS.githubDiscard, (activeManager, payload, event) => githubFor(activeManager, event).discard(event.sender, payload?.token));
   handle(CHANNELS.setEnabled, async (activeManager, payload) => activeManager.setEnabled(
     payload?.pluginId,
     payload?.enabled === true,
   ));
   handle(CHANNELS.restart, async (activeManager, payload) => activeManager.restart(payload?.pluginId));
   handle(CHANNELS.uninstall, async (activeManager, payload) => activeManager.uninstall(payload?.pluginId));
+  handlePassive(CHANNELS.terminalTarget, null, async (_manager, target, event) => {
+    if (!options.interactionService) throw new Error("Host interactions unavailable");
+    return options.interactionService.setTerminalTarget(event.sender, target);
+  });
+  if (!configured) {
+    // Trusted AI/Agent host adapters only register IPC handlers when the plugin
+    // host starts; register quiet fallbacks so disabled-runtime startup stays clean.
+    handlePassive(CHANNELS.aiHostReady, false, async () => false);
+    handlePassive(CHANNELS.agentHostReady, false, async () => false);
+  }
+  handlePassive(CHANNELS.themeCatalog, null, async () => {
+    if (!options.themeService) throw new Error("Plugin themes are unavailable");
+    return options.themeService.catalog();
+  });
+  handle(CHANNELS.themeApply, async (_manager, request) => {
+    if (!options.themeService) throw new Error("Plugin themes are unavailable");
+    return options.themeService.apply(request);
+  });
+  options.themeService?.onDidChange?.(() => options.broadcast?.(CHANNELS.themesChanged, {}));
   handle(CHANNELS.contributions, async (_activeManager, payload) => {
     if (!contributionService) throw new Error("Plugin contributions are unavailable");
     return contributionService.snapshot(payload ?? {});
+  });
+  handle(CHANNELS.brandIcon, async (_activeManager, payload) => {
+    if (!options.resolveBrandIcon) throw new Error("Plugin brand icons are unavailable");
+    return options.resolveBrandIcon(payload?.pluginId);
   });
   handle(CHANNELS.contributionIcon, async (_activeManager, payload) => {
     if (!options.resolveContributionIcon) throw new Error("Plugin contribution icons are unavailable");
@@ -686,7 +910,6 @@ function registerPluginBridge(ipcMain, options) {
   handle(CHANNELS.setEnvironment, async (_activeManager, payload) => {
     if (!contributionService) throw new Error("Plugin contributions are unavailable");
     await contributionService.setEnvironment(payload ?? {});
-    viewHost?.setEnvironment?.(payload ?? {});
     return null;
   });
   handlePassive(CHANNELS.terminalProviders, [], async (_activeManager, payload) => {
@@ -790,6 +1013,9 @@ function registerPluginBridge(ipcMain, options) {
       const result = await extensionProviderService.readSyncObject(payload ?? {}, {
         signal: controller.signal,
       });
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? new DOMException("Sync object read cancelled", "AbortError");
+      }
       if (!result?.found || !result.bytes) {
         extensionRequestMap(event.sender).delete(requestId);
         return { found: false, key: payload?.key, data: null };
@@ -798,7 +1024,7 @@ function registerPluginBridge(ipcMain, options) {
         ? result.bytes
         : new Uint8Array(result.bytes);
       const preferStream = payload?.preferStream === true;
-      if (!preferStream && bytes.byteLength <= INLINE_SYNC_OBJECT_SAFE_BYTES) {
+      if (!preferStream && bytes.byteLength <= extensionProviderServiceModule.INLINE_SYNC_OBJECT_SAFE_BYTES) {
         extensionRequestMap(event.sender).delete(requestId);
         return {
           found: true,
@@ -873,10 +1099,10 @@ function registerPluginBridge(ipcMain, options) {
   ipcMain.handle(CHANNELS.syncWriteObject, async (event, payload) => runExtensionRequest(event, payload, async (signal) => {
     if (!extensionProviderService) throw new Error("Plugin sync Providers are unavailable");
     const data = coerceIpcBytes(payload?.data ?? payload?.bytes, "Sync writeObject data");
-    if (data.byteLength > INLINE_SYNC_OBJECT_SAFE_BYTES) {
+    if (data.byteLength > extensionProviderServiceModule.INLINE_SYNC_OBJECT_SAFE_BYTES) {
       throw new Error("Sync writeObject payload requires the streamed write path");
     }
-    if (data.byteLength > MAX_SYNC_OBJECT_BYTES) {
+    if (data.byteLength > extensionProviderServiceModule.MAX_SYNC_OBJECT_BYTES) {
       throw new Error("Sync writeObject payload exceeds the size limit");
     }
     return extensionProviderService.writeSyncObject({
@@ -897,7 +1123,7 @@ function registerPluginBridge(ipcMain, options) {
       throw error;
     };
     const byteLength = payload?.byteLength;
-    if (!Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > MAX_SYNC_OBJECT_BYTES) {
+    if (!Number.isSafeInteger(byteLength) || byteLength < 1 || byteLength > extensionProviderServiceModule.MAX_SYNC_OBJECT_BYTES) {
       failBegin(new TypeError("Sync writeObject byteLength is invalid"));
     }
     const providerId = payload?.providerId;
@@ -1255,6 +1481,7 @@ function registerPluginBridge(ipcMain, options) {
         ),
         onClose: async () => {
           acceptProviderOutput = false;
+          closedDuringStart = true;
           if (sessions.get(sessionId) === sessionOwner) sessions.delete(sessionId);
           if (monitors.get(sessionId)?.sessionOwner === sessionOwner) monitors.delete(sessionId);
           connectionController.abort(new DOMException("Terminal session closed", "AbortError"));
@@ -1328,30 +1555,33 @@ function registerPluginBridge(ipcMain, options) {
         },
       });
       providerOpened = true;
-      if (!closedDuringStart) {
-        sessions.set(opened.sessionId, sessionOwner);
-        monitors.set(opened.sessionId, { sessionOwner, controller: connectionController });
-        if (opened.status === "connected") {
-          // The terminal renderer treats the first delivery as the connection
-          // readiness boundary. Preserve that boundary for silent protocols
-          // whose Provider completes open before producing terminal bytes.
-          await terminalWorkerManager.pushExternalOutput(
-            opened.sessionId,
-            "",
-            pluginConnectionReadyMeta,
-            sessionOwner,
-          );
-        }
-        void monitorPluginConnection({
-          sessionId: opened.sessionId,
-          sessionOwner,
-          sessions,
-          monitors,
-          controller: connectionController,
-          terminalWorkerManager,
-          readyPublished: opened.status === "connected",
-        });
+      if (closedDuringStart || connectionController.signal.aborted) {
+        try { await extensionProviderService.control(opened.sessionId, "close", {}, { sessionOwner }); }
+        catch { extensionProviderService.closeSessionLocal(opened.sessionId, undefined, sessionOwner); }
+        return opened;
       }
+      sessions.set(opened.sessionId, sessionOwner);
+      monitors.set(opened.sessionId, { sessionOwner, controller: connectionController });
+      if (opened.status === "connected") {
+        // The terminal renderer treats the first delivery as the connection
+        // readiness boundary. Preserve that boundary for silent protocols
+        // whose Provider completes open before producing terminal bytes.
+        await terminalWorkerManager.pushExternalOutput(
+          opened.sessionId,
+          "",
+          pluginConnectionReadyMeta,
+          sessionOwner,
+        );
+      }
+      void monitorPluginConnection({
+        sessionId: opened.sessionId,
+        sessionOwner,
+        sessions,
+        monitors,
+        controller: connectionController,
+        terminalWorkerManager,
+        readyPublished: opened.status === "connected",
+      });
       return opened;
     } catch (error) {
       acceptProviderOutput = false;
@@ -1525,29 +1755,32 @@ function registerPluginBridge(ipcMain, options) {
       await handle.close();
     }
   }));
-  handle(CHANNELS.openView, async (_activeManager, payload, event) => {
-    if (!viewHost) throw new Error("Plugin views are unavailable");
-    return viewHost.open(payload, event.sender);
+  handle(CHANNELS.hostDrawnOpen, async (_activeManager, payload, event) => {
+    if (!hostDrawnViewHost) throw new Error("Host-drawn plugin views are unavailable");
+    return hostDrawnViewHost.open(payload, event.sender);
   });
-  handle(CHANNELS.closeView, async (_activeManager, payload, event) => {
-    if (!viewHost) throw new Error("Plugin views are unavailable");
-    await viewHost.close(payload?.instanceId, event.sender);
-    return null;
+  handlePassive(CHANNELS.hostDrawnPrewarm, false, async (_activeManager, payload, event) => {
+    if (!hostDrawnViewHost) return false;
+    return hostDrawnViewHost.prewarm(payload?.viewId, event.sender);
   });
-  handle(CHANNELS.setViewBounds, async (_activeManager, payload, event) => {
-    if (!viewHost) throw new Error("Plugin views are unavailable");
-    viewHost.setBounds(payload?.instanceId, payload?.bounds, event.sender);
-    return null;
+  handle(CHANNELS.hostDrawnClose, async (_activeManager, payload, event) => {
+    if (!hostDrawnViewHost) throw new Error("Host-drawn plugin views are unavailable");
+    await hostDrawnViewHost.close(payload?.instanceId, event.sender); return null;
   });
-  handle(CHANNELS.setViewVisibility, async (_activeManager, payload, event) => {
-    if (!viewHost) throw new Error("Plugin views are unavailable");
-    viewHost.setVisible(payload?.instanceId, payload?.visible, event.sender);
-    return null;
+  handle("netcatty:plugins:host-ui-resource", async (_activeManager, payload, event) => {
+    if (!hostDrawnViewHost) throw new Error("Plugin views unavailable");
+    if (!validatePluginViewResourceRequest(payload)) throw new TypeError("Invalid plugin resource request");
+    return hostDrawnViewHost.resource(payload.instanceId, payload.path, event.sender);
   });
-  handle(CHANNELS.viewMessage, async (_activeManager, payload, event) => {
-    if (!viewHost) throw new Error("Plugin views are unavailable");
-    await viewHost.postMessage(payload?.instanceId, payload?.message, event.sender);
-    return null;
+  handle(CHANNELS.hostDrawnEvent, async (_activeManager, payload, event) => {
+    if (!hostDrawnViewHost) throw new Error("Host-drawn plugin views are unavailable");
+    await hostDrawnViewHost.event(payload?.instanceId, payload?.event, event.sender); return null;
+  });
+  handlePassive(CHANNELS.viewBadges, () => [], async () => viewBadgeService?.listBadges() ?? []);
+  handlePassive(CHANNELS.aiSidebarState, () => ({ contexts: [], tools: [] }), async () => aiSidebarService?.getState() ?? { contexts: [], tools: [] });
+  handle(CHANNELS.aiSidebarInvokeTool, async (_activeManager, payload) => {
+    if (!aiSidebarService) throw new Error("Plugin AI sidebar service is unavailable");
+    return aiSidebarService.invokeTool(payload);
   });
   handlePassive(CHANNELS.getScopeCatalog, () => currentScopeCatalog(), async () => currentScopeCatalog());
   handlePassive(CHANNELS.setScopeCatalog, null, async (_activeManager, payload, event) => {
@@ -1559,9 +1792,12 @@ function registerPluginBridge(ipcMain, options) {
     publishScopeCatalog(event);
     return null;
   });
+  options.catalogService?.onDidChange?.((event) => options.broadcast?.(CHANNELS.catalogChanged, event));
   contributionService?.onDidChange?.((event) => options.broadcast?.(CHANNELS.contributionsChanged, event));
-  contributionService?.onDidPostViewMessage?.((event) => options.broadcast?.(CHANNELS.viewMessagePosted, event));
-  viewHost?.onDidClose?.((event) => options.broadcast?.(CHANNELS.viewClosed, event));
+  viewBadgeService?.onDidChange?.((badges) => options.broadcast?.(CHANNELS.viewBadgesChanged, badges));
+  aiSidebarService?.onDidChangeState?.((state) => options.broadcast?.(CHANNELS.aiSidebarStateChanged, state));
+  aiSidebarService?.onDidEmitCommand?.((command) => options.broadcast?.(CHANNELS.aiSidebarCommand, command));
+
 }
 
 module.exports = {

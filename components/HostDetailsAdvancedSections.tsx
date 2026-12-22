@@ -1,13 +1,21 @@
+import { getHostOsSelection, HOST_OS_SELECTIONS, resolveHostOs } from '../domain/host';
+import { applyGroupDefaults } from "../domain/groupConfig";
+import { isRemoteDesktopProtocol } from "../domain/remoteDesktop";
 import React from "react";
-import { AlertTriangle, ChevronDown, ChevronUp, Forward, Globe, HeartPulse, KeyRound, Palette, Plus, Router, ShieldAlert, TerminalSquare, Timer, Wifi, X, Variable } from "lucide-react";
+import { AlertTriangle, ChevronDown, Forward, Globe, HeartPulse, KeyRound, Link2, Palette, Plus, Router, ShieldAlert, TerminalSquare, Timer, Wifi, X, Variable } from "lucide-react";
 import { customThemeStore } from "../application/state/customThemeStore";
+import { useExternalEditorSettings } from "../application/state/useExternalEditorSettings";
 import { clearHostFontSizeOverride, clearHostThemeOverride } from "../domain/terminalAppearance";
-import { resolveSshAgentToggleUpdate } from "../domain/sshAuth";
+import {
+  isSystemSshAgentEnabled,
+  resolveSshAgentIdentitiesOnlyToggleUpdate,
+  resolveSshAgentSocketInputUpdate,
+  resolveSshAgentToggleUpdate,
+} from "../domain/sshAuth";
 import { MAX_FONT_SIZE, MIN_FONT_SIZE } from "../infrastructure/config/fonts";
-import { AlgorithmOverridesPanel } from "./host-details/AlgorithmOverridesPanel";
 import { Badge } from "./ui/badge";
 import { Button } from "./ui/button";
-import { HostDetailsSection, HostDetailsSettingRow, HostDetailsOverrideReset, StartupCommandFields } from "./host-details";
+import { HostDetailsSection, HostDetailsSettingRow, HostDetailsOverrideReset, SshAlgorithmOverridesCollapsible, StartupCommandFields } from "./host-details";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "./ui/collapsible";
 import { Input } from "./ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./ui/select";
@@ -22,10 +30,13 @@ import {
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type HostDetailsAdvancedSectionsProps = Record<string, any>;
 
-const ToggleRow: React.FC<{ label: string; hint?: React.ReactNode; enabled: boolean; disabled?: boolean; onToggle: () => void }> = ({ label, hint, enabled, disabled, onToggle }) => {
+const ToggleRow: React.FC<{ label: string; hint?: React.ReactNode; enabled: boolean; disabled?: boolean; onToggle: () => void; inheritance?: React.ReactNode }> = ({ label, hint, enabled, disabled, onToggle, inheritance }) => {
   return (
     <HostDetailsSettingRow label={label} hint={hint}>
-      <Switch checked={enabled} disabled={disabled} onCheckedChange={() => onToggle()} />
+      <div className="flex items-center gap-2">
+        {inheritance}
+        <Switch checked={enabled} disabled={disabled} onCheckedChange={() => onToggle()} />
+      </div>
     </HostDetailsSettingRow>
   );
 };
@@ -35,58 +46,122 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
   form,
   setForm,
   update,
+  activeProtocolTab,
+  isCurrentTabEnabled = true,
   effectiveThemeId,
+  effectiveTelnetThemeId,
+  onOpenTelnetThemeSelect,
   hasEffectiveThemeOverride,
   effectiveFontSize,
   hasEffectiveFontSizeOverride,
   sshAgentStatus,
-  sshForwardingAgentStatus,
   effectiveGroupDefaults,
   effectiveAuthMethod,
   showAlgorithmOverrides,
   setShowAlgorithmOverrides,
+  chainedHosts,
+  hostChainInherited = false,
+  canRestoreHostChain = false,
+  clearHostChain,
   setActiveSubPanel,
   proxySummaryType,
   proxySummaryLabel,
   proxySummaryTooltip,
+  displayDirectProxy = Boolean(form.directProxy),
+  proxyInherited = false,
   clearProxyConfig,
 }) => {
+  const { settings: externalEditorSettings } = useExternalEditorSettings();
   const inheritedDeviceType = effectiveGroupDefaults?.deviceType;
   const effectiveDeviceType = form.deviceType ?? inheritedDeviceType;
+  const effectiveMoshEnabled = form.moshEnabled ?? effectiveGroupDefaults?.moshEnabled;
+  const effectiveEtEnabled = form.etEnabled ?? effectiveGroupDefaults?.etEnabled;
+  const inheritedBackspaceBehavior = effectiveGroupDefaults?.backspaceBehavior;
+  const groupSettingControl = (key: "moshEnabled" | "etEnabled" | "deviceType" | "backspaceBehavior") => {
+    if (effectiveGroupDefaults?.[key] === undefined) return null;
+    return form[key] === undefined ? (
+      <Badge variant="outline" className="text-xs text-muted-foreground">
+        {t("vault.groups.details.inherited")}
+      </Badge>
+    ) : (
+      <HostDetailsOverrideReset size="sm" label={t("common.useGroup")} onClick={() => {
+        if ((key === "moshEnabled" || key === "etEnabled") && effectiveGroupDefaults[key] === true) {
+          setForm(prev => ({
+            ...prev,
+            [key]: undefined,
+            [key === "moshEnabled" ? "etEnabled" : "moshEnabled"]: false,
+          }));
+        } else {
+          update(key, undefined);
+        }
+      }} />
+    );
+  };
   const inheritedStartupCommandRunMode = effectiveGroupDefaults?.startupCommandRunMode ?? "paste";
   const effectiveStartupCommandRunMode = form.startupCommandRunMode ?? inheritedStartupCommandRunMode;
   const systemSshAgentSupported = effectiveAuthMethod === "auto" || effectiveAuthMethod === "key";
-  const systemSshAgentEnabled = effectiveAuthMethod === "auto"
-    ? form.useSshAgent !== false
-    : effectiveAuthMethod === "key" && form.useSshAgent === true;
+  const systemSshAgentEnabled = isSystemSshAgentEnabled(form, effectiveAuthMethod);
+  const [editingAgentSocket, setEditingAgentSocket] = React.useState(false);
+  // Match the connection: inherited X11 is dropped when the effective transport
+  // is Mosh, Eternal Terminal, or anything other than plain SSH.
+  const effectiveConnectionHost = effectiveGroupDefaults
+    ? applyGroupDefaults(form, effectiveGroupDefaults)
+    : form;
+  const showX11Forwarding = (!effectiveConnectionHost.protocol || effectiveConnectionHost.protocol === "ssh")
+    && !effectiveConnectionHost.moshEnabled
+    && !effectiveConnectionHost.etEnabled;
+  const effectiveX11Forwarding = !!effectiveConnectionHost.x11Forwarding;
+  const viewedProtocol: "ssh" | "rdp" | "vnc" | "telnet" =
+    activeProtocolTab
+    ?? (isRemoteDesktopProtocol(form.protocol)
+      ? form.protocol
+      : form.protocol === "telnet"
+        ? "telnet"
+        : "ssh");
+  const showTabSections = isCurrentTabEnabled !== false;
+  const isSshView = showTabSections && viewedProtocol === "ssh";
+  const isTelnetView = showTabSections && viewedProtocol === "telnet";
+  const isRemoteDesktopView = showTabSections && (viewedProtocol === "rdp" || viewedProtocol === "vnc");
+  const isCompanionTelnetTheme = isTelnetView && form.protocol !== "telnet" && Boolean(onOpenTelnetThemeSelect);
+  const displayedThemeId = isCompanionTelnetTheme && effectiveTelnetThemeId
+    ? effectiveTelnetThemeId
+    : effectiveThemeId;
 
   return (
   <>
+        {(isSshView || isTelnetView) && (
+        <>
         <HostDetailsSection
           icon={<Palette size={14} className="text-muted-foreground" />}
           title={t("hostDetails.section.appearance")}
         >
 
-          {/* SSH Theme Selection */}
+          {/* Terminal Theme Selection (SSH or Telnet) */}
           <div className="flex w-full items-center gap-1 rounded-lg bg-secondary/50 p-2 transition-colors hover:bg-secondary">
             <button
               type="button"
               className="flex min-w-0 flex-1 items-center gap-3 text-left"
-              onClick={() => setActiveSubPanel("theme-select")}
+              onClick={() => {
+                if (isCompanionTelnetTheme && onOpenTelnetThemeSelect) {
+                  onOpenTelnetThemeSelect();
+                } else {
+                  setActiveSubPanel("theme-select");
+                }
+              }}
             >
               <div
                 className="w-12 h-8 rounded-md border border-border/60 flex items-center justify-center text-[6px] font-mono overflow-hidden shrink-0"
                 style={{
                   backgroundColor:
-                    customThemeStore.getThemeById(effectiveThemeId)?.colors.background || "#100F0F",
+                    customThemeStore.getThemeById(displayedThemeId)?.colors.background || "#100F0F",
                   color:
-                    customThemeStore.getThemeById(effectiveThemeId)?.colors.foreground || "#CECDC3",
+                    customThemeStore.getThemeById(displayedThemeId)?.colors.foreground || "#CECDC3",
                 }}
               >
                 <div className="p-0.5">
                   <div
                     style={{
-                      color: customThemeStore.getThemeById(effectiveThemeId)?.colors.green,
+                      color: customThemeStore.getThemeById(displayedThemeId)?.colors.green,
                     }}
                   >
                     $
@@ -94,10 +169,10 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
                 </div>
               </div>
               <span className="text-sm flex-1 truncate">
-                {customThemeStore.getThemeById(effectiveThemeId)?.name || "Flexoki Dark"}
+                {customThemeStore.getThemeById(displayedThemeId)?.name || "Flexoki Dark"}
               </span>
             </button>
-            {hasEffectiveThemeOverride && (
+            {!isCompanionTelnetTheme && hasEffectiveThemeOverride && (
               <HostDetailsOverrideReset
                 label={t("common.useGlobal")}
                 onClick={(event) => {
@@ -176,15 +251,18 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
           </HostDetailsSettingRow>
         </HostDetailsSection>
 
+        {isSshView && (
+        <>
         <HostDetailsSection
           icon={<Wifi size={14} className="text-muted-foreground" />}
           title={t("hostDetails.section.mosh")}
         >
           <ToggleRow
             label="Mosh"
-            enabled={!!form.moshEnabled}
+            enabled={!!effectiveMoshEnabled}
+            inheritance={groupSettingControl("moshEnabled")}
             onToggle={() => {
-              const enabling = !form.moshEnabled;
+              const enabling = !effectiveMoshEnabled;
               if (enabling) {
                 setForm(prev => ({
                   ...prev,
@@ -205,9 +283,10 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
         >
           <ToggleRow
             label="EternalTerminal"
-            enabled={!!form.etEnabled}
+            enabled={!!effectiveEtEnabled}
+            inheritance={groupSettingControl("etEnabled")}
             onToggle={() => {
-              const enabling = !form.etEnabled;
+              const enabling = !effectiveEtEnabled;
               if (enabling) {
                 setForm(prev => ({
                   ...prev,
@@ -220,7 +299,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
               }
             }}
           />
-          {form.etEnabled && (
+          {effectiveEtEnabled && (
             <>
               <HostDetailsSettingRow label={t("hostDetails.et.port")} hint={t("hostDetails.et.port.desc")}>
                 <Input
@@ -249,20 +328,14 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             enabled={systemSshAgentEnabled}
             disabled={!systemSshAgentSupported}
             onToggle={() => setForm((previous: typeof form) => {
-              const enabled = effectiveAuthMethod === "auto"
-                ? previous.useSshAgent !== false
-                : effectiveAuthMethod === "key" && previous.useSshAgent === true;
-              const enabling = !enabled;
+              const enabling = !isSystemSshAgentEnabled(previous, effectiveAuthMethod);
               return {
                 ...previous,
-                // Automatic mode treats the ambient agent as an optional first
-                // choice. Keep the unset state when re-enabling that default so
-                // an unavailable agent still falls back to local keys/password.
                 ...resolveSshAgentToggleUpdate(previous, effectiveAuthMethod, enabling),
               };
             })}
           />
-          {systemSshAgentEnabled && (
+          {(systemSshAgentEnabled || (systemSshAgentSupported && editingAgentSocket)) && (
             <>
               <HostDetailsSettingRow
                 label={t("hostDetails.systemSshAgent.socket")}
@@ -272,11 +345,15 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
                   className="h-8 w-44 font-mono text-xs"
                   placeholder="$SSH_AUTH_SOCK"
                   value={form.identityAgent ?? ""}
-                  onChange={(event) => setForm((previous: typeof form) => ({
-                    ...previous,
-                    useSshAgent: true,
-                    identityAgent: event.target.value || undefined,
-                  }))}
+                  onFocus={() => setEditingAgentSocket(true)}
+                  onBlur={() => setEditingAgentSocket(false)}
+                  onChange={(event) => {
+                    const value = event.target.value;
+                    setForm((previous: typeof form) => ({
+                      ...previous,
+                      ...resolveSshAgentSocketInputUpdate(previous, effectiveAuthMethod, value),
+                    }));
+                  }}
                 />
               </HostDetailsSettingRow>
               <ToggleRow
@@ -285,8 +362,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
                 enabled={!!form.identitiesOnly}
                 onToggle={() => setForm((previous: typeof form) => ({
                   ...previous,
-                  useSshAgent: true,
-                  identitiesOnly: !previous.identitiesOnly,
+                  ...resolveSshAgentIdentitiesOnlyToggleUpdate(previous, effectiveAuthMethod),
                 }))}
               />
             </>
@@ -317,7 +393,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             enabled={!!form.agentForwarding}
             onToggle={() => update("agentForwarding", !form.agentForwarding)}
           />
-          {form.agentForwarding && sshForwardingAgentStatus && !sshForwardingAgentStatus.running && (
+          {form.agentForwarding && sshAgentStatus && !sshAgentStatus.running && (
             <div className="flex items-start gap-2 p-2 rounded-md bg-yellow-500/10 border border-yellow-500/20">
               <AlertTriangle size={14} className="text-yellow-500 mt-0.5 flex-shrink-0" />
               <div className="space-y-1">
@@ -333,7 +409,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
         </HostDetailsSection>
 
         {/* X11 Forwarding */}
-        {(!form.protocol || form.protocol === "ssh") && !form.moshEnabled && !form.etEnabled && (
+        {showX11Forwarding && (
           <HostDetailsSection
             icon={<TerminalSquare size={14} className="text-muted-foreground" />}
             title={t("hostDetails.section.x11Forwarding")}
@@ -341,36 +417,73 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             <ToggleRow
               label={t("hostDetails.x11Forwarding")}
               hint={t("hostDetails.x11Forwarding.desc")}
-              enabled={!!form.x11Forwarding}
-              onToggle={() => update("x11Forwarding", !form.x11Forwarding)}
+              enabled={effectiveX11Forwarding}
+              onToggle={() => update("x11Forwarding", !effectiveX11Forwarding)}
             />
           </HostDetailsSection>
         )}
+        </>
+        )}
 
-        {/* Network Device Mode — only for SSH hosts without Mosh / ET (serial already uses raw mode) */}
-        {(!form.protocol || form.protocol === 'ssh') && !form.moshEnabled && !form.etEnabled && (
+        {(isSshView || isTelnetView) && (
         <HostDetailsSection
           icon={<Router size={14} className="text-muted-foreground" />}
           title={t("hostDetails.section.deviceType")}
         >
-          <ToggleRow
-            label={t("hostDetails.deviceType")}
-            hint={t("hostDetails.deviceType.desc")}
-            enabled={effectiveDeviceType === 'network'}
-            onToggle={() => update("deviceType", effectiveDeviceType === 'network' ? 'general' : 'network')}
-          />
-          {effectiveDeviceType === 'network' && (
-            <div className="flex items-start gap-2 p-2 rounded-md bg-yellow-500/10 border border-yellow-500/20">
-              <AlertTriangle size={14} className="text-yellow-500 mt-0.5 flex-shrink-0" />
-              <p className="text-xs text-yellow-600 dark:text-yellow-400 break-words">
-                {t("hostDetails.deviceType.warning")}
+          {isSshView && !effectiveMoshEnabled && !effectiveEtEnabled && (<>
+            <ToggleRow
+              label={t("hostDetails.deviceType")}
+              hint={t("hostDetails.deviceType.desc")}
+              enabled={effectiveDeviceType === 'network'}
+              inheritance={groupSettingControl("deviceType")}
+              onToggle={() => update("deviceType", effectiveDeviceType === 'network' ? 'general' : 'network')}
+            />
+            {effectiveDeviceType === 'network' && (
+              <div className="flex items-start gap-2 p-2 rounded-md bg-yellow-500/10 border border-yellow-500/20">
+                <AlertTriangle size={14} className="text-yellow-500 mt-0.5 flex-shrink-0" />
+                <p className="text-xs text-yellow-600 dark:text-yellow-400 break-words">
+                  {t("hostDetails.deviceType.warning")}
+                </p>
+              </div>
+            )}
+          </>)}
+          <Collapsible>
+            <CollapsibleTrigger asChild>
+              <Button
+                variant="ghost"
+                className="group w-full justify-between h-8 px-2 hover:bg-accent/50"
+                aria-label={t("hostDetails.os.title")}
+              >
+                <span className="text-xs font-medium text-muted-foreground">{t("hostDetails.os.title")}</span>
+                <span className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                  {t(`hostDetails.os.${getHostOsSelection(form)}`)}
+                  <ChevronDown size={14} className="group-data-[state=open]:rotate-180" />
+                </span>
+              </Button>
+            </CollapsibleTrigger>
+            <CollapsibleContent className="mt-2 space-y-2">
+              <HostDetailsSettingRow label={t("hostDetails.os.selection")} hint={t("hostDetails.os.desc")}>
+                <Select value={getHostOsSelection(form)} onValueChange={(value) => update("osOverride", value)}>
+                  <SelectTrigger className="h-8 w-36 text-xs" aria-label={t("hostDetails.os.selection")}>
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {HOST_OS_SELECTIONS.map((value) => (
+                      <SelectItem key={value} value={value}>{t(`hostDetails.os.${value}`)}</SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </HostDetailsSettingRow>
+              <p className="text-xs text-muted-foreground">
+                {t("hostDetails.os.current")}: {t(`hostDetails.os.${resolveHostOs({ ...form, deviceType: effectiveDeviceType })}`)}
               </p>
-            </div>
-          )}
+            </CollapsibleContent>
+          </Collapsible>
         </HostDetailsSection>
         )}
 
         {/* SSH Algorithms */}
+        {isSshView && (
         <HostDetailsSection
           icon={<ShieldAlert size={14} className="text-muted-foreground" />}
           title={t("hostDetails.section.sshAlgorithms")}
@@ -407,43 +520,25 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
               !(form.skipEcdsaHostKey ?? effectiveGroupDefaults?.skipEcdsaHostKey),
             )}
           />
-          <Collapsible open={showAlgorithmOverrides} onOpenChange={setShowAlgorithmOverrides}>
-            <CollapsibleTrigger asChild>
-              <Button
-                variant="ghost"
-                className="w-full justify-between h-8 px-2 hover:bg-accent/50"
-              >
-                <span className="text-xs font-medium text-muted-foreground">
-                  {t("hostDetails.algorithms.advanced")}
-                  {form.algorithms && Object.keys(form.algorithms).length > 0 && (
-                    <span className="ml-1.5 text-[10px] text-yellow-600 dark:text-yellow-400">
-                      ({t("hostDetails.algorithms.customized")})
-                    </span>
-                  )}
-                </span>
-                {showAlgorithmOverrides
-                  ? <ChevronUp size={14} className="text-muted-foreground" />
-                  : <ChevronDown size={14} className="text-muted-foreground" />}
-              </Button>
-            </CollapsibleTrigger>
-            <CollapsibleContent className="mt-2">
-              <AlgorithmOverridesPanel
-                value={form.algorithms}
-                /* Use the effective legacy flag (host value falling back to
-                   the currently selected group's default) so the seed
-                   reflects what the host would actually advertise. We
-                   read from `effectiveGroupDefaults` (re-resolved on
-                   every form.group change), not the `groupDefaults` prop
-                   — otherwise switching the host into a different group
-                   without saving first would seed from the original
-                   group's flag and silently mis-populate the override. */
-                legacyEnabled={!!(form.legacyAlgorithms ?? effectiveGroupDefaults?.legacyAlgorithms)}
-                inheritedFromGroup={effectiveGroupDefaults?.algorithms}
-                onChange={(next) => update("algorithms", next)}
-              />
-            </CollapsibleContent>
-          </Collapsible>
+          <SshAlgorithmOverridesCollapsible
+            open={showAlgorithmOverrides}
+            onOpenChange={setShowAlgorithmOverrides}
+            value={form.algorithms}
+            /* Use the effective legacy flag (host value falling back to
+               the currently selected group's default) so the seed
+               reflects what the host would actually advertise. We
+               read from `effectiveGroupDefaults` (re-resolved on
+               every form.group change), not the `groupDefaults` prop
+               — otherwise switching the host into a different group
+               without saving first would seed from the original
+               group's flag and silently mis-populate the override. */
+            legacyEnabled={!!(form.legacyAlgorithms ?? effectiveGroupDefaults?.legacyAlgorithms)}
+            inheritedFromGroup={effectiveGroupDefaults?.algorithms}
+            onChange={(next) => update("algorithms", next)}
+            t={t}
+          />
         </HostDetailsSection>
+        )}
 
         {/* Terminal Behavior — input/output key mappings (backspace, etc.) */}
         <HostDetailsSection
@@ -456,23 +551,75 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             enabled={!!form.showLineTimestamps}
             onToggle={() => update("showLineTimestamps", !form.showLineTimestamps)}
           />
-          <HostDetailsSettingRow label={t("hostDetails.backspaceBehavior")}>
-            <Select
-              value={form.backspaceBehavior ?? "default"}
-              onValueChange={(v) => update("backspaceBehavior", v === "default" ? undefined : v)}
+          {isSshView && (
+            <HostDetailsSettingRow
+              label={t("hostDetails.externalEditorShellIntegration")}
+              hint={t("hostDetails.externalEditorShellIntegration.desc")}
             >
-              <SelectTrigger className="h-8 w-36 text-xs">
-                <SelectValue />
-              </SelectTrigger>
-              <SelectContent>
-                <SelectItem value="default">{t("hostDetails.backspaceBehavior.default")}</SelectItem>
-                <SelectItem value="ctrl-h">^H (0x08)</SelectItem>
-              </SelectContent>
-            </Select>
+              <Select
+                value={
+                  form.externalEditorShellIntegration === true
+                    ? "enabled"
+                    : form.externalEditorShellIntegration === false
+                      ? "disabled"
+                      : "default"
+                }
+                onValueChange={(v) =>
+                  update(
+                    "externalEditorShellIntegration",
+                    v === "enabled" ? true : v === "disabled" ? false : undefined,
+                  )
+                }
+              >
+                <SelectTrigger className="h-8 w-36 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">
+                    {`${t("hostDetails.backspaceBehavior.default")} (${externalEditorSettings.autoSetupShellIntegration ? t("common.enabled") : t("common.disabled")})`}
+                  </SelectItem>
+                  <SelectItem value="enabled">{t("common.enabled")}</SelectItem>
+                  <SelectItem value="disabled">{t("common.disabled")}</SelectItem>
+                </SelectContent>
+              </Select>
+            </HostDetailsSettingRow>
+          )}
+          {isSshView && !effectiveMoshEnabled && !effectiveEtEnabled && (
+            <>
+              <ToggleRow
+                label={t("hostDetails.sshInputCompatibility")}
+                hint={t("hostDetails.sshInputCompatibility.desc")}
+                enabled={form.sshInputCompatibility ?? true}
+                onToggle={() => update("sshInputCompatibility", !(form.sshInputCompatibility ?? true))}
+              />
+              <p className="text-xs text-muted-foreground">
+                {t("hostDetails.sshInputCompatibility.reconnect")}
+              </p>
+            </>
+          )}
+          <HostDetailsSettingRow label={t("hostDetails.backspaceBehavior")}>
+            <div className="flex items-center gap-2">
+              {form.backspaceBehavior !== undefined && groupSettingControl("backspaceBehavior")}
+              <Select
+                value={form.backspaceBehavior ?? inheritedBackspaceBehavior ?? "default"}
+                onValueChange={(v) => update("backspaceBehavior", v === "default" && inheritedBackspaceBehavior === undefined ? undefined : v)}
+              >
+                <SelectTrigger className="h-8 w-36 text-xs">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="default">{inheritedBackspaceBehavior !== undefined ? t("serial.backspace.default") : t("hostDetails.backspaceBehavior.default")}</SelectItem>
+                  <SelectItem value="ctrl-h">^H (0x08)</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
           </HostDetailsSettingRow>
+          {form.backspaceBehavior === undefined && groupSettingControl("backspaceBehavior")}
         </HostDetailsSection>
 
         {/* Per-host keepalive override */}
+        {isSshView && (
+        <>
         <HostDetailsSection
           icon={<HeartPulse size={14} className="text-muted-foreground" />}
           title={t("hostDetails.section.keepalive")}
@@ -574,14 +721,132 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             />
           </HostDetailsSettingRow>
         </HostDetailsSection>
+        </>
+        )}
+        </>
+        )}
 
+        {/* Proxy via Hosts (Jump Hosts / ProxyJump) */}
+        {(isSshView || isRemoteDesktopView) && (
+        <HostDetailsSection
+          icon={<Link2 size={14} className="text-muted-foreground" />}
+          title={t("hostDetails.jumpHosts")}
+          action={
+            chainedHosts.length > 0 ? (
+              <div className="flex items-center gap-1">
+                {hostChainInherited && (
+                  <Badge variant="outline" className="text-xs text-muted-foreground">
+                    {t("vault.groups.details.inherited")}
+                  </Badge>
+                )}
+                <Badge variant="secondary" className="text-xs">
+                  {t("hostDetails.jumpHosts.hops", { count: chainedHosts.length })}
+                </Badge>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1">
+                <Badge variant="outline" className="text-xs text-muted-foreground">
+                  {t("hostDetails.jumpHosts.direct")}
+                </Badge>
+                {canRestoreHostChain && (
+                  <HostDetailsOverrideReset size="sm" label={t("common.useGroup")} onClick={clearHostChain} />
+                )}
+              </div>
+            )
+          }
+        >
+          {chainedHosts.length > 0 && (
+            <button
+              className="w-full flex flex-col items-start gap-1 p-2 rounded-md bg-secondary/50 hover:bg-secondary transition-colors cursor-pointer"
+              onClick={() => setActiveSubPanel("chain")}
+            >
+              <div className="w-full flex items-center justify-between">
+                <div className="flex items-center gap-1 min-w-0 flex-1">
+                  <Link2
+                    size={14}
+                    className="text-muted-foreground flex-shrink-0"
+                  />
+                  <span className="text-xs text-muted-foreground">
+                    {t("hostDetails.jumpHosts.hops", { count: chainedHosts.length })}
+                    {hostChainInherited ? ` · ${t("vault.groups.details.inherited")}` : ""}
+                  </span>
+                </div>
+                {!hostChainInherited && (
+                <X
+                  size={14}
+                  className="text-muted-foreground hover:text-destructive flex-shrink-0"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    clearHostChain();
+                  }}
+                />
+                )}
+              </div>
+              <div className="w-full space-y-1 pl-5">
+                {chainedHosts.slice(0, 5).map((h, idx) => (
+                  <div key={h.id} className="flex items-center gap-1 text-sm">
+                    <span className="text-muted-foreground">{idx + 1}.</span>
+                    <span className="truncate">
+                      {h.label !== h.hostname ? `${h.hostname} (${h.label})` : h.hostname}
+                    </span>
+                  </div>
+                ))}
+                {chainedHosts.length > 5 && (
+                  <div className="text-xs text-muted-foreground">
+                    +{chainedHosts.length - 5} more...
+                  </div>
+                )}
+              </div>
+            </button>
+          )}
+          {chainedHosts.length === 0 && (
+            <Button
+              variant="ghost"
+              className="w-full h-9 justify-start gap-2 text-sm"
+              onClick={() => setActiveSubPanel("chain")}
+            >
+              <Plus size={14} />
+              {t("hostDetails.jumpHosts.configure")}
+            </Button>
+          )}
+        </HostDetailsSection>
+        )}
         {/* Proxy Configuration */}
+        {showTabSections && (
         <HostDetailsSection
           icon={<Globe size={14} className="text-muted-foreground" />}
           title={t("hostDetails.proxy")}
           className="overflow-hidden"
         >
-          {form.proxyConfig?.host || form.proxyConfig?.command || form.proxyProfileId ? (
+          {displayDirectProxy ? (
+            <div className="w-full min-w-0 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1">
+              <button
+                type="button"
+                className="min-w-0 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 p-2 rounded-md bg-secondary/50 hover:bg-secondary transition-colors cursor-pointer overflow-hidden"
+                onClick={() => setActiveSubPanel("proxy")}
+              >
+                <Badge variant="secondary" className="text-xs shrink-0">
+                  {t("hostDetails.proxy.direct")}
+                </Badge>
+                <span className="block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-sm">
+                  {t("hostDetails.proxy.directHint")}
+                  {proxyInherited ? ` · ${t("vault.groups.details.inherited")}` : ""}
+                </span>
+              </button>
+              {!proxyInherited && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="icon"
+                className="h-9 w-9 text-muted-foreground hover:text-destructive shrink-0"
+                aria-label={t("hostDetails.proxyPanel.remove")}
+                onClick={clearProxyConfig}
+              >
+                <X size={14} />
+              </Button>
+              )}
+            </div>
+          ) : form.proxyConfig?.host || form.proxyConfig?.command || form.proxyProfileId || proxyInherited ? (
             <div className="w-full min-w-0 grid grid-cols-[minmax(0,1fr)_auto] items-center gap-1">
               <button
                 type="button"
@@ -596,6 +861,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
                     <TooltipTrigger asChild>
                       <span className="block min-w-0 overflow-hidden text-ellipsis whitespace-nowrap text-sm">
                         {proxySummaryLabel}
+                        {proxyInherited ? ` · ${t("vault.groups.details.inherited")}` : ""}
                       </span>
                     </TooltipTrigger>
                     <TooltipContent side="bottom" align="start" className="max-w-xs break-all">
@@ -604,6 +870,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
                   </Tooltip>
                 </TooltipProvider>
               </button>
+              {!proxyInherited && (
               <Button
                 type="button"
                 variant="ghost"
@@ -614,6 +881,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
               >
                 <X size={14} />
               </Button>
+              )}
             </div>
           ) : (
             <Button
@@ -626,8 +894,12 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             </Button>
           )}
         </HostDetailsSection>
+        )}
 
         {/* Environment Variables */}
+        {(isSshView || isTelnetView) && (
+        <>
+        {isSshView && (
         <HostDetailsSection
           icon={<Variable size={14} className="text-muted-foreground" />}
           title={t("hostDetails.envVars")}
@@ -664,6 +936,7 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             </Button>
           )}
         </HostDetailsSection>
+        )}
 
         {/* Startup Command */}
         <HostDetailsSection
@@ -684,6 +957,8 @@ export const HostDetailsAdvancedSections: React.FC<HostDetailsAdvancedSectionsPr
             onRulesChange={(rules) => update("startupCommandRules", rules)}
           />
         </HostDetailsSection>
+        </>
+        )}
   </>
   );
 };

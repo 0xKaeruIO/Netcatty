@@ -90,3 +90,150 @@ test("compressMessagesForRequestTooLargeRetry reports no adjustment for compact 
   assert.equal(result.didAdjust, false);
   assert.deepEqual(result.messages, messages);
 });
+
+test("compressMessagesForRequestTooLargeRetry keeps attachments when preserveAttachments is set", () => {
+  const imageData = "A".repeat(300_000);
+  const fileData = Buffer.from("label,hostname\nprod,prod.example.com\n").toString("base64");
+  const messages: ModelMessage[] = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "what does this screenshot say?" },
+        { type: "file", data: imageData, mediaType: "image/png" },
+      ],
+    },
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "import these hosts" },
+        { type: "file", data: fileData, mediaType: "text/csv", filename: "hosts.csv" },
+      ],
+    },
+    {
+      role: "tool",
+      content: [{
+        type: "tool-result",
+        toolCallId: "call-1",
+        toolName: "terminal_execute",
+        output: { type: "text", value: "X".repeat(200_000) },
+      }],
+    },
+  ];
+
+  const result = compressMessagesForRequestTooLargeRetry(messages, { preserveAttachments: true });
+
+  // Text and tool output are still reduced. Images stay; other files become placeholders.
+  assert.equal(result.didAdjust, true);
+
+  const imageContent = result.messages[0].content;
+  assert.ok(Array.isArray(imageContent));
+  assert.deepEqual(imageContent[1], messages[0].content[1]);
+  assert.doesNotMatch(JSON.stringify(imageContent), /attachment omitted to keep the AI request small/);
+
+  const fileContent = result.messages[1].content;
+  assert.ok(Array.isArray(fileContent));
+  assert.deepEqual(fileContent[1], {
+    type: "text",
+    text: `[file attachment omitted to keep the AI request small: filename=hosts.csv, mediaType=text/csv, ${fileData.length} chars]`,
+  });
+
+  const toolContent = result.messages[2].content;
+  assert.ok(Array.isArray(toolContent));
+  const toolPart = toolContent[0] as { output?: { value?: string } };
+  assert.ok((toolPart.output?.value?.length ?? 0) < 5_000);
+});
+
+test("compressMessagesForRequestTooLargeRetry still placeholders text/plain files when preserveAttachments is set", () => {
+  const text = "hello from a text file";
+  const messages: ModelMessage[] = [
+    {
+      role: "user",
+      content: [
+        { type: "text", text: "read this note" },
+        { type: "file", data: text, mediaType: "text/plain", filename: "note.txt" },
+      ],
+    },
+  ];
+
+  const result = compressMessagesForRequestTooLargeRetry(messages, { preserveAttachments: true });
+  const content = result.messages[0].content;
+  assert.ok(Array.isArray(content));
+  assert.deepEqual(content[0], { type: "text", text: "read this note" });
+  assert.deepEqual(content[1], {
+    type: "text",
+    text: `[file attachment omitted to keep the AI request small: filename=note.txt, mediaType=text/plain, ${text.length} chars]`,
+  });
+});
+
+test("truncateTextWithHeadAndTail scales head and tail to use larger maxChars budgets", () => {
+  const value = `${"H".repeat(20_000)}${"M".repeat(40_000)}${"T".repeat(20_000)}`;
+  const truncated = truncateTextWithHeadAndTail(value, 50_000);
+  assert.ok(truncated.startsWith("HHH"));
+  assert.ok(truncated.endsWith("TTT"));
+  assert.ok(truncated.includes("[... output truncated for request size ...]"));
+  assert.ok(truncated.length <= 50_000);
+  assert.ok(truncated.length >= 49_000);
+});
+
+test("compressMessagesForRequestTooLargeRetry honors custom maxToolResultChars for live and replayed results", () => {
+  const mediumPayload = Array.from({ length: 800 }, (_, i) => `row-${i}-${"x".repeat(30)}`).join("\n");
+  const jsonPart = {
+    type: "tool-result" as const,
+    toolCallId: "call-1",
+    toolName: "sftp_read_file",
+    output: { type: "json" as const, value: { ok: true, content: mediumPayload } },
+  };
+  const replayedPart = {
+    type: "tool-result" as const,
+    toolCallId: "call-1",
+    toolName: "sftp_read_file",
+    output: { type: "text" as const, value: JSON.stringify({ ok: true, content: mediumPayload }) },
+  };
+  const messages: ModelMessage[] = [
+    { role: "tool", content: [jsonPart] },
+    { role: "tool", content: [replayedPart] },
+  ];
+
+  const preserved = compressMessagesForRequestTooLargeRetry(messages, {
+    preserveAttachments: true,
+    maxToolResultChars: 50_000,
+  });
+  assert.equal(preserved.didAdjust, false);
+  assert.deepEqual(preserved.messages, messages);
+});
+
+test("compressMessagesForRequestTooLargeRetry strips tool-result content images on 413 retry while preserving them on routine pass", () => {
+  const messages: ModelMessage[] = [
+    {
+      role: "tool",
+      content: [{
+        type: "tool-result",
+        toolCallId: "rd-1",
+        toolName: "remote_desktop_read_screen",
+        output: {
+          type: "content",
+          value: [
+            { type: "text", text: JSON.stringify({ ok: true, sessionId: "rdp-1" }) },
+            {
+              type: "file",
+              mediaType: "image/jpeg",
+              data: { type: "data", data: "Z".repeat(50_000) },
+              filename: "remote-screen.jpg",
+            },
+          ],
+        },
+      }],
+    } as unknown as ModelMessage,
+  ];
+
+  const routine = compressMessagesForRequestTooLargeRetry(messages, { preserveAttachments: true });
+  assert.equal(routine.didAdjust, false);
+  assert.deepEqual(routine.messages, messages);
+
+  const retry413 = compressMessagesForRequestTooLargeRetry(messages, { preserveAttachments: false });
+  assert.equal(retry413.didAdjust, true);
+  const serialized = JSON.stringify(retry413.messages);
+  assert.doesNotMatch(serialized, /ZZZZZZZZ/);
+  assert.match(serialized, /image omitted for request size/);
+  assert.match(serialized, /rdp-1/);
+});

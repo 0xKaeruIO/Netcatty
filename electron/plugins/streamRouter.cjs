@@ -54,12 +54,25 @@ function raceWithSignal(operation, signal) {
   });
 }
 
+const MAX_RETIRED_STREAM_IDS = 512;
+
+function rememberRetiredStreamId(set, streamId) {
+  set.delete(streamId);
+  set.add(streamId);
+  while (set.size > MAX_RETIRED_STREAM_IDS) {
+    const oldest = set.values().next().value;
+    set.delete(oldest);
+  }
+}
+
 class PluginStreamRouter {
   constructor(options) {
     this.send = options.send;
     this.onIncomingStream = options.onIncomingStream ?? (() => false);
     this.incoming = new Map();
     this.outgoing = new Map();
+    this.retiredIncoming = new Set();
+    this.retiredOutgoing = new Set();
     this.maxStreams = options.maxStreams ?? PLUGIN_RPC_MAX_PENDING;
     this.openTimeoutMs = options.openTimeoutMs ?? PLUGIN_RPC_DEFAULT_TIMEOUT_MS;
     this.closed = false;
@@ -88,10 +101,12 @@ class PluginStreamRouter {
         streamId: frame.streamId,
         nextSequence: 1,
         availableBytes: frame.windowBytes,
+        windowBytes: frame.windowBytes,
         updateSequence: -1,
         openController: new AbortController(),
         closed: false,
       };
+      this.retiredIncoming.delete(frame.streamId);
       this.incoming.set(frame.streamId, state);
       let accepted;
       let openTimedOut = false;
@@ -139,9 +154,10 @@ class PluginStreamRouter {
       if (outgoing.availableBytes > outgoing.maxCreditBytes) {
         throw new Error(`Plugin stream credit exceeds its negotiated window: ${frame.streamId}`);
       }
-      if (outgoing.terminalKind === "end") {
+      if (outgoing.terminalKind === "end" || outgoing.terminalKind === "cancel") {
         if (outgoing.availableBytes === outgoing.maxCreditBytes) {
           this.outgoing.delete(frame.streamId);
+          rememberRetiredStreamId(this.retiredOutgoing, frame.streamId);
         }
         return;
       }
@@ -158,10 +174,24 @@ class PluginStreamRouter {
       this.outgoing.delete(frame.streamId);
       for (const pending of outgoing.queue) pending.reject(new Error(`Plugin stream cancelled: ${frame.streamId}`));
       outgoing.queue.length = 0;
+      outgoing.queuedBytes = 0;
+      this.#notifyOutgoingClosed(outgoing, "cancel");
+      return;
+    }
+    if (frame.kind === "cancel" && this.retiredOutgoing.has(frame.streamId)) {
+      // Peer cancelled while our terminal end/cancel frame was already in flight.
+      this.retiredOutgoing.delete(frame.streamId);
       return;
     }
     const state = this.incoming.get(frame.streamId);
-    if (!state || state.closed) throw new Error(`Unknown incoming plugin stream: ${frame.streamId}`);
+    if (!state || state.closed) {
+      if (this.retiredIncoming.has(frame.streamId)) {
+        // Producer had in-flight frames when host cancelled this incoming stream.
+        if (frame.kind !== "chunk") this.retiredIncoming.delete(frame.streamId);
+        return;
+      }
+      throw new Error(`Unknown incoming plugin stream: ${frame.streamId}`);
+    }
     if (frame.sequence !== state.nextSequence) {
       throw new Error(`Out-of-order plugin stream frame: ${frame.streamId}`);
     }
@@ -214,7 +244,17 @@ class PluginStreamRouter {
       ? frame.error
       : new Error(`Plugin stream ${frame.kind}: ${frame.streamId}`);
     state.openController.abort(abortReason);
-    await state.onClose?.(closeReason);
+    try {
+      if ((frame.kind === "cancel" || frame.kind === "end") && state.availableBytes < state.windowBytes) {
+        // The producer has stopped. Return unreturned credit once so it can
+        // retire its terminal state without leaking an outgoing stream slot.
+        state.updateSequence += 1;
+        this.send({ frame: {
+          streamId: state.streamId, sequence: state.updateSequence,
+          kind: "windowUpdate", creditBytes: state.windowBytes - state.availableBytes,
+        } });
+      }
+    } finally { await state.onClose?.(closeReason); }
   }
 
   bindIncoming(streamId, handlers) {
@@ -233,7 +273,8 @@ class PluginStreamRouter {
     state.onClose = handlers.onClose;
   }
 
-  async openOutgoing(streamId, windowBytes) {
+  async openOutgoing(streamId, windowBytes, options = {}) {
+    if (options.onClose !== undefined && typeof options.onClose !== "function") throw new TypeError("Stream onClose must be a function");
     if (
       this.closed
       || this.outgoing.has(streamId)
@@ -268,7 +309,9 @@ class PluginStreamRouter {
       queuedBytes: 0,
       closed: false,
       terminalKind: null,
+      onClose: options.onClose,
     };
+    this.retiredOutgoing.delete(streamId);
     this.outgoing.set(streamId, state);
     try {
       this.send(envelope);
@@ -347,6 +390,13 @@ class PluginStreamRouter {
     for (const pending of state.queue) pending.reject(error);
     state.queue.length = 0;
     state.queuedBytes = 0;
+    this.#notifyOutgoingClosed(state, error);
+  }
+
+  #notifyOutgoingClosed(state, reason) {
+    if (state.closeNotified) return;
+    state.closeNotified = true;
+    try { state.onClose?.(reason); } catch {}
   }
 
   #finishOutgoing(state, kind) {
@@ -368,11 +418,12 @@ class PluginStreamRouter {
       state.queuedBytes = 0;
       if (
         !terminalSent
-        || kind !== "end"
         || state.availableBytes === state.maxCreditBytes
       ) {
         this.outgoing.delete(state.streamId);
+        if (terminalSent) rememberRetiredStreamId(this.retiredOutgoing, state.streamId);
       }
+      this.#notifyOutgoingClosed(state, kind);
     }
   }
 
@@ -389,6 +440,7 @@ class PluginStreamRouter {
     if (state.closed) return;
     state.closed = true;
     this.incoming.delete(state.streamId);
+    rememberRetiredStreamId(this.retiredIncoming, state.streamId);
     state.openController.abort(reason);
     state.updateSequence = Math.max(1, state.updateSequence + 1);
     let sendError;
@@ -413,6 +465,7 @@ class PluginStreamRouter {
     for (const state of this.outgoing.values()) {
       state.closed = true;
       for (const pending of state.queue) pending.reject(error);
+      this.#notifyOutgoingClosed(state, error);
     }
     this.outgoing.clear();
     for (const state of this.incoming.values()) {
@@ -424,6 +477,8 @@ class PluginStreamRouter {
       } catch {}
     }
     this.incoming.clear();
+    this.retiredIncoming.clear();
+    this.retiredOutgoing.clear();
   }
 }
 

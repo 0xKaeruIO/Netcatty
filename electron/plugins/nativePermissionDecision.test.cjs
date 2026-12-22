@@ -131,3 +131,62 @@ test("native permission dialogs visibly escape control and bidi characters", asy
   assert.equal(captured.detail.split("\n").filter((line) => line.startsWith("Permission:")).length, 1);
   assert.equal(escapePermissionText("x".repeat(MAX_VISIBLE_FIELD_LENGTH + 20)).length, MAX_VISIBLE_FIELD_LENGTH);
 });
+
+test("native prompts share human-readable permission explanations and deny unknown permission IDs", async () => {
+  assert.match(describePermissionRequest(permissionRequest({ permission: "terminal.output" }), "zh-CN"), /读取终端输出/);
+  assert.match(describePermissionRequest(permissionRequest({ permission: "terminal.output" })), /credentials or private data/);
+  let prompts = 0;
+  const provider = createNativePermissionDecisionProvider({ dialog: { showMessageBox: async () => { prompts++; return { response: 1 }; } } });
+  assert.deepEqual(await provider(permissionRequest({ permission: "unknown.permission" })), { requestId: "request-1", decision: "deny" });
+  assert.equal(prompts, 0);
+});
+
+test("native permission prompts follow the Arabic UI locale", async () => {
+  let captured;
+  const provider = createNativePermissionDecisionProvider({
+    getLocale: () => "ar",
+    dialog: {
+      async showMessageBox(options) {
+        captured = options;
+        return { response: 0 };
+      },
+    },
+  });
+  await provider(permissionRequest({ sessionId: "session-1" }));
+  assert.equal(captured.title, "طلب إذن من إضافة");
+  assert.match(captured.message, /^تطلب الإضافة Permissions الإذن filesystem\.read$/u);
+  assert.deepEqual(captured.buttons, [
+    "رفض",
+    "السماح مرة واحدة",
+    "السماح لهذه الجلسة",
+    "السماح حتى إغلاق التطبيق",
+    "السماح دائمًا",
+  ]);
+  assert.match(captured.detail, /قراءة الملفات المحلية/u);
+  assert.match(captured.detail, /\/allowed \(المجلد وما بداخله\)/u);
+  assert.equal(captured.detail.split("\n").filter((line) => line.startsWith("الإذن:")).length, 1);
+});
+
+
+test("permission parent is resolved at prompt time without forcing focus", async () => {
+  const main = { name: "main" };
+  const settings = { name: "settings", isDestroyed: () => false };
+  let active = main;
+  const parents = [];
+  const provider = createNativePermissionDecisionProvider({
+    window: main,
+    getWindow: () => active,
+    dialog: { async showMessageBox(...args) {
+      parents.push(args.length === 2 ? args[0] : null);
+      return { response: 0 };
+    } },
+  });
+  await provider(permissionRequest());
+  active = settings;
+  await provider(permissionRequest());
+  active = { isDestroyed: () => true };
+  await provider(permissionRequest());
+  active = null;
+  await provider(permissionRequest());
+  assert.deepEqual(parents, [main, settings, null, main]);
+});

@@ -1,6 +1,12 @@
 const { ipcRenderer, contextBridge, webUtils } = require("electron");
-const os = require("node:os");
-const { randomUUID } = require("node:crypto");
+const OS_RELEASE_ARG_PREFIX = "--netcatty-os-release=";
+const readOsReleaseFromArgv = () => {
+  const argv = Array.isArray(process?.argv) ? process.argv : [];
+  const arg = argv.find((entry) => typeof entry === "string" && entry.startsWith(OS_RELEASE_ARG_PREFIX));
+  return arg ? arg.slice(OS_RELEASE_ARG_PREFIX.length) : "";
+};
+const os = { release: readOsReleaseFromArgv };
+const randomUUID = () => globalThis.crypto.randomUUID();
 const { SessionTombstones } = require("./preload/sessionTombstones.cjs");
 const { createPreloadApi } = require("./preload/api.cjs");
 const {
@@ -28,6 +34,7 @@ const closedTerminalDataSessions = new SessionTombstones();
 const exitListeners = new Map();
 const globalSftpTransferListeners = new Set();
 const pluginContributionsChangedListeners = new Set();
+const pluginViewBadgesChangedListeners = new Set();
 const chainProgressListeners = new Map();
 const connectionReuseFallbackListeners = new Set();
 const zmodemListeners = new Map();
@@ -50,6 +57,9 @@ const passphraseListeners = new Set();
 const passphraseTimeoutListeners = new Set();
 const passphraseCancelledListeners = new Set();
 const passphraseAuthFailedListeners = new Set();
+const fidoPromptListeners = new Set();
+const fidoPromptTimeoutListeners = new Set();
+const fidoPromptCancelledListeners = new Set();
 const updateDownloadProgressListeners = new Set();
 const updateDownloadedListeners = new Set();
 const updateAvailableListeners = new Set();
@@ -61,6 +71,10 @@ const terminalPopupConfigState = {
   // Keep the last delivered payload so StrictMode remount (unsubscribe →
   // resubscribe) can replay config after the one-shot pending slot was drained.
   lastPayload: null,
+  listeners: new Set(),
+};
+const editorOpenTabState = {
+  pending: [],
   listeners: new Set(),
 };
 
@@ -84,6 +98,16 @@ function dispatchPluginContributionsChanged(payload) {
   }
 }
 
+function dispatchPluginViewBadgesChanged(payload) {
+  for (const cb of pluginViewBadgesChangedListeners) {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("Plugin view badges callback failed", err);
+    }
+  }
+}
+
 // ── MCP marker filter with per-session line buffering ──
 // PTY data arrives in arbitrary chunks; the marker string (__NCMCP_) can be
 // split across chunk boundaries so a simple data.includes() guard misses it.
@@ -95,62 +119,9 @@ const _mcpLineMetas = new Map(); // sessionId -> trailing fragment metadata
 const _mcpPendingMetas = new Map(); // sessionId -> metadata from filtered-empty chunks
 const _mcpFlushTimers = new Map(); // sessionId -> delayed-flush timer
 const _mcpDroppingWrappedLine = new Set(); // sessionIds with a split marker echo line in progress
+const _mcpProbePrompts = new Map(); // sessionId -> input/probe marker awaiting command start
+const _mcpAbortedProbes = new Map(); // sessionId -> bounded set of cancelled probe markers
 const MAX_MCP_BUFFERED_LINE_CHARS = 64 * 1024;
-
-// #region agent log
-let _agentLogCount = 0;
-let _agentDropLogs = 0;
-let _mcpFlushReason = "timer";
-function _agentMarkerSnippet(value) {
-  const text = String(value || "");
-  const idx = text.indexOf("__NCMCP_");
-  const printable = (s) => s.replace(/[^\x20-\x7e]/g, (ch) => (ch === "\n" ? "\\n" : ch === "\r" ? "\\r" : "?"));
-  const stripped = text.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
-  return {
-    len: text.length,
-    hasMarker: idx !== -1,
-    markerAfterAnsiStrip: stripped.includes("__NCMCP_"),
-    nl: text.split("\n").length - 1,
-    cr: text.split("\r").length - 1,
-    around: printable((idx === -1 ? text : text.slice(Math.max(0, idx - 12), idx + 28)).slice(0, 48)),
-  };
-}
-function _agentDebugLog(hypothesisId, location, message, data) {
-  if (_agentLogCount >= 48) return;
-  _agentLogCount += 1;
-  const payload = {
-    sessionId: "9f1bf2",
-    runId: "pre-fix",
-    hypothesisId,
-    location,
-    message,
-    data,
-    timestamp: Date.now(),
-  };
-  try {
-    const http = require("http");
-    const body = JSON.stringify(payload);
-    const req = http.request({
-      hostname: "127.0.0.1",
-      port: 7523,
-      path: "/ingest/d8639129-6210-48e6-8df4-66adb4e1b7d4",
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "Content-Length": Buffer.byteLength(body),
-        "X-Debug-Session-Id": "9f1bf2",
-      },
-    }, (res) => { res.resume(); });
-    req.on("error", () => {});
-    req.setTimeout(500, () => req.destroy());
-    req.write(body);
-    req.end();
-    req.unref?.();
-    return;
-  } catch {}
-  fetch("http://127.0.0.1:7523/ingest/d8639129-6210-48e6-8df4-66adb4e1b7d4", { method: "POST", headers: { "Content-Type": "application/json", "X-Debug-Session-Id": "9f1bf2" }, body: JSON.stringify(payload) }).catch(() => {});
-}
-// #endregion
 
 function clearMcpSessionState(sessionId) {
   if (!sessionId) return;
@@ -161,6 +132,33 @@ function clearMcpSessionState(sessionId) {
   _mcpLineMetas.delete(sessionId);
   _mcpPendingMetas.delete(sessionId);
   _mcpDroppingWrappedLine.delete(sessionId);
+  _mcpProbePrompts.delete(sessionId);
+  _mcpAbortedProbes.delete(sessionId);
+}
+
+function filterProbePromptFragment(sessionId, fragment) {
+  const reset = fragment.match(/(__NCMCP_(?:(?!__NCMCP_)[A-Za-z0-9_])+)_R/);
+  if (reset) {
+    const aborted = _mcpAbortedProbes.get(sessionId) || new Set();
+    aborted.add(reset[1]);
+    if (aborted.size > 32) aborted.delete(aborted.values().next().value);
+    _mcpAbortedProbes.set(sessionId, aborted);
+    if (_mcpProbePrompts.get(sessionId) === reset[1]) _mcpProbePrompts.delete(sessionId);
+    return true;
+  }
+  // I starts suppression before multiline input; Q keeps it active after
+  // the live shell probe. Both end only at the matching command start/reset.
+  const completion = fragment.match(/^\r?(__NCMCP_[A-Za-z0-9_]+)_[IQ]/);
+  if (completion && !_mcpAbortedProbes.get(sessionId)?.has(completion[1])) {
+    _mcpProbePrompts.set(sessionId, completion[1]);
+  }
+  const marker = _mcpProbePrompts.get(sessionId);
+  if (!marker) return false;
+  const line = fragment.replace(/^\r/, "");
+  if (line.startsWith(`${marker}_S`) || line.startsWith(`${marker}_E`)) {
+    _mcpProbePrompts.delete(sessionId);
+  }
+  return true;
 }
 
 // Returns true if `s` ends with a non-empty prefix of "__NCMCP_"
@@ -169,6 +167,14 @@ function _endsWithMarkerPrefix(s) {
   const p = "__NCMCP_";
   for (let i = 1; i < p.length; i++) {
     if (s.endsWith(p.slice(0, i))) return true;
+  }
+  // The shell-neutral live probe begins with this harmless builtin. Its
+  // echo can arrive before the random marker (e.g. " tru"), so retain the
+  // partial prefix just like a split marker. Ordinary text is still released
+  // by the existing bounded flush if no marker follows.
+  const probePrefix = " true __NCMCP_";
+  for (let i = 2; i < probePrefix.length; i++) {
+    if (s.endsWith(probePrefix.slice(0, i))) return true;
   }
   return false;
 }
@@ -196,17 +202,7 @@ function filterMcpChunk(sessionId, chunk, meta) {
   _mcpPendingMetas.delete(sessionId);
 
   // Fast path: nothing suspicious in the combined data
-  if (!_mcpDroppingWrappedLine.has(sessionId) && !data.includes("__NCMCP_") && !_endsWithMarkerPrefix(data)) {
-    // #region agent log
-    if (data.includes("\x1b") && (data.includes("__NC") || data.includes("NCMCP"))) {
-      const stripped = data.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "");
-      if (stripped.includes("__NCMCP_")) {
-        _agentDebugLog("F", "preload.cjs:filterMcpChunk", "marker split by ANSI on fast path", {
-          snippet: _agentMarkerSnippet(data),
-        });
-      }
-    }
-    // #endregion
+  if (!_mcpDroppingWrappedLine.has(sessionId) && !_mcpProbePrompts.has(sessionId) && !data.includes("__NCMCP_") && !_endsWithMarkerPrefix(data)) {
     const deliveryMeta = held ? stateMeta : sameChunkMeta;
     return {
       data,
@@ -234,7 +230,8 @@ function filterMcpChunk(sessionId, chunk, meta) {
       // echoes can wrap across PTY lines; wrapped fragments that don't
       // contain __NCMCP_ would otherwise leak through as garbage.
       const tail = data.slice(pos);
-      if (droppedAny || tail.includes("__NCMCP_") || _endsWithMarkerPrefix(tail)) {
+      const probePrompt = filterProbePromptFragment(sessionId, tail);
+      if (probePrompt || droppedAny || tail.includes("__NCMCP_") || _endsWithMarkerPrefix(tail)) {
         let tailMeta = !held && tail === chunk ? sameChunkMeta : stateMeta;
         if (heldIngressAlreadyAcknowledged && !hasPluginPipelineIngress(tailMeta)) {
           tailMeta = { ...(tailMeta || {}), pluginPipelineIngressBytes: 0 };
@@ -242,15 +239,6 @@ function filterMcpChunk(sessionId, chunk, meta) {
         if (tail.length <= MAX_MCP_BUFFERED_LINE_CHARS) {
           _mcpLineBufs.set(sessionId, tail);
           if (tailMeta) _mcpLineMetas.set(sessionId, tailMeta);
-          // #region agent log
-          if (tail.includes("__NCMCP_") || tail.includes("NCMCP") || tail.includes("__NC")) {
-            _agentDebugLog("E", "preload.cjs:filterMcpChunk", "buffered incomplete tail", {
-              droppedAny,
-              endsWithPrefix: _endsWithMarkerPrefix(tail),
-              snippet: _agentMarkerSnippet(tail),
-            });
-          }
-          // #endregion
         } else {
           // A malformed/wrapped marker line can otherwise grow forever while
           // high-rate output keeps postponing the delayed flush. Its visible
@@ -260,23 +248,19 @@ function filterMcpChunk(sessionId, chunk, meta) {
           _mcpLineMetas.delete(sessionId);
           _mcpDroppingWrappedLine.add(sessionId);
         }
-        if (droppedAny) _mcpDroppingWrappedLine.add(sessionId);
+        // The reserved prefix already identifies an internal line. Its
+        // remaining marker or suffix may arrive after the timed flush.
+        if (probePrompt || droppedAny || tail.includes("__NCMCP_")) {
+          _mcpDroppingWrappedLine.add(sessionId);
+        }
       } else {
         result += tail; // safe to display immediately
       }
       break;
     }
     const line = data.slice(pos, nlIdx + 1); // includes the \n
-    if (droppedAny || line.includes("__NCMCP_")) {
-      // #region agent log
-      if (_agentDropLogs < 8 && line.includes("__NCMCP_")) {
-        _agentDropLogs += 1;
-        _agentDebugLog("D", "preload.cjs:filterMcpChunk", "dropped complete marker line", {
-          droppedAnyBefore: droppedAny,
-          snippet: _agentMarkerSnippet(line),
-        });
-      }
-      // #endregion
+    const probePrompt = filterProbePromptFragment(sessionId, line);
+    if (probePrompt || droppedAny || line.includes("__NCMCP_")) {
       droppedAny = false;
       _mcpDroppingWrappedLine.delete(sessionId);
     } else {
@@ -286,13 +270,6 @@ function filterMcpChunk(sessionId, chunk, meta) {
   }
 
   const deliveryMeta = !held && result === chunk ? sameChunkMeta : stateMeta;
-  // #region agent log
-  if (result.includes("__NCMCP_") || (result.includes("\x1b") && result.replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").includes("__NCMCP_"))) {
-    _agentDebugLog("D", "preload.cjs:filterMcpChunk", "filter returned marker text", {
-      snippet: _agentMarkerSnippet(result),
-    });
-  }
-  // #endregion
   return {
     data: result,
     meta: heldIngressAlreadyAcknowledged
@@ -318,47 +295,32 @@ function consumeBufferedMcpIngress(sessionId) {
  * Deliver data to session listeners.  Used both by the normal data path
  * and by the delayed-flush timer.
  */
-const _deliverToListenersRaw = createTerminalDataDispatcher({
+const _deliverToListeners = createTerminalDataDispatcher({
   dataListeners,
   displayDataListeners,
   terminalDataBacklog,
   shouldDropSession: (sessionId) => closedTerminalDataSessions.has(sessionId),
 });
 
-function _deliverToListeners(sessionId, data, meta) {
-  // #region agent log
-  if (typeof data === "string" && (data.includes("__NCMCP_") || data.includes("NCMCP"))) {
-    _agentDebugLog("D", "preload.cjs:_deliverToListeners", "marker reached terminal listeners", {
-      snippet: _agentMarkerSnippet(data),
-    });
-  }
-  // #endregion
-  return _deliverToListenersRaw(sessionId, data, meta);
-}
-
 function flushMcpBufferedOutput(sessionId) {
     const timer = _mcpFlushTimers.get(sessionId);
     if (timer) clearTimeout(timer);
-    const reason = _mcpFlushReason;
-    _mcpFlushReason = "timer";
     const held = _mcpLineBufs.get(sessionId);
     const heldMeta = _mcpLineMetas.get(sessionId);
-    const droppingWrapped = _mcpDroppingWrappedLine.has(sessionId);
     _mcpLineBufs.delete(sessionId);
     _mcpLineMetas.delete(sessionId);
     _mcpFlushTimers.delete(sessionId);
-    // #region agent log
-    if (held && (held.includes("__NCMCP_") || held.includes("NCMCP") || held.includes("__NC"))) {
-      _agentDebugLog(reason === "drain" ? "B" : "A", "preload.cjs:flushMcpBufferedOutput", "flush released buffered tail", {
-        reason,
-        droppingWrapped,
-        delivered: !droppingWrapped,
-        snippet: _agentMarkerSnippet(held),
-      });
-    }
-    // #endregion
     if (_mcpDroppingWrappedLine.has(sessionId)) {
-      _mcpDroppingWrappedLine.delete(sessionId);
+      // Retain a bounded partial marker so a delayed Q/R suffix still updates
+      // the probe lifecycle, rather than losing its identity at the timer.
+      if (held && /^\r?__NCMCP_[A-Za-z0-9_]*$/.test(held) && held.length <= 256) {
+        _mcpLineBufs.set(sessionId, held);
+        if (heldMeta) _mcpLineMetas.set(sessionId, heldMeta);
+        return;
+      }
+      // A timed flush is not a line boundary. Keep discarding a known
+      // internal line until its newline arrives, including slow prompts
+      // between the probe completion marker and an echo-disabled wrapper.
       if (heldMeta) _mcpPendingMetas.set(sessionId, mergeTerminalDataMeta(_mcpPendingMetas.get(sessionId), heldMeta));
       return;
     }
@@ -387,13 +349,6 @@ function deliverTerminalData(sessionId, data, options = {}) {
     return;
   }
   if (options.syntheticEcho) {
-    // #region agent log
-    if (String(data).includes("__NCMCP_") || String(data).includes("NCMCP")) {
-      _agentDebugLog("C", "preload.cjs:deliverTerminalData", "synthetic echo bypassed filter", {
-        snippet: _agentMarkerSnippet(data),
-      });
-    }
-    // #endregion
     _deliverToListeners(sessionId, data, options.meta);
     return;
   }
@@ -439,9 +394,6 @@ const terminalOutputPorts = createTerminalOutputPortRegistry({
   },
   closedTerminalDataSessions,
   onDrain(sessionId, requestId) {
-    // #region agent log
-    _mcpFlushReason = "drain";
-    // #endregion
     flushMcpBufferedOutput(sessionId);
     for (const listener of terminalOutputDrainListeners.get(sessionId) || []) {
       try { listener({ sessionId, requestId }); } catch (err) { console.error("Terminal drain callback failed", err); }
@@ -480,6 +432,19 @@ ipcRenderer.on("netcatty:window:terminalPopupConfig", (_event, payload) => {
       cb(payload);
     } catch (err) {
       console.error("Terminal popup config callback failed", err);
+    }
+  });
+});
+ipcRenderer.on("netcatty:window:editorOpenTab", (_event, payload) => {
+  if (editorOpenTabState.listeners.size === 0) {
+    editorOpenTabState.pending.push(payload);
+    return;
+  }
+  editorOpenTabState.listeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("Editor window open-tab callback failed", err);
     }
   });
 });
@@ -545,11 +510,11 @@ ipcRenderer.on("netcatty:exit", (_event, payload) => {
 
 // Chain progress events (for jump host connections)
 ipcRenderer.on("netcatty:chain:progress", (_event, payload) => {
-  const { sessionId, hop, total, label, status, error } = payload;
+  const { sessionId, hop, total, label, status, error, address } = payload;
   // Notify all registered chain progress listeners
   chainProgressListeners.forEach((cb) => {
     try {
-      cb(sessionId, hop, total, label, status, error);
+      cb(sessionId, hop, total, label, status, error, address);
     } catch (err) {
       console.error("Chain progress callback failed", err);
     }
@@ -766,6 +731,37 @@ ipcRenderer.on("netcatty:passphrase-auth-failed", (_event, payload) => {
   });
 });
 
+// FIDO2 PIN / touch presence prompts
+ipcRenderer.on("netcatty:fido-prompt-request", (_event, payload) => {
+  fidoPromptListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("FIDO prompt request callback failed", err);
+    }
+  });
+});
+
+ipcRenderer.on("netcatty:fido-prompt-timeout", (_event, payload) => {
+  fidoPromptTimeoutListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("FIDO prompt timeout callback failed", err);
+    }
+  });
+});
+
+ipcRenderer.on("netcatty:fido-prompt-cancelled", (_event, payload) => {
+  fidoPromptCancelledListeners.forEach((cb) => {
+    try {
+      cb(payload);
+    } catch (err) {
+      console.error("FIDO prompt cancelled callback failed", err);
+    }
+  });
+});
+
 // Auto-update events
 ipcRenderer.on("netcatty:update:update-available", (_event, payload) => {
   updateAvailableListeners.forEach((cb) => {
@@ -834,6 +830,10 @@ ipcRenderer.on("netcatty:sftp:global-transfer", (_event, payload) => {
 
 ipcRenderer.on("netcatty:plugins:contributions-changed", (_event, payload) => {
   dispatchPluginContributionsChanged(payload);
+});
+
+ipcRenderer.on("netcatty:plugins:view-badges-changed", (_event, payload) => {
+  dispatchPluginViewBadgesChanged(payload);
 });
 
 // Port forwarding status listeners
@@ -917,6 +917,7 @@ const api = createPreloadApi({
   closedTerminalDataSessions,
   globalSftpTransferListeners,
   pluginContributionsChangedListeners,
+  pluginViewBadgesChangedListeners,
   chainProgressListeners,
   connectionReuseFallbackListeners,
   zmodemListeners,
@@ -944,6 +945,9 @@ const api = createPreloadApi({
   passphraseTimeoutListeners,
   passphraseCancelledListeners,
   passphraseAuthFailedListeners,
+  fidoPromptListeners,
+  fidoPromptTimeoutListeners,
+  fidoPromptCancelledListeners,
   updateDownloadProgressListeners,
   updateDownloadedListeners,
   updateAvailableListeners,
@@ -951,6 +955,7 @@ const api = createPreloadApi({
   updateErrorListeners,
   updateNeedsSaveListeners,
   terminalPopupConfigState,
+  editorOpenTabState,
   portForwardStatusListeners,
   portForwardRuntimeListeners,
   fileWatchSyncedListeners,
@@ -962,8 +967,8 @@ const api = createPreloadApi({
 
 // Fig autocomplete spec loading via main process
 const figSpecApi = {
-  listFigSpecs: () => ipcRenderer.invoke("netcatty:figspec:list"),
-  loadFigSpec: (commandName) => ipcRenderer.invoke("netcatty:figspec:load", commandName),
+  listFigSpecs: (hostOs) => ipcRenderer.invoke("netcatty:figspec:list", hostOs),
+  loadFigSpec: (commandName, hostOs) => ipcRenderer.invoke("netcatty:figspec:load", commandName, hostOs),
   listAutocompleteRemoteDir: (sessionId, dirPath, foldersOnly, filterPrefix, limit) => ipcRenderer.invoke("netcatty:ssh:listdir", {
     sessionId,
     path: dirPath,
@@ -1018,7 +1023,9 @@ function isTrustedRendererLocation(allowedOrigins) {
 }
 
 const allowedOrigins = getAllowedRendererOrigins();
-if (isTrustedRendererLocation(allowedOrigins)) {
+// Only the application main frame receives the privileged bridge. Embedded
+// plugin frames remain unprivileged even if they navigate to an app URL.
+if (process.isMainFrame !== false && isTrustedRendererLocation(allowedOrigins)) {
   contextBridge.exposeInMainWorld("netcatty", { ...existing, ...api, ...figSpecApi });
 } else {
   // If a window navigates to an untrusted origin, do NOT expose the bridge.

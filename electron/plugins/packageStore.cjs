@@ -1,5 +1,7 @@
 "use strict";
 
+const { LOCAL_SOURCE, assertSource } = require("./sourceIdentity.cjs");
+
 const { createHash, randomUUID } = require("node:crypto");
 const fs = require("node:fs");
 const { constants } = fs;
@@ -20,6 +22,10 @@ const {
   isPathInside,
   resolveInstalledVersionDirectory,
 } = require("./paths.cjs");
+
+const { assertBrowserOnlyPlugin } = require("../../domain/pluginRuntimePolicy.cjs");
+const { assertCatalogManifest } = require("./catalogPolicy.cjs");
+const { readContainedFile } = require("./pluginProtocol.cjs");
 
 const INSTALL_METADATA_FILE = "install.json";
 const ARCHIVE_SNAPSHOT_FILE = "package.ncpkg";
@@ -61,7 +67,8 @@ async function syncDirectoryTree(directory) {
   await syncDirectory(directory);
 }
 
-async function copyImmutableArchive(sourcePath, destinationPath, maxBytes) {
+async function copyImmutableArchive(sourcePath, destinationPath, maxBytes, options = {}) {
+  const syncDestination = options.sync !== false;
   const sourcePathStats = await lstat(sourcePath);
   if (!sourcePathStats.isFile() || sourcePathStats.isSymbolicLink()) {
     throw new Error("Plugin package source must be a regular non-symbolic file");
@@ -99,7 +106,7 @@ async function copyImmutableArchive(sourcePath, destinationPath, maxBytes) {
     ) {
       throw new Error("Plugin package source changed while it was staged");
     }
-    await destination.sync();
+    if (syncDestination) await destination.sync();
     return { bytes: position, sha256: sha256.digest("hex") };
   } finally {
     await destination?.close();
@@ -124,6 +131,7 @@ function validateInstallMetadata(value) {
     version,
     archiveSha256: value.archiveSha256,
     contentSha256: value.contentSha256,
+    source: assertSource(value.source ?? LOCAL_SOURCE),
   };
 }
 
@@ -136,6 +144,7 @@ function validateRemovalMetadata(value) {
 
 class PackageStore {
   constructor(options) {
+    this.allowAdvancedPlugins = options.allowAdvancedPlugins !== false;
     this.paths = options.paths;
     this.database = options.database;
     this.netcattyVersion = options.netcattyVersion;
@@ -144,6 +153,8 @@ class PackageStore {
     this.logger = options.logger ?? console;
     this.syncDirectory = options.syncDirectory ?? syncDirectory;
     this.verifiedArchives = new Map();
+    this.pendingArchives = new Map();
+    this.pendingPreparations = new Map();
   }
 
   async initialize() {
@@ -151,6 +162,41 @@ class PackageStore {
       .filter((value) => typeof value === "string" && value !== this.paths.database)
       .map((directory) => mkdir(directory, { recursive: true, mode: 0o700 })));
     await this.recover();
+    // Reconcile every installed manifest before lazy contributions are exposed.
+    // An application/API upgrade must not leave incompatible providers enabled.
+    for (const plugin of this.database.listPlugins()) {
+      if (!plugin.enabled) continue;
+      await this.assertCompatible(plugin).catch((error) => {
+        if (!["PLUGIN_INCOMPATIBLE", "PLUGIN_UNSUPPORTED_RUNTIME"].includes(error.code)) throw error;
+      });
+    }
+  }
+
+  async assertCompatible(plugin) {
+    const pluginCli = await loadPluginCli();
+    const result = pluginCli.checkPluginCompatibility(plugin.manifest, {
+      netcattyVersion: this.netcattyVersion,
+      apiVersion: this.apiVersion,
+      features: this.supportedFeatures,
+    });
+    let error;
+    if (!this.allowAdvancedPlugins) {
+      try { assertBrowserOnlyPlugin(plugin.manifest); } catch (cause) { error = cause; }
+    }
+    if (!error && result.compatible) return result;
+    if (!error) {
+      error = new Error(`Plugin is incompatible: ${result.errors.join("; ")}`);
+      error.code = "PLUGIN_INCOMPATIBLE";
+    }
+    const current = this.database.getActivePlugin(plugin.id);
+    if (current?.activeVersion === plugin.activeVersion) {
+      this.database.setEnabled(plugin.id, false);
+      this.database.setRuntimeState(plugin.id, "error", {
+        pluginVersion: plugin.activeVersion,
+        error: error.message,
+      });
+    }
+    throw error;
   }
 
   async install(archivePath, options = {}) {
@@ -175,6 +221,13 @@ class PackageStore {
       const validation = await pluginCli.extractPluginPackage(archiveSnapshot, extractedDirectory);
       await syncDirectoryTree(extractedDirectory);
       const manifest = validation.manifest;
+      if (options.expectedPackage) {
+        const { isDeepStrictEqual } = require("node:util");
+        if (snapshot.sha256 !== options.expectedPackage.sha256 || !isDeepStrictEqual(manifest, options.expectedPackage.manifest)) {
+          throw new Error("Plugin package changed after preview; download and review it again");
+        }
+      }
+      if (!this.allowAdvancedPlugins) assertBrowserOnlyPlugin(manifest);
       const compatibility = pluginCli.checkPluginCompatibility(manifest, {
         netcattyVersion: this.netcattyVersion,
         apiVersion: this.apiVersion,
@@ -186,8 +239,18 @@ class PackageStore {
       const pluginId = assertPluginStorageSegment(manifest.id, "ID");
       const version = assertPluginStorageSegment(manifest.version, "version");
       const targetDirectory = resolveInstalledVersionDirectory(this.paths, pluginId, version);
+      const source = this.database.assertInstallSource(pluginId, options.source ?? LOCAL_SOURCE);
       const previousPlugin = this.database.getActivePlugin(pluginId);
-      const enableAfterActivation = options.enable === true || previousPlugin?.enabled === true;
+      if (options.catalog) {
+        if (snapshot.sha256 !== options.catalog.artifact.sha256) throw new Error("Catalog package SHA-256 mismatch");
+        assertCatalogManifest(manifest, options.catalog);
+        // Detail-page permissions and engine ranges must describe these exact bytes.
+        const { isDeepStrictEqual } = require("node:util");
+        if (!isDeepStrictEqual(manifest, options.catalog.manifest)) throw new Error("Catalog manifest does not match package");
+      }
+      const enableAfterActivation = options.enable === false
+        ? false
+        : options.enable === true || previousPlugin?.enabled === true;
       let activationPrepared = false;
       const prepareActivation = async (reason) => {
         if (activationPrepared) return;
@@ -214,15 +277,16 @@ class PackageStore {
           await rm(targetDirectory, { recursive: true, force: true });
         }
         if (existingValidation) {
-          if (previousPlugin?.activeVersion !== version) await prepareActivation("switch-active-version");
+          if (previousPlugin?.activeVersion !== version || options.enable === false) await prepareActivation("switch-active-version");
           const existingPackage = path.join(targetDirectory, PACKAGE_DIRECTORY);
           this.database.installVersion({
+            source,
             pluginId,
             version,
             manifest: existingValidation.manifest,
             archiveSha256: existing.archiveSha256,
             packageRelativePath: path.relative(this.paths.packages, existingPackage),
-          }, { enable: enableAfterActivation });
+          }, { enable: enableAfterActivation, forceDisabled: options.enable === false });
           return this.database.getActivePlugin(pluginId);
         }
       }
@@ -233,6 +297,7 @@ class PackageStore {
         if (!(error && error.code === "ENOENT")) throw error;
       }
       const metadata = {
+        source,
         pluginId,
         version,
         archiveSha256: snapshot.sha256,
@@ -241,7 +306,7 @@ class PackageStore {
       await writeDurableMetadata(path.join(stagingDirectory, INSTALL_METADATA_FILE), metadata);
       await this.syncDirectory(stagingDirectory);
       await mkdir(path.dirname(targetDirectory), { recursive: true, mode: 0o700 });
-      if (previousPlugin?.activeVersion !== version) await prepareActivation("switch-active-version");
+      if (previousPlugin?.activeVersion !== version || options.enable === false) await prepareActivation("switch-active-version");
       await rename(stagingDirectory, targetDirectory);
       await this.syncDirectory(path.dirname(targetDirectory));
       const packageRelativePath = path.relative(
@@ -250,12 +315,13 @@ class PackageStore {
       );
       try {
         this.database.installVersion({
+          source,
           pluginId,
           version,
           manifest,
           archiveSha256: snapshot.sha256,
           packageRelativePath,
-        }, { enable: enableAfterActivation });
+        }, { enable: enableAfterActivation, forceDisabled: options.enable === false });
       } catch (error) {
         this.verifiedArchives.delete(this.#versionKey(pluginId, version));
         await rm(targetDirectory, { recursive: true, force: true });
@@ -266,6 +332,7 @@ class PackageStore {
         archiveSha256: snapshot.sha256,
         contentSha256: validation.contentSha256,
         manifest,
+        ...(validation.fileHashes ? { fileHashes: validation.fileHashes } : {}),
       }));
       return this.database.getActivePlugin(pluginId);
     } finally {
@@ -325,6 +392,7 @@ class PackageStore {
       }
       await rm(stagedPath, { recursive: true, force: true });
     }
+    const verifiedInRecover = new Set();
     const pluginDirectories = await readdir(this.paths.packages, { withFileTypes: true });
     for (const pluginEntry of pluginDirectories) {
       if (!pluginEntry.isDirectory()) continue;
@@ -342,6 +410,7 @@ class PackageStore {
           if (metadata.pluginId !== pluginEntry.name || metadata.version !== versionEntry.name) {
             throw new Error("Plugin install metadata does not match its directory");
           }
+          this.database.assertInstallSource(metadata.pluginId, metadata.source);
           if (committedVersion && committedVersion.archiveSha256 !== metadata.archiveSha256) {
             throw new Error("Plugin install archive hash does not match its database record");
           }
@@ -354,9 +423,11 @@ class PackageStore {
               path.join(versionDirectory, PACKAGE_DIRECTORY),
             ),
           });
+          verifiedInRecover.add(`${metadata.pluginId}\0${metadata.version}\0${metadata.archiveSha256}`);
           if (!committedVersion) {
             const packageDirectory = path.join(versionDirectory, PACKAGE_DIRECTORY);
             this.database.installVersion({
+              source: metadata.source,
               pluginId: metadata.pluginId,
               version: metadata.version,
               manifest: validation.manifest,
@@ -389,6 +460,14 @@ class PackageStore {
     }
     for (const plugin of this.database.listPlugins()) {
       if (!plugin.packageRelativePath) continue;
+      if (verifiedInRecover.has(`${plugin.id}\0${plugin.activeVersion}\0${plugin.archiveSha256}`)) {
+        try {
+          this.resolvePackageRoot(plugin);
+          continue;
+        } catch {
+          // Fall through to full preparePackageRoot to record failure state.
+        }
+      }
       try {
         await this.preparePackageRoot(plugin);
       } catch (error) {
@@ -430,57 +509,73 @@ class PackageStore {
     const key = this.#versionKey(identity.pluginId, identity.version);
     const cached = this.verifiedArchives.get(key);
     if (options.refresh !== true && cached?.archiveSha256 === identity.archiveSha256) return cached;
-
-    const pluginCli = await loadPluginCli();
-    const versionDirectory = resolveInstalledVersionDirectory(
-      this.paths,
-      identity.pluginId,
-      identity.version,
-    );
-    const metadata = validateInstallMetadata(JSON.parse(await readFile(
-      path.join(versionDirectory, INSTALL_METADATA_FILE),
-      "utf8",
-    )));
-    if (
-      metadata.pluginId !== identity.pluginId
-      || metadata.version !== identity.version
-      || metadata.archiveSha256 !== identity.archiveSha256
-    ) {
-      throw new Error("Plugin install metadata does not match its database record");
+    const inflightKey = `${key}\0${identity.archiveSha256}`;
+    if (options.refresh !== true && this.pendingArchives.has(inflightKey)) {
+      return this.pendingArchives.get(inflightKey);
     }
 
-    const verificationDirectory = path.join(this.paths.staging, `verify-${randomUUID()}`);
-    const verificationSnapshot = path.join(verificationDirectory, ARCHIVE_SNAPSHOT_FILE);
-    await mkdir(verificationDirectory, { recursive: false, mode: 0o700 });
-    try {
-      const snapshot = await copyImmutableArchive(
-        path.join(versionDirectory, ARCHIVE_SNAPSHOT_FILE),
-        verificationSnapshot,
-        pluginCli.PACKAGE_LIMITS.archiveBytes,
+    const task = (async () => {
+      const pluginCli = await loadPluginCli();
+      const versionDirectory = resolveInstalledVersionDirectory(
+        this.paths,
+        identity.pluginId,
+        identity.version,
       );
-      if (snapshot.sha256 !== identity.archiveSha256) {
-        throw new Error("Retained plugin archive hash does not match its database record");
-      }
-      const validation = await pluginCli.validatePluginPackage(verificationSnapshot);
-      if (validation.contentSha256 !== metadata.contentSha256) {
-        throw new Error("Retained plugin archive content does not match install metadata");
-      }
+      const metadata = validateInstallMetadata(JSON.parse(await readFile(
+        path.join(versionDirectory, INSTALL_METADATA_FILE),
+        "utf8",
+      )));
       if (
-        validation.manifest.id !== identity.pluginId
-        || validation.manifest.version !== identity.version
+        metadata.pluginId !== identity.pluginId
+        || metadata.version !== identity.version
+        || metadata.archiveSha256 !== identity.archiveSha256
       ) {
-        throw new Error("Retained plugin archive identity does not match its database record");
+        throw new Error("Plugin install metadata does not match its database record");
       }
-      const verified = Object.freeze({
-        archiveSha256: identity.archiveSha256,
-        contentSha256: validation.contentSha256,
-        manifest: validation.manifest,
-      });
-      this.verifiedArchives.set(key, verified);
-      return verified;
-    } finally {
-      await rm(verificationDirectory, { recursive: true, force: true });
+
+      const verificationDirectory = path.join(this.paths.staging, `verify-${randomUUID()}`);
+      const verificationSnapshot = path.join(verificationDirectory, ARCHIVE_SNAPSHOT_FILE);
+      await mkdir(verificationDirectory, { recursive: false, mode: 0o700 });
+      try {
+        const snapshot = await copyImmutableArchive(
+          path.join(versionDirectory, ARCHIVE_SNAPSHOT_FILE),
+          verificationSnapshot,
+          pluginCli.PACKAGE_LIMITS.archiveBytes,
+          { sync: false },
+        );
+        if (snapshot.sha256 !== identity.archiveSha256) {
+          throw new Error("Retained plugin archive hash does not match its database record");
+        }
+        const validation = await pluginCli.validatePluginPackage(verificationSnapshot);
+        if (validation.contentSha256 !== metadata.contentSha256) {
+          throw new Error("Retained plugin archive content does not match install metadata");
+        }
+        if (
+          validation.manifest.id !== identity.pluginId
+          || validation.manifest.version !== identity.version
+        ) {
+          throw new Error("Retained plugin archive identity does not match its database record");
+        }
+        const verified = Object.freeze({
+          archiveSha256: identity.archiveSha256,
+          contentSha256: validation.contentSha256,
+          manifest: validation.manifest,
+          ...(validation.fileHashes ? { fileHashes: validation.fileHashes } : {}),
+        });
+        this.verifiedArchives.set(key, verified);
+        return verified;
+      } finally {
+        await rm(verificationDirectory, { recursive: true, force: true });
+      }
+    })();
+
+    if (options.refresh !== true) {
+      this.pendingArchives.set(inflightKey, task);
+      task.finally(() => {
+        if (this.pendingArchives.get(inflightKey) === task) this.pendingArchives.delete(inflightKey);
+      }).catch(() => {});
     }
+    return task;
   }
 
   async verifyInstalledVersion(record, options = {}) {
@@ -513,21 +608,70 @@ class PackageStore {
   }
 
   async preparePackageRoot(plugin) {
-    try {
-      await this.verifyInstalledVersion(plugin);
-      return this.resolvePackageRoot(plugin);
-    } catch (error) {
+    const identity = this.#recordIdentity(plugin);
+    const inflightKey = `${identity.pluginId}\0${identity.version}\0${identity.archiveSha256}`;
+    if (this.pendingPreparations.has(inflightKey)) {
+      return this.pendingPreparations.get(inflightKey);
+    }
+    const task = (async () => {
+      try {
+        await this.verifyInstalledVersion(plugin);
+        return this.resolvePackageRoot(plugin);
+      } catch (error) {
+        const active = this.database.getActivePlugin(identity.pluginId);
+        if (active?.activeVersion === identity.version) {
+          this.database.setEnabled(identity.pluginId, false);
+          this.database.setRuntimeState(identity.pluginId, "error", {
+            pluginVersion: identity.version,
+            error: `Installed package integrity check failed: ${error?.message ?? String(error)}`,
+          });
+        }
+        throw error;
+      }
+    })();
+    this.pendingPreparations.set(inflightKey, task);
+    task.finally(() => {
+      if (this.pendingPreparations.get(inflightKey) === task) {
+        this.pendingPreparations.delete(inflightKey);
+      }
+    }).catch(() => {});
+    return task;
+  }
+
+  /**
+   * Reads a single contained package file and cryptographically verifies its
+   * exact SHA-256 digest against the retained archive's verified file manifest.
+   * Avoids re-hashing every file in the package directory on concurrent asset loads.
+   */
+  async readVerifiedPackageFile(plugin, segments, maxBytes = Infinity) {
+    const relativePath = segments.join("/");
+    const expected = await this.#loadVerifiedArchive(plugin);
+    if (!expected.fileHashes || !Object.hasOwn(expected.fileHashes, relativePath)) {
+      const root = await this.preparePackageRoot(plugin);
+      return readContainedFile(root, segments, maxBytes);
+    }
+    const root = this.resolvePackageRoot(plugin);
+    const file = await readContainedFile(root, segments, maxBytes);
+    const actualSha256 = createHash("sha256").update(file.body).digest("hex");
+    if (actualSha256 !== expected.fileHashes[relativePath]) {
       const identity = this.#recordIdentity(plugin);
       const active = this.database.getActivePlugin(identity.pluginId);
       if (active?.activeVersion === identity.version) {
         this.database.setEnabled(identity.pluginId, false);
         this.database.setRuntimeState(identity.pluginId, "error", {
           pluginVersion: identity.version,
-          error: `Installed package integrity check failed: ${error?.message ?? String(error)}`,
+          error: `Installed package integrity check failed: Installed plugin file does not match the retained package archive (${relativePath})`,
         });
       }
-      throw error;
+      throw new Error("Installed plugin files do not match the retained package archive");
     }
+    return file;
+  }
+
+  async clearUninstalledPrivateFiles(pluginId) {
+    assertPluginStorageSegment(pluginId, "ID");
+    if (this.database.getActivePlugin(pluginId)) throw new Error("Plugin is still installed");
+    await rm(path.join(this.paths.data, pluginId), { recursive: true, force: true });
   }
 
   async uninstall(pluginId) {

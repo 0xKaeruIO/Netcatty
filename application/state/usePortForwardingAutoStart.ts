@@ -8,10 +8,12 @@ import { GroupConfig, Host, Identity, KnownHost, PortForwardingRule, ProxyProfil
 import { resolveGroupDefaults, applyGroupDefaults } from "../../domain/groupConfig";
 import { materializeHostProxyProfile } from "../../domain/proxyProfiles";
 import { STORAGE_KEY_PORT_FORWARDING } from "../../infrastructure/config/storageKeys";
+import { isPortForwardingAutoReconnectEnabled } from "../../domain/portForwardingReconnect";
 import { localStorageAdapter } from "../../infrastructure/persistence/localStorageAdapter";
 import {
   getActiveConnection,
   isReconnectRecoveryEligible,
+  nudgePendingReconnect,
   resetReconnectAttempts,
   setReconnectCallback,
   startPortForward,
@@ -56,6 +58,7 @@ export const isAutoStartProxyReady = (
     host.proxyProfileId && !validProxyProfileIds.has(host.proxyProfileId),
   );
   const missingGroupProxyProfile = Boolean(
+    !host.directProxy &&
     !host.proxyConfig &&
     !host.proxyProfileId &&
     rawGroupDefaults.proxyProfileId &&
@@ -103,10 +106,27 @@ export const isPortForwardingAutoStartEnabled = (
   ruleId: string,
 ): boolean => rules.some((rule) => rule.id === ruleId && rule.autoStart === true);
 
+export const isPortForwardingReconnectRequested = (
+  rules: PortForwardingRule[],
+  ruleId: string,
+): boolean => rules.some((rule) => rule.id === ruleId && isPortForwardingAutoReconnectEnabled(rule));
+
 export const shouldStartPortForwardingAutoStartRule = (
   rule: PortForwardingRule,
   connection?: { status: PortForwardingRule["status"] },
 ): boolean => rule.autoStart === true && (
+  !connection || connection.status === "inactive" || connection.status === "error"
+);
+
+/**
+ * Network-recovery counterpart of `shouldStartPortForwardingAutoStartRule`:
+ * unlike launch-time auto-start, rules that only opt in via `autoReconnect`
+ * are also restarted after network restoration.
+ */
+export const shouldRestartPortForwardingReconnectRule = (
+  rule: PortForwardingRule,
+  connection?: { status: PortForwardingRule["status"] },
+): boolean => isPortForwardingAutoReconnectEnabled(rule) && (
   !connection || connection.status === "inactive" || connection.status === "error"
 );
 
@@ -118,7 +138,7 @@ export const recoverPortForwardingAutoStartAfterNetworkRestore = async (
   ) ?? [];
   const recoverableRuleIds = new Set<string>();
   for (const rule of rules) {
-    if (rule.autoStart && resetReconnectAttempts(rule.id)) {
+    if (isPortForwardingAutoReconnectEnabled(rule) && resetReconnectAttempts(rule.id)) {
       recoverableRuleIds.add(rule.id);
     }
   }
@@ -184,7 +204,7 @@ export const runPortForwardingAutoStart = async ({
   recoveryRuleIds,
 }: RunPortForwardingAutoStartOptions): Promise<void> => {
   await syncWithBackend({
-    shouldReconnect: (ruleId) => isPortForwardingAutoStartEnabled(
+    shouldReconnect: (ruleId) => isPortForwardingReconnectRequested(
       localStorageAdapter.read<PortForwardingRule[]>(STORAGE_KEY_PORT_FORWARDING) ?? [],
       ruleId,
     ),
@@ -196,9 +216,20 @@ export const runPortForwardingAutoStart = async ({
   const rules = localStorageAdapter.read<PortForwardingRule[]>(
     STORAGE_KEY_PORT_FORWARDING,
   ) ?? [];
+
+  if (recoveryRuleIds) {
+    // Nudge rules waiting on a long backoff timer so they retry immediately
+    // after the network comes back online instead of waiting up to 60s.
+    for (const rule of rules) {
+      if (!recoveryRuleIds.has(rule.id)) continue;
+      if (!isPortForwardingAutoReconnectEnabled(rule)) continue;
+      if (!isReconnectRecoveryEligible(rule.id)) continue;
+      nudgePendingReconnect(rule.id);
+    }
+    return;
+  }
+
   const autoStartRules = rules.filter((rule) =>
-    (!recoveryRuleIds || recoveryRuleIds.has(rule.id)) &&
-    (!recoveryRuleIds || isReconnectRecoveryEligible(rule.id)) &&
     shouldStartPortForwardingAutoStartRule(rule, getActiveConnection(rule.id)),
   );
 
@@ -385,7 +416,10 @@ export const usePortForwardingAutoStart = ({
       return startPortForward(rule, host, resolveEffectiveHosts(hostsRef.current), keysRef.current, identitiesRef.current, onStatusChange, true, terminalSettingsRef.current, knownHostsRef.current);
     };
 
-    setReconnectCallback(handleReconnect);
+    setReconnectCallback(handleReconnect, (ruleId) => isPortForwardingReconnectRequested(
+      localStorageAdapter.read<PortForwardingRule[]>(STORAGE_KEY_PORT_FORWARDING) ?? [],
+      ruleId,
+    ));
     return () => {
       setReconnectCallback(null);
     };
@@ -422,9 +456,9 @@ export const usePortForwardingAutoStart = ({
     runAutoStart,
   ]);
 
-  // A local outage can consume all bounded SSH retries. Only an explicit
-  // network recovery event starts a fresh retry cycle, so an unreachable
-  // server still stops retrying after the existing limit.
+  // When the OS reports network restoration, reset backoff counters and nudge
+  // any pending backoff timers so tunnels recover immediately instead of
+  // waiting out a long (up to 60s) retry interval.
   useEffect(() => {
     if (!enabled || !isVaultInitialized || typeof window === "undefined") return;
     return subscribeToPortForwardingNetworkRecovery(window, runAutoStart);

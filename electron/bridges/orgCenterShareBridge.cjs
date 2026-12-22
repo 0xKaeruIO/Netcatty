@@ -1,3 +1,4 @@
+/* global WebSocket */
 "use strict";
 
 const { addTerminalDataTap } = require("./emitTerminalSessionData.cjs");

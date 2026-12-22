@@ -246,6 +246,26 @@ test("runtime delegates injected MCP approvals to Netcatty's policy gate", async
   await run;
 });
 
+test("Codex App Server config opts into default mode questions without changing observer policy", async () => {
+  let connection;
+  const runtime = new CodexAppServerRuntime({
+    connectionFactory: options => (connection = new FakeConnection(options)),
+  });
+  const turn = runtime.runTurn({
+    requestId: "request-questions", chatSessionId: "questions", prompt: "ask",
+    permissionMode: "observer", allowNativeUserQuestions: true, env: {}, binPath: "/bin/codex",
+    injectedMcpServers: [], emitter: createEmitter(),
+  });
+  await waitFor(() => connection?.requests.some(request => request.method === "turn/start"));
+  const thread = connection.requests.find(request => request.method === "thread/start").params;
+  assert.equal(thread.config["features.default_mode_request_user_input"], true);
+  assert.equal(thread.sandbox, "read-only");
+  assert.equal(thread.approvalPolicy, "never");
+  connection.notify({ method: "turn/completed",
+    params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed", error: null } } });
+  await turn;
+});
+
 test("runtime routes native approvals and request_user_input responses", async () => {
   let connection;
   let interaction;
@@ -309,6 +329,56 @@ test("runtime routes native approvals and request_user_input responses", async (
 
   connection.notify({ method: "turn/completed", params: { threadId: "thread-1", turn: { id: "turn-1", status: "completed", error: null } } });
   await run;
+});
+
+test("runtime transforms user answers with authoritative pending chat context after sender validation", () => {
+  const responses = [];
+  const sender = {};
+  const transformedContexts = [];
+  const runtime = new CodexAppServerRuntime({
+    transformUserInputAnswers(answers, context) {
+      transformedContexts.push(context.chatSessionId);
+      return { ...answers, question: { answers: ["protected-answer"] } };
+    },
+  });
+  runtime.pendingInteractions.set("private-answer", {
+    interactionId: "private-answer",
+    kind: "user-input",
+    context: { chatSessionId: "chat-private", sender },
+    connection: { respond: (id, result) => responses.push({ id, result }) },
+    rpcId: 90,
+    params: {},
+  });
+  assert.equal(runtime.respondInteraction("private-answer", {
+    answers: { question: { answers: ["private-input"] } },
+  }, {}), false);
+  assert.equal(transformedContexts.length, 0);
+  assert.equal(runtime.respondInteraction("private-answer", {
+    answers: { question: { answers: ["private-input"] } },
+  }, sender), true);
+  assert.deepEqual(transformedContexts, ["chat-private"]);
+  assert.deepEqual(responses, [{ id: 90, result: { answers: { question: { answers: ["protected-answer"] } } } }]);
+});
+
+test("failed user answer transformation sends no raw reply and leaves interaction pending", () => {
+  const responses = [];
+  const runtime = new CodexAppServerRuntime({
+    transformUserInputAnswers() { throw new Error("Privacy settings changed"); },
+  });
+  runtime.pendingInteractions.set("private-answer", {
+    interactionId: "private-answer",
+    kind: "user-input",
+    context: { chatSessionId: "chat-private" },
+    connection: { respond: (id, result) => responses.push({ id, result }) },
+    rpcId: 91,
+    params: {},
+  });
+  assert.throws(() => runtime.respondInteraction("private-answer", {
+    answers: { question: { answers: ["private-input"] } },
+  }), /Privacy settings changed/);
+  assert.deepEqual(responses, []);
+  assert.equal(runtime.pendingInteractions.has("private-answer"), true);
+  runtime.close();
 });
 
 test("cancelInteractionTimeout re-arms the absolute approval deadline (Catty/MCP style)", async () => {
@@ -847,4 +917,134 @@ test("model and file-change normalization preserve UI contract", async () => {
   assert.equal(catalog.models[0].id, "gpt-first");
   assert.deepEqual(catalog.models[1].thinkingLevels, ["low", "high"]);
   assert.equal(catalog.models[1].defaultThinkingLevel, "high");
+});
+
+for (const startupStage of ["connection", "thread"]) {
+  test(`privacy off-to-on while Codex ${startupStage} startup is paused prevents turn/start`, async () => {
+    const { createAiPrivacyService } = require("../../../shared/aiPrivacyService.cjs");
+    const privacy = createAiPrivacyService();
+    privacy.checkSession("chat-privacy-race");
+    let notifyReady;
+    let release;
+    const ready = new Promise((resolve) => { notifyReady = resolve; });
+    const gate = new Promise((resolve) => { release = resolve; });
+    let connection;
+    const runtime = new CodexAppServerRuntime({
+      connectionFactory: (options) => {
+        connection = new FakeConnection(options);
+        if (startupStage === "connection") {
+          connection.start = async () => { notifyReady(); await gate; };
+        } else {
+          const request = connection.request.bind(connection);
+          connection.request = async (method, params) => {
+            if (method === "thread/start") { notifyReady(); await gate; }
+            return request(method, params);
+          };
+        }
+        return connection;
+      },
+    });
+    const run = runtime.runTurn({
+      requestId: "privacy-race", chatSessionId: "chat-privacy-race",
+      prompt: "raw-secret", binPath: "/bin/codex", emitter: createEmitter(),
+      assertSessionValid: () => privacy.checkSession("chat-privacy-race"),
+    });
+    const rejected = assert.rejects(run, /start a new chat/);
+    await ready;
+    privacy.configure({ enabled: true });
+    release();
+    await rejected;
+    assert.equal(connection.requests.some(({ method }) => method === "turn/start"), false);
+    assert.equal(runtime.activeByRequest.size, 0);
+    assert.equal(runtime.activeByThread.size, 0);
+    await runtime.cleanupChatSession("chat-privacy-race");
+  });
+}
+
+test("thread/resume requests excludeTurns: true and falls back when an older Codex CLI rejects it", async () => {
+  let connection;
+  const emitter = createEmitter();
+  const runtime = new CodexAppServerRuntime({
+    connectionFactory: (options) => {
+      connection = new FakeConnection(options);
+      connection.threadId = "thread-old-cli";
+      const baseRequest = connection.request.bind(connection);
+      connection.request = async (method, params, timeoutMs, reqOpts) => {
+        if (method === "thread/resume" && params.excludeTurns === true) {
+          connection.requests.push({ method, params });
+          const error = new Error("invalid params: unknown field `excludeTurns`");
+          error.code = -32602;
+          throw error;
+        }
+        return baseRequest(method, params, timeoutMs, reqOpts);
+      };
+      return connection;
+    },
+  });
+
+  const run = runtime.runTurn({
+    requestId: "req-resume-fallback",
+    chatSessionId: "chat-resume-fallback",
+    prompt: "continue",
+    permissionMode: "confirm",
+    env: {},
+    binPath: "/bin/codex",
+    injectedMcpServers: [],
+    resumeThreadId: "thread-old-cli",
+    emitter,
+  });
+
+  await waitFor(() => connection?.requests.some((request) => request.method === "turn/start"));
+  const resumeRequests = connection.requests.filter((request) => request.method === "thread/resume");
+  assert.equal(resumeRequests.length, 2);
+  assert.equal(resumeRequests[0].params.excludeTurns, true);
+  assert.equal(Object.prototype.hasOwnProperty.call(resumeRequests[1].params, "excludeTurns"), false);
+
+  connection.notify({
+    method: "turn/completed",
+    params: { threadId: "thread-old-cli", turn: { id: "turn-1", status: "completed", error: null } },
+  });
+  await run;
+  runtime.close();
+});
+
+test("thread/resume does not retry unrelated -32602 errors", async () => {
+  let connection;
+  const runtime = new CodexAppServerRuntime({
+    connectionFactory: (options) => {
+      connection = new FakeConnection(options);
+      connection.threadId = "thread-old-cli";
+      const baseRequest = connection.request.bind(connection);
+      connection.request = async (method, params, timeoutMs, reqOpts) => {
+        if (method === "thread/resume") {
+          connection.requests.push({ method, params });
+          const error = new Error("invalid params: missing threadId");
+          error.code = -32602;
+          throw error;
+        }
+        return baseRequest(method, params, timeoutMs, reqOpts);
+      };
+      return connection;
+    },
+  });
+
+  await assert.rejects(
+    runtime.runTurn({
+      requestId: "req-resume-invalid",
+      chatSessionId: "chat-resume-invalid",
+      prompt: "continue",
+      permissionMode: "confirm",
+      env: {},
+      binPath: "/bin/codex",
+      injectedMcpServers: [],
+      resumeThreadId: "thread-bad",
+      emitter: createEmitter(),
+    }),
+    /missing threadId/,
+  );
+  assert.equal(
+    connection.requests.filter((request) => request.method === "thread/resume").length,
+    1,
+  );
+  runtime.close();
 });

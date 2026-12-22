@@ -40,6 +40,8 @@ if (!process.versions.electron) {
       height: 640,
       paintWhenInitiallyHidden: true,
       webPreferences: {
+        // Windows 隐藏窗口的合成器会把帧率降到 1 Hz，离屏绘制才能测量真实重绘。
+        offscreen: process.platform === "win32" && !showWindow,
         backgroundThrottling: false,
         contextIsolation: false,
         nodeIntegration: true,
@@ -109,13 +111,42 @@ if (!process.versions.electron) {
       const originalRecolorRange = highlighter.recolorRange.bind(highlighter);
       let measuredRecolorRows = 0;
       let measuredRefreshes = 0;
-      highlighter.recolorRange = (startY, endY, refresh, force) => {
-        measuredRecolorRows += Math.abs(endY - startY) + 1;
+      highlighter.recolorRange = (...args) => {
+        const [startY, endY, refresh] = args;
+        const nextY = originalRecolorRange(...args);
+        measuredRecolorRows += nextY - Math.min(startY, endY);
         if (refresh) measuredRefreshes += 1;
-        return originalRecolorRange(startY, endY, refresh, force);
+        return nextY;
       };
       const write = data => new Promise(resolve => term.write(data, resolve));
       const waitPaint = () => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+
+      // #3271: inspect the first actual renderer frame for tail -200f and
+      // subsequent coalesced log ticks, before the deferred catch-up can run.
+      let streamingFrames = 0;
+      let uncoloredStreamingFrame = false;
+      const streamingRender = term.onRender(() => {
+        streamingFrames += 1;
+        for (let row = 0; row < term.rows; row += 1) {
+          const line = term.buffer.active.getLine(term.buffer.active.viewportY + row);
+          const column = line?.translateToString(true).indexOf("ERROR") ?? -1;
+          if (column >= 0 && line.getCell(column).getFgColor() !== 0xf87171) {
+            uncoloredStreamingFrame = true;
+          }
+        }
+      });
+      for (const lines of [200, 12, 12, 12]) {
+        const batch = Array.from({ length: lines }, () => "log ERROR").join("\\r\\n") + "\\r\\n";
+        noteTerminalOutputPressureData(term, batch);
+        await write(batch);
+        await waitPaint();
+        await new Promise(resolve => setTimeout(resolve, 120));
+      }
+      streamingRender.dispose();
+      if (uncoloredStreamingFrame) throw new Error("Streaming output rendered before keyword color");
+      if (streamingFrames < 4) throw new Error("Streaming renderer frames were not observed");
+      await highlighter.whenSettled();
+      term.reset();
 
       await write("row-1 ERROR\\r\\nrow-2 ERROR\\r\\nrow-3 ERROR\\r\\nrow-4 ERROR");
       await write("\\x1b[1;");
@@ -135,6 +166,7 @@ if (!process.versions.electron) {
           { length: moshRows },
           (_, index) => "old-" + (index + 1) + " ERROR",
         ).join("\\r\\n"));
+        await highlighter.whenSettled();
       };
       const rowFrames = Array.from(
         { length: moshRows },

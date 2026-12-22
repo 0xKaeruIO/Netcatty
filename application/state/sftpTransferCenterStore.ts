@@ -14,6 +14,7 @@ import { STORAGE_KEY_SFTP_TRANSFER_CENTER } from "../../infrastructure/config/st
 import { localStorageAdapter } from "../../infrastructure/persistence/localStorageAdapter";
 import { netcattyBridge } from "../../infrastructure/services/netcattyBridge";
 import { notify } from "../notification";
+import { getDirectoryCleanupPath } from "./sftp/directoryReplacePromotion";
 import { globalSftpTransferScheduler } from "./sftp/globalTransferScheduler";
 import {
   isTransferOrRootPauseLatched,
@@ -26,8 +27,11 @@ import {
   isTransferControlEpochCurrent,
   settleTransferControlEpochTree,
 } from "./sftp/transferControlEpoch";
-import { isTransferWalkInFlight } from "./sftp/transferWalkRegistry";
+import { isTransferWalkInFlight, waitForTransferWalkSettled } from "./sftp/transferWalkRegistry";
+import { settleCancelledTransferTree } from "./sftp/transferCancelOutcome";
 import {
+  clearTransferCancelledTree,
+  isTransferOrRootCancelled,
   markTransferCancelledTree,
   settleTransferCancelTree,
 } from "./sftp/transferCancelLatch";
@@ -39,8 +43,17 @@ import {
 } from "./sftp/globalSftpTransferControl";
 import { restoreSftpTransferHistoryCooperatively } from "./sftp/transferHistoryRestoreMigration";
 import { cancelExternalUploadRuntime } from "./sftp/externalUploadRuntime";
+import { canRetryFromCheckpoint } from "./sftp/retryFromCheckpoint";
 
 type Listener = () => void;
+type TaskSettlementObserver = {
+  expected: TransferTask;
+  initialInactiveRow?: TransferTask;
+  settled?: TransferTask;
+  conflicted?: boolean;
+  ignoredCompletion?: TransferTask;
+  onIdentityConflict?: () => void;
+};
 
 // Ordinary bounded history restores synchronously so existing callers receive
 // it immediately. Legacy directory snapshots can contain tens of thousands of
@@ -84,6 +97,12 @@ export type DedicatedTransferResumeHandler = (task: TransferTask) => Promise<{
   resetCheckpoint?: boolean;
 }>;
 
+interface RetainedCancellationTask {
+  task: TransferTask;
+  read(): TransferTask | undefined;
+  dispose(): void;
+}
+
 export interface SftpTransferCenterStore {
   subscribe(listener: Listener): () => void;
   /**
@@ -92,10 +111,16 @@ export interface SftpTransferCenterStore {
    */
   subscribeProgress(listener: Listener): () => void;
   getSnapshot(): SftpTransferCenterSnapshot;
+  /** Stable task hierarchy between lifecycle changes; live rows read getTask. */
+  getLifecycleSnapshot(): SftpTransferCenterSnapshot;
   /** Stable identity when badge counts are unchanged (avoids TopTabs thrash). */
   getBadgeSnapshot(): { count: number; hasAttention: boolean };
   /** Single task row — same object identity until that row is patched. */
   getTask(taskId: string): TransferTask | undefined;
+  /** Observe exact task settlement before completed child rows are compacted. */
+  observeTaskSettlement(task: TransferTask, ignoredCompletion?: TransferTask, onIdentityConflict?: () => void): { read(): TransferTask | undefined; hasIdentityConflict(): boolean; dispose(): void };
+  /** Publish an explicit dispatch identity without flushing large child-history batches. */
+  admitTaskRun(task: TransferTask, pausedAtResume?: TransferTask, completedAtRestart?: TransferTask): "ready" | "paused" | "completed" | "cancelled" | "conflict";
   getOwnerTasks(ownerId: string): TransferTask[];
   publishOwner(ownerId: string, tasks: readonly TransferTask[]): void;
   registerOwner(ownerId: string, controls: SftpTransferOwnerControls): () => void;
@@ -104,9 +129,14 @@ export interface SftpTransferCenterStore {
   /** Insert or merge tasks by id (used by dedicated directory resume for children). */
   upsertTasks(incoming: readonly TransferTask[]): void;
   canControl(taskId: string): boolean;
+  subscribeResume(listener: Listener): () => void;
+  isResuming(taskId: string): boolean;
   pause(taskId: string): Promise<void>;
   resume(taskId: string): Promise<void>;
+  /** Wait for backend cancellation requests; live walks settle separately. */
   cancel(taskId: string): Promise<void>;
+  /** Publish one cancellation outcome after the old execution has settled. */
+  settleCancellation(taskId: string, taskIds: ReadonlySet<string>, failedIds: ReadonlySet<string>, retainedTasks: readonly RetainedCancellationTask[], onSettled: () => Promise<void>): Promise<void>;
   retry(taskId: string): Promise<void>;
   prioritize(taskId: string): Promise<void>;
   dismiss(taskId: string): void;
@@ -114,15 +144,21 @@ export interface SftpTransferCenterStore {
   markReconnectRequired(taskId: string, error?: string): void;
   reportResumePreparationFailure(taskId: string, error: string): void;
   ingestBackgroundEvent(event: {
-    type: "queued" | "started" | "progress" | "pausing" | "paused" | "resumed" | "cancelled" | "completed" | "failed";
+    type: "queued" | "started" | "progress" | "pausing" | "paused" | "resumed" | "cancelled" | "completed" | "failed" | "dismissed";
     transferId: string;
     direction?: TransferTask["direction"];
     fileName?: string;
     sourcePath?: string;
     targetPath?: string;
+    packedTargetPaths?: string[];
+    sourceConnectionId?: string;
+    sourceHostLabel?: string;
+    origin?: TransferTask["origin"];
+    retryable?: boolean;
     startedAt?: number;
     endedAt?: number;
     error?: string;
+    warning?: string;
     transferred?: number;
     totalBytes?: number;
     speed?: number;
@@ -187,6 +223,21 @@ function buildBadgeSnapshot(tasks: readonly TransferTask[]): { count: number; ha
   };
 }
 
+/** Fields used by grouping, ordering and batch-action eligibility. */
+function hasTransferListMetadataChange(before: TransferTask | undefined, after: TransferTask | undefined): boolean {
+  if (!before || !after) return before !== after;
+  return before.status !== after.status
+    || before.parentTaskId !== after.parentTaskId
+    || before.background !== after.background
+    || before.startTime !== after.startTime
+    || before.priority !== after.priority
+    || before.ownerId !== after.ownerId
+    || before.resumable !== after.resumable
+    || before.reconnectRequired !== after.reconnectRequired
+    || Boolean(before.conflict) !== Boolean(after.conflict)
+    || (before.status === "failed" && ((before.checkpointBytes ?? 0) > 0) !== ((after.checkpointBytes ?? 0) > 0));
+}
+
 const TERMINAL_OWNER_STATUSES = new Set<TransferTask["status"]>([
   "completed",
   "cancelled",
@@ -245,6 +296,12 @@ export function mergeOwnerPublishedTask(
     updatedAt: incoming.updatedAt ?? Date.now(),
   };
 
+  // A panel snapshot may predate cleanup metadata returned by the invoke or
+  // completed IPC. Keep it through this attempt, but not a restart or failure.
+  if (!incomingReset && incoming.status !== "failed" && incoming.status !== "cancelled") {
+    merged.warning = incoming.warning ?? existing.warning;
+  }
+
   if (incomingReset || incomingTerminal) {
     return merged;
   }
@@ -302,7 +359,22 @@ export function mergeOwnerPublishedTask(
     // Only a strictly newer lifecycle epoch may re-open transferring (resume).
     const incomingPaused = incoming.status === "paused" || incoming.status === "pausing";
     const existingPaused = existing.status === "paused" || existing.status === "pausing";
-    if (incomingPaused && incomingLifecycleEpoch >= existingLifecycleEpoch) {
+    // The panel can publish a snapshot from before the child acknowledgements
+    // arrived. Only a newer control decision may clear the folder's failure.
+    const rejectedFolderPause = existing.isDirectory && !existing.parentTaskId
+      && existing.status === "pausing" && !!existing.pauseUnavailableReason
+      && incomingLifecycleEpoch <= existingLifecycleEpoch
+      && isTransferPauseLatched(existing.id);
+    const rejectedChildPause = parentStatus === "pausing"
+      && !!existing.parentTaskId && existing.status === "transferring" && !!existing.pauseUnavailableReason;
+    if (rejectedFolderPause) {
+      merged.status = "pausing";
+      merged.speed = 0;
+      merged.pauseUnavailableReason = existing.pauseUnavailableReason;
+    } else if (rejectedChildPause && incomingLifecycleEpoch <= existingLifecycleEpoch) {
+      merged.status = "transferring";
+      merged.pauseUnavailableReason = existing.pauseUnavailableReason;
+    } else if (incomingPaused && incomingLifecycleEpoch >= existingLifecycleEpoch) {
       merged.status = incoming.status;
       merged.speed = 0;
       // Pin the visible bar while paused/latched. Soft-drain must not keep
@@ -322,9 +394,13 @@ export function mergeOwnerPublishedTask(
     } else if (
       existingPaused
       && (incoming.status === "transferring" || incoming.status === "pending" || incoming.status === "queued")
-      // Only a strictly older epoch is a stale snapshot. Equal/missing epochs must
-      // allow intentional Resume (publishOwner after unlatch) to re-open the row.
-      && incomingLifecycleEpoch < existingLifecycleEpoch
+      // A strictly older epoch is a stale snapshot. Equal epochs are how Resume
+      // republishes after the latch drops. While the pause latch is still held,
+      // that republish is a pre-pause panel snapshot and must not reopen the row.
+      && (
+        incomingLifecycleEpoch < existingLifecycleEpoch
+        || isTransferOrRootPauseLatched(existing.parentTaskId ?? existing.id, existing.id)
+      )
     ) {
       // Soft-drain / late progress publish must not un-pause without resume epoch.
       merged.status = existing.status;
@@ -337,6 +413,7 @@ export function mergeOwnerPublishedTask(
     const parentHoldsPause = parentStatus === "paused" || parentStatus === "pausing";
     if (
       parentHoldsPause
+      && !rejectedChildPause
       && !["completed", "cancelled", "failed"].includes(merged.status)
       && (merged.status === "transferring" || merged.status === "pending" || merged.status === "queued")
     ) {
@@ -381,9 +458,15 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
     typeof persistedRaw === "string"
     && persistedRaw.length >= ASYNC_TRANSFER_HISTORY_RESTORE_THRESHOLD_BYTES
   );
+  // Track unfinished packed downloads that were only marked cancelled on
+  // hydration in case the app restarted. If a live global event arrives in the
+  // same process (new/reloaded non-owner window), that row can revive cleanly.
+  const restoredUnfinishedPackedIds = new Set<string>();
   const restored = shouldRestoreCooperatively
     ? { tasks: [] }
-    : deserializeSftpTransferCenter(persistedRaw);
+    : deserializeSftpTransferCenter(persistedRaw, {
+        onRestoredPackedTask: (id) => { restoredUnfinishedPackedIds.add(id); },
+      });
   let tasks = pruneSftpTransferHistory(restored.tasks);
   let restoreMigrationPending = shouldRestoreCooperatively;
   let replayingRestoreEvents = false;
@@ -394,10 +477,43 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
     event: BackgroundTransferEvent;
   }>>();
   let snapshot = tasks.length > 0 ? buildSnapshot(tasks) : EMPTY_SNAPSHOT;
+  let lifecycleSnapshot = snapshot;
   let badgeSnapshot = buildBadgeSnapshot(tasks);
   let snapshotDirty = false;
   const listeners = new Set<Listener>();
   const progressListeners = new Set<Listener>();
+  const settlementObservers = new Map<string, Set<TaskSettlementObserver>>();
+  const matchesObservedTask = (expected: TransferTask, candidate: TransferTask) => (
+    expected.id === candidate.id
+    && expected.sourcePath === candidate.sourcePath
+    && expected.targetPath === candidate.targetPath
+    && expected.parentTaskId === candidate.parentTaskId
+    && expected.directoryEntryIndex === candidate.directoryEntryIndex
+    && expected.directoryEntryIdentity === candidate.directoryEntryIdentity
+  );
+  const captureObservedTask = (task: TransferTask) => {
+    for (const observer of settlementObservers.get(task.id) ?? []) {
+      if (observer.conflicted || task === observer.ignoredCompletion) continue;
+      const matchesExpected = matchesObservedTask(observer.expected, task);
+      // A retry may plan a new source identity while its initial stale row is
+      // still paused. Only the unchanged initial attempt is exempt: activating
+      // it or replacing its owner/epoch must not let the stale plan reclaim it.
+      if (!matchesExpected && observer.initialInactiveRow
+        && matchesObservedTask(observer.initialInactiveRow, task)
+        && observer.initialInactiveRow.status === task.status
+        && observer.initialInactiveRow.lifecycleEpoch === task.lifecycleEpoch
+        && observer.initialInactiveRow.ownerId === task.ownerId) continue;
+      observer.initialInactiveRow = undefined;
+      if (!matchesExpected) {
+        observer.conflicted = true;
+        observer.onIdentityConflict?.();
+      } else if (observer.settled?.status !== "completed") {
+        // Failed/cancelled evidence belongs to the latest observed attempt. A
+        // resumed owner can supersede it; exact successful completion stays final.
+        observer.settled = TERMINAL_OWNER_STATUSES.has(task.status) ? task : undefined;
+      }
+    }
+  };
   const refreshBadgeSnapshot = () => {
     const next = buildBadgeSnapshot(tasks);
     if (
@@ -417,6 +533,15 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
   let persistenceDirty = false;
   let persistenceTimer: ReturnType<typeof setTimeout> | null = null;
   const resumeInvocations = new Map<string, Promise<void>>();
+  const cancelInvocations = new Map<string, Promise<void>>();
+  const cancelSettlements = new Map<string, Promise<void>>();
+  // Ephemeral control intent: never serialize this or change bridge lifecycle epochs.
+  const resumeRequests = new Map<string, symbol>();
+  const resumeListeners = new Set<Listener>();
+  const notifyResume = () => resumeListeners.forEach((listener) => listener());
+  const clearResumeRequest = (taskId: string) => {
+    if (resumeRequests.delete(taskId)) notifyResume();
+  };
   const resumePreparationFailures = new Map<string, string>();
   let dedicatedResumeHandler: DedicatedTransferResumeHandler | null = null;
   const dedicatedResumeWaiters = new Set<{
@@ -609,6 +734,9 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
     // live renderer walk keeps its controls until TransferRuntime.runWalk
     // settles; everything else can release its whole tree here.
     settleFinishedTransferControlState(tasks, tasks);
+    if (settlementObservers.size > 0) {
+      for (const task of tasks) captureObservedTask(task);
+    }
     const beforePrune = tasks;
     tasks = pruneSftpTransferHistory(tasks);
     const retainedIds = new Set(tasks.map((task) => task.id));
@@ -625,6 +753,7 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
     }
     snapshotDirty = false;
     snapshot = buildSnapshot(tasks);
+    lifecycleSnapshot = snapshot;
     refreshBadgeSnapshot();
     persist(shouldPersistImmediately);
     notifyDedicatedResumeWaiters();
@@ -637,19 +766,24 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
   };
 
   /** Progress-only: mutate tasks, defer snapshot rebuild, wake progress UI only. */
-  const emitProgress = (persistImmediately = false) => {
+  const emitProgress = (persistImmediately = false, lifecycleChanged = false) => {
     if (deferRestoreReplayEmits) {
       snapshotDirty = true;
       persistenceDirty = persistenceDirty || persistImmediately;
       return;
     }
     snapshotDirty = true;
+    // Admission/late progress may change a row's lifecycle without the costly
+    // prune/persist path. Keep the list hierarchy current, coalescing its UI
+    // notification with progress instead of waking owner lifecycle listeners.
+    if (lifecycleChanged) lifecycleSnapshot = buildSnapshot(tasks);
     // Never JSON.stringify/localStorage on the pure-progress path. Sync storage
     // on large directory histories freezes CSS spinners every few seconds.
     // Pause / complete / fingerprint / lifecycle still force persist below.
     if (persistImmediately) {
       snapshotDirty = false;
       snapshot = buildSnapshot(tasks);
+      lifecycleSnapshot = snapshot;
       refreshBadgeSnapshot();
       persist(true);
       notifyDedicatedResumeWaiters();
@@ -749,81 +883,83 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       // transfer UIs, whether or not the terminal tab still exists.
       await cancelExternalUploadRuntime(taskId);
     }
+    // Compressed soft-control is process-global: do not gate on a live panel owner.
+    const liveCompressedJob = task?.controlKind === "compressed-upload"
+      && task.reconnectRequired !== true
+      && task.status !== "interrupted";
     // Intentional resume/retry must clear a pre-start cancel latch left by an
     // earlier cancel that never hit startTransferNow (same transferId).
-    if (action === "resume" || action === "retry") {
+    if ((action === "resume" && !liveCompressedJob) || action === "retry") {
       try {
         await netcattyBridge.get()?.clearPendingTransferCancel?.(taskId);
       } catch {
         // best-effort
       }
     }
-    // Compressed soft-control is process-global: do not gate on a live panel owner.
-    const liveCompressedJob = task?.controlKind === "compressed-upload"
-      && task.reconnectRequired !== true
-      && task.status !== "interrupted"
-      && task.status !== "attention";
     if (liveCompressedJob && (action === "pause" || action === "resume" || action === "cancel")) {
       const bridge = netcattyBridge.get();
-      if (action === "pause") {
-        // Control epoch supersedes races; bridge lifecycleEpoch is stamped on success.
-        const pauseControlEpoch = bumpTransferControlEpoch(taskId);
-        tasks = tasks.map((candidate) => candidate.id === taskId ? {
-          ...candidate,
-          status: "pausing" as const,
-          pauseUnavailableReason: undefined,
-          speed: 0,
-        } : candidate);
-        emit();
-        const result = await (bridge?.pauseCompressedUpload?.(taskId)
-          ?? { success: false, deferred: false, reason: "Pause unavailable" });
-        const latest = tasks.find((candidate) => candidate.id === taskId);
-        if (!latest || latest.status === "cancelled") return;
-        // Drop stale paint if a newer control resume already superseded this pause.
-        if (!isTransferControlEpochCurrent(taskId, pauseControlEpoch)
-          && (latest.status === "transferring" || latest.status === "paused")) {
-          return;
+      if (action !== "cancel") {
+        if (TERMINAL_OWNER_STATUSES.has(task.status)) return;
+        const pausing = action === "pause";
+        const controlEpoch = bumpTransferControlEpoch(taskId);
+        if (pausing) {
+          tasks = tasks.map((candidate) => candidate.id === taskId ? {
+            ...candidate,
+            status: "pausing" as const,
+            pauseUnavailableReason: undefined,
+            speed: 0,
+          } : candidate);
+          emit();
         }
-        const bridgeEpoch = Number.isFinite(result.lifecycleEpoch)
-          ? (result.lifecycleEpoch as number)
-          : undefined;
-        tasks = tasks.map((candidate) => candidate.id === taskId ? {
-          ...candidate,
-          status: result.success
-            ? (result.deferred ? "pausing" as const : "paused" as const)
-            : "transferring" as const,
-          pauseUnavailableReason: result.success ? undefined : result.reason,
-          speed: result.success ? 0 : candidate.speed,
-          ...(bridgeEpoch !== undefined ? { lifecycleEpoch: bridgeEpoch } : null),
-        } : candidate);
-        emit();
-        if (!result.success && result.reason) notify.warning(result.reason, "SFTP");
-        return;
-      }
-      if (action === "resume") {
-        bumpTransferControlEpoch(taskId);
-        const result = await (bridge?.resumeCompressedUpload?.(taskId)
-          ?? { success: false, reason: "Resume unavailable" });
+
+        let result: {
+          success: boolean;
+          deferred?: boolean;
+          lifecycleEpoch?: number;
+          reason?: string;
+          superseded?: boolean;
+        };
+        const unavailable = pausing ? "Pause unavailable" : "Resume unavailable";
+        try {
+          const control = pausing ? bridge?.pauseCompressedUpload : bridge?.resumeCompressedUpload;
+          result = await control?.(taskId) ?? { success: false, reason: unavailable };
+        } catch (error) {
+          result = { success: false, reason: error instanceof Error ? error.message : unavailable };
+        }
+
+        // A newer local control or another window may have taken over during IPC.
         const latest = tasks.find((candidate) => candidate.id === taskId);
-        if (!latest || latest.status === "cancelled") return;
-        const bridgeEpoch = Number.isFinite(result.lifecycleEpoch)
-          ? (result.lifecycleEpoch as number)
-          : undefined;
-        tasks = tasks.map((candidate) => candidate.id === taskId ? {
-          ...candidate,
-          status: result.success ? "transferring" as const : candidate.status,
-          error: result.success ? undefined : (result.reason ?? candidate.error),
-          pauseUnavailableReason: result.success ? undefined : candidate.pauseUnavailableReason,
-          speed: 0,
-          // Bridge epoch or clear so fanout progress is not stale-dropped.
-          lifecycleEpoch: result.success ? bridgeEpoch : candidate.lifecycleEpoch,
-        } : candidate);
+        if (result.superseded || !latest || TERMINAL_OWNER_STATUSES.has(latest.status)
+          || !isTransferControlEpochCurrent(taskId, controlEpoch)) return;
+        const epoch = Number.isFinite(result.lifecycleEpoch) ? result.lifecycleEpoch : undefined;
+        if (epoch !== undefined && latest.lifecycleEpoch !== undefined && epoch < latest.lifecycleEpoch) return;
+
+        const updates: Partial<TransferTask> = pausing ? {
+          status: result.success ? (result.deferred ? "pausing" : "paused") : "transferring",
+          pauseUnavailableReason: result.success ? undefined : result.reason,
+          lifecycleEpoch: epoch ?? latest.lifecycleEpoch,
+        } : {
+          status: result.success ? "transferring" : latest.status,
+          error: result.success ? undefined : (result.reason ?? latest.error),
+          pauseUnavailableReason: result.success ? undefined : latest.pauseUnavailableReason,
+          lifecycleEpoch: epoch ?? latest.lifecycleEpoch,
+        };
+        tasks = tasks.map((candidate) => candidate === latest ? { ...candidate, ...updates, speed: 0 } : candidate);
         emit();
         if (!result.success && result.reason) notify.warning(result.reason, "SFTP");
         return;
       }
-      const result = await (bridge?.cancelCompressedUpload?.(taskId)
-        ?? { success: false });
+      const result = await Promise.resolve(bridge?.cancelCompressedUpload?.(taskId)
+        ?? { success: false }).catch(() => ({ success: false }));
+      // The upload may finish while this cancel is still awaiting IPC: its
+      // completion event has already repainted the row terminal. The new
+      // inactive-compression response still reports success, so recheck the
+      // latest row before applying the cancellation result — otherwise Cancel
+      // all misreports a successfully completed upload as cancelled.
+      const latestAfterCancelIpc = tasks.find((candidate) => candidate.id === taskId);
+      if (latestAfterCancelIpc && ["completed", "failed", "cancelled"].includes(latestAfterCancelIpc.status)) {
+        return;
+      }
       if (!result.success) {
         const reason = "Could not cancel the compressed upload.";
         tasks = tasks.map((candidate) => candidate.id === taskId ? {
@@ -832,6 +968,13 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           error: reason,
           speed: 0,
         } : candidate);
+        if (isTransferOrRootCancelled(taskId)) {
+          // The row is kept in attention for recovery instead of settling as
+          // cancelled. Drop the pre-installed cancellation latch now, or a
+          // later Resume is rejected outright by admitTaskRun's cancelled-root
+          // check (compressed uploads have no runWalk settlement to clear it).
+          clearTransferCancelledTree(taskId);
+        }
         emit();
         notify.warning(reason, "SFTP");
         return;
@@ -1244,9 +1387,9 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
         emit();
       }
     }
-    if (!controller && action === "cancel" && task && ["paused", "interrupted", "attention", "pending", "queued", "transferring", "pausing"].includes(task.status)) {
+    if (!controller && action === "cancel" && task && !["completed", "cancelled"].includes(task.status)) {
       const childIds = tasks
-        .filter((candidate) => candidate.parentTaskId === taskId)
+        .filter((candidate) => candidate.parentTaskId === taskId && !["completed", "cancelled", "failed"].includes(candidate.status))
         .map((candidate) => candidate.id);
       // Stop surviving processTransfer walks immediately (panel-local
       // cancelledTasksRef is gone after unmount).
@@ -1258,33 +1401,43 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       } catch {
         // best-effort
       }
-      try {
-        await netcattyBridge.get()?.cancelTransfer?.(taskId);
-        for (const childId of childIds) {
-          try { await netcattyBridge.get()?.cancelTransfer?.(childId); } catch { /* best-effort */ }
+      const failedIds = new Set<string>();
+      const cancelIds = [taskId, ...childIds];
+      const cancelledIdSet = new Set(cancelIds);
+      const retainedTasks = tasks.filter((candidate) => cancelledIdSet.has(candidate.id))
+        .map((task) => ({ task, ...store.observeTaskSettlement(task) }));
+      for (let offset = 0; offset < cancelIds.length; offset += 32) {
+        await Promise.all(cancelIds.slice(offset, offset + 32).map(async (id) => {
+          try {
+            const result: unknown = await netcattyBridge.get()?.cancelTransfer?.(id);
+            if (result && typeof result === "object" && "success" in result && result.success === false) {
+              failedIds.add(id);
+            }
+          } catch {
+            failedIds.add(id);
+          }
+        }));
+      }
+      await store.settleCancellation(taskId, cancelledIdSet, failedIds, retainedTasks, async () => {
+        clearTransferCancelledTree(taskId, childIds);
+        if (failedIds.size > 0) {
+          const recoveryIds = cancelIds;
+          for (let offset = 0; offset < recoveryIds.length; offset += 32) {
+            await Promise.all(recoveryIds.slice(offset, offset + 32).map(async (id) => {
+              try { await netcattyBridge.get()?.clearPendingTransferCancel?.(id); } catch { /* best-effort */ }
+            }));
+          }
+        } else if (task.controlKind !== "packed-download" && tasks.find((candidate) => candidate.id === taskId)?.status === "cancelled") {
+          try {
+            await netcattyBridge.get()?.cleanupTransferArtifacts?.({
+              transferId: taskId,
+              sourcePath: task.sourcePath,
+              targetPath: task.targetPath,
+              stagedTargetPath: getDirectoryCleanupPath(task),
+            });
+          } catch { /* best-effort */ }
         }
-      } catch {
-        // Best-effort backend cancel when the owning panel is gone / no window.
-      }
-      try {
-        await netcattyBridge.get()?.cleanupTransferArtifacts?.({
-          transferId: taskId,
-          sourcePath: task.sourcePath,
-          targetPath: task.targetPath,
-          stagedTargetPath: task.stagedTargetPath,
-        });
-      } catch {
-        // best-effort temp/.part cleanup
-      }
-      const cancelIds = new Set([taskId, ...childIds]);
-      tasks = tasks.map((candidate) => cancelIds.has(candidate.id) ? {
-        ...candidate,
-        status: "cancelled",
-        error: undefined,
-        endTime: Date.now(),
-        speed: 0,
-        conflict: undefined,
-      } : candidate);
+      });
       emit();
       return;
     }
@@ -1306,7 +1459,94 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       return () => progressListeners.delete(listener);
     },
     getSnapshot: () => ensureSnapshot(),
+    getLifecycleSnapshot: () => lifecycleSnapshot,
     getBadgeSnapshot: () => badgeSnapshot,
+    admitTaskRun(incoming, pausedAtResume, completedAtRestart) {
+      const rootId = incoming.parentTaskId ?? incoming.id;
+      if (isTransferOrRootCancelled(rootId, incoming.id)) return "cancelled";
+      const parent = incoming.parentTaskId ? tasks.find((task) => task.id === rootId) : undefined;
+      if (parent?.status === "cancelled") return "cancelled";
+      const index = tasks.findIndex((task) => task.id === incoming.id);
+      const existing = index < 0 ? undefined : tasks[index];
+      if (existing && (existing.sourcePath !== incoming.sourcePath || existing.targetPath !== incoming.targetPath
+        || existing.parentTaskId !== incoming.parentTaskId)) return "conflict";
+      if (existing?.status === "cancelled") return "cancelled";
+      // Only the exact completion captured at the destination reset is
+      // stale. A newer completion or user control must keep its authority.
+      const restartsCompletion = existing?.status === "completed" && existing === completedAtRestart;
+      if (existing?.status === "completed" && !restartsCompletion) {
+        return matchesObservedTask(incoming, existing) ? "completed" : "conflict";
+      }
+      const resumesUnchangedPause = existing === pausedAtResume
+        && existing?.status === "paused"
+        && (parent?.status === "pending" || parent?.status === "transferring");
+      if (isTransferOrRootPauseLatched(rootId, incoming.id)
+        || parent?.status === "paused" || parent?.status === "pausing"
+        || (existing?.status === "paused" && !resumesUnchangedPause) || existing?.status === "pausing") return "paused";
+      if (parent?.status === "completed") return "conflict";
+      if (!existing) return "ready";
+      if (existing.status === "transferring"
+        && existing.directoryEntryIndex === incoming.directoryEntryIndex
+        && existing.directoryEntryIdentity === incoming.directoryEntryIdentity) return "ready";
+      // Explicit retry may leave failed/interrupted and replace its manifest identity.
+      // Do not overwrite byte checkpoints with a delayed renderer snapshot.
+      const next = tasks.slice();
+      next[index] = {
+        ...existing,
+        directoryEntryIndex: incoming.directoryEntryIndex,
+        directoryEntryIdentity: incoming.directoryEntryIdentity,
+        ...(restartsCompletion ? {
+          checkpointBytes: incoming.checkpointBytes,
+          transferredBytes: incoming.transferredBytes,
+          resumeStage: incoming.resumeStage,
+          downloadCheckpointBytes: incoming.downloadCheckpointBytes,
+          uploadCheckpointBytes: incoming.uploadCheckpointBytes,
+          sourceFingerprint: incoming.sourceFingerprint,
+        } : {}),
+        ...(existing.status === "transferring" ? {} : {
+          status: "transferring" as const,
+          lifecycleEpoch: undefined,
+          error: undefined,
+          endTime: undefined,
+          reconnectRequired: false,
+        }),
+      };
+      tasks = next;
+      captureObservedTask(next[index]);
+      emitProgress(false, hasTransferListMetadataChange(existing, next[index]));
+      return "ready";
+    },
+    observeTaskSettlement(expected, ignoredCompletion, onIdentityConflict) {
+      const initial = tasks.find((task) => task.id === expected.id);
+      const observer: TaskSettlementObserver = {
+        expected: { ...expected }, ignoredCompletion, onIdentityConflict,
+        initialInactiveRow: initial && ["paused", "failed", "interrupted", "attention"].includes(initial.status)
+          && !matchesObservedTask(expected, initial) ? { ...initial } : undefined,
+      };
+      const observers = settlementObservers.get(expected.id) ?? new Set();
+      observers.add(observer);
+      settlementObservers.set(expected.id, observers);
+      // A different active owner may predate registration. Detect it now,
+      // before admission can publish the stale caller's identity over it.
+      if (initial) captureObservedTask(initial);
+      let disposed = false;
+      return {
+        read() {
+          if (disposed) return undefined;
+          if (observer.settled) return observer.settled;
+          const current = tasks.find((task) => task.id === expected.id);
+          return current && current !== ignoredCompletion && matchesObservedTask(observer.expected, current) ? current : undefined;
+        },
+        hasIdentityConflict: () => !disposed && observer.conflicted === true,
+        dispose() {
+          disposed = true;
+          observer.settled = undefined;
+          observer.conflicted = undefined;
+          observers.delete(observer);
+          if (observers.size === 0) settlementObservers.delete(expected.id);
+        },
+      };
+    },
     getTask(taskId) {
       return tasks.find((task) => task.id === taskId);
     },
@@ -1504,17 +1744,15 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
         // Soft-drain / walk progress must not move the visible bar after Pause.
         // Latch or paused/pausing freezes transferredBytes/speed unless this patch
         // is an explicit resume (transferring + epoch, or dedicated-resume).
-        const pauseHeld = isTransferOrRootPauseLatched(task.parentTaskId ?? task.id, task.id)
+        const parent = task.parentTaskId ? tasks.find((candidate) => candidate.id === task.parentTaskId) : undefined;
+        const rejectedChildPause = parent?.status === "pausing" && !!parent.pauseUnavailableReason
+          && task.status === "transferring" && !!task.pauseUnavailableReason;
+        const pauseHeld = !rejectedChildPause && (isTransferOrRootPauseLatched(task.parentTaskId ?? task.id, task.id)
           || isTransferPauseLatched(task.id)
           || task.status === "paused"
           || task.status === "pausing"
-          || (!!task.parentTaskId && (
-            isTransferPauseLatched(task.parentTaskId)
-            || (() => {
-              const parent = tasks.find((candidate) => candidate.id === task.parentTaskId);
-              return parent?.status === "paused" || parent?.status === "pausing";
-            })()
-          ));
+          || parent?.status === "paused"
+          || parent?.status === "pausing");
         if (pauseHeld && !explicitResume) {
           // Keep lifecycle at paused/pausing; allow checkpoint metadata only.
           if (task.status === "pausing" || task.status === "paused") {
@@ -1567,6 +1805,7 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       const next = tasks.slice();
       next[index] = nextTask;
       tasks = next;
+      captureObservedTask(nextTask);
       if (changed) {
         const lifecycleChanged = (
           (updates.status !== undefined && updates.status !== task.status)
@@ -1591,7 +1830,7 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
         if (fingerprintChanged) emit(true);
         else if (directoryCheckpointChanged) emit(true);
         else if (lifecycleChanged) emit();
-        else emitProgress(false);
+        else emitProgress(false, hasTransferListMetadataChange(task, nextTask));
       }
     },
     upsertTasks(incoming) {
@@ -1639,128 +1878,213 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
         controls.adopt && controls.canAdopt?.(task)
       )));
     },
-    pause: (taskId) => invoke(taskId, "pause"),
+    subscribeResume(listener) {
+      resumeListeners.add(listener);
+      return () => { resumeListeners.delete(listener); };
+    },
+    isResuming(taskId) {
+      if (!resumeRequests.has(taskId)) return false;
+      const task = tasks.find((candidate) => candidate.id === taskId);
+      return !!task && !task.error
+        && ["paused", "interrupted", "attention", "pending", "queued"].includes(task.status);
+    },
+    pause(taskId) {
+      // Packed selections have no resumable walk. Never latch them paused:
+      // their common source directory is display metadata, not a replay source.
+      if (tasks.find((task) => task.id === taskId)?.controlKind === "packed-download") return Promise.resolve();
+      if (cancelInvocations.has(taskId) || isTransferOrRootCancelled(taskId)) return Promise.resolve();
+      clearResumeRequest(taskId);
+      return invoke(taskId, "pause");
+    },
     async resume(taskId) {
-      const startFresh = () => {
-        const running = invoke(taskId, "resume").finally(() => {
-          if (resumeInvocations.get(taskId) === running) resumeInvocations.delete(taskId);
-        });
-        resumeInvocations.set(taskId, running);
-        return running;
-      };
-
-      const existing = resumeInvocations.get(taskId);
-      if (existing) {
-        // Dedicated resume holds the invocation for the full stream lifetime.
+      if (tasks.find((task) => task.id === taskId)?.controlKind === "packed-download") return;
+      // A cancelled scheduler job cannot be soft-resumed. Wait for the cancel
+      // outcome and fresh re-walk rather than unlatching the old walk.
+      const cancelling = cancelInvocations.get(taskId);
+      if (cancelling) {
+        await cancelling;
         const task = tasks.find((candidate) => candidate.id === taskId);
-        if (task?.status === "cancelled") return existing;
+        if (!task || ["completed", "cancelled", "failed"].includes(task.status)) return;
+      }
+      // Failed cancellation reports immediately, but its old walk must still
+      // settle before Resume can start a fresh scan. A retried Cancel may have
+      // replaced the awaited outcome, so drain the latest settlement as well.
+      while (cancelSettlements.has(taskId)) await cancelSettlements.get(taskId);
+      const afterCancellation = tasks.find((candidate) => candidate.id === taskId);
+      if (!afterCancellation || ["completed", "cancelled"].includes(afterCancellation.status)) return;
+      // Cancel all latches every selected tree before its bounded IPC batches.
+      // A row-level Resume must not revive a tree whose batch has not run yet.
+      if (isTransferOrRootCancelled(taskId)) return;
+      const request = Symbol("resume");
+      resumeRequests.set(taskId, request);
+      notifyResume();
+      const runResume = async () => {
+        const startFresh = () => {
+          const running = invoke(taskId, "resume").finally(() => {
+            if (resumeInvocations.get(taskId) === running) resumeInvocations.delete(taskId);
+          });
+          resumeInvocations.set(taskId, running);
+          return running;
+        };
 
-        // Soft-unpause live backend streams when still paused under a held run.
-        // Dedicated *directory* walks treat status===paused as shouldAbort between
-        // files, so soft-rejoin is unsafe (dying promise + false transferring).
-        // Wind down soft-paused children then startFresh from checkpoints.
-        // Single-file dedicated (and non-directory live streams) soft-unpause.
-        if (task && (task.status === "paused" || task.status === "pausing")) {
-          const childIds = tasks
-            .filter((candidate) => candidate.parentTaskId === taskId
-              && (candidate.status === "paused"
-                || candidate.status === "pausing"
-                || candidate.status === "transferring"))
-            .map((candidate) => candidate.id);
+        const existing = resumeInvocations.get(taskId);
+        if (existing) {
+          // Dedicated resume holds the invocation for the full stream lifetime.
+          const task = tasks.find((candidate) => candidate.id === taskId);
+          if (task?.status === "cancelled") return existing;
 
-          // Always clear process-global latches + control epoch so walks wake and
-          // late soft-drain / pauseWatch cannot re-pause streams. Do not stamp
-          // control epoch as task.lifecycleEpoch (bridge-aligned only).
-          bumpTransferControlEpoch(taskId);
-          releaseTransferPauseTree(taskId, childIds);
+          // A compressed resume holds a control reply, not a stream lifetime.
+          if (task?.controlKind === "compressed-upload" && !task.reconnectRequired
+            && (task.status === "paused" || task.status === "pausing")) return startFresh();
 
-          if (task.ownerId === "dedicated-resume" && task.isDirectory) {
-            const bridge = netcattyBridge.get();
-            // Cancel soft-paused child streams so the held walk settles. When a
-            // child is not in activeTransfers, cancelTransfer leaves a sticky
-            // pendingCancel latch — clear it before startFresh reuses the same
-            // child transferIds (otherwise startStreamTransfer aborts immediately).
-            for (const id of childIds) {
-              try { await bridge?.cancelTransfer?.(id); } catch { /* best-effort wind-down */ }
-              try { await bridge?.clearPendingTransferCancel?.(id); } catch { /* best-effort */ }
+          // Soft-unpause live backend streams when still paused under a held run.
+          // Dedicated *directory* walks treat status===paused as shouldAbort between
+          // files, so soft-rejoin is unsafe (dying promise + false transferring).
+          // Wind down soft-paused children then startFresh from checkpoints.
+          // Single-file dedicated (and non-directory live streams) soft-unpause.
+          if (task && (task.status === "paused" || task.status === "pausing")) {
+            const childIds = tasks
+              .filter((candidate) => candidate.parentTaskId === taskId
+                && (candidate.status === "paused"
+                  || candidate.status === "pausing"
+                  || candidate.status === "transferring"))
+              .map((candidate) => candidate.id);
+
+            // Always clear process-global latches + control epoch so walks wake and
+            // late soft-drain / pauseWatch cannot re-pause streams. Do not stamp
+            // control epoch as task.lifecycleEpoch (bridge-aligned only).
+            let resumeEpoch = bumpTransferControlEpoch(taskId);
+            releaseTransferPauseTree(taskId, childIds);
+
+            if (task.ownerId === "dedicated-resume" && task.isDirectory) {
+              const bridge = netcattyBridge.get();
+              // Cancel soft-paused child streams so the held walk settles. When a
+              // child is not in activeTransfers, cancelTransfer leaves a sticky
+              // pendingCancel latch — clear it before startFresh reuses the same
+              // child transferIds (otherwise startStreamTransfer aborts immediately).
+              for (const id of childIds) {
+                try { await bridge?.cancelTransfer?.(id); } catch { /* best-effort wind-down */ }
+                try { await bridge?.clearPendingTransferCancel?.(id); } catch { /* best-effort */ }
+              }
+              try { await bridge?.clearPendingTransferCancel?.(taskId); } catch { /* best-effort */ }
+              try {
+                await existing;
+              } catch { /* previous aborted / cancelled */ }
+              // Clear again after wind-down in case cancel raced during await.
+              for (const id of childIds) {
+                try { await bridge?.clearPendingTransferCancel?.(id); } catch { /* best-effort */ }
+              }
+              try { await bridge?.clearPendingTransferCancel?.(taskId); } catch { /* best-effort */ }
+              if (!isTransferControlEpochCurrent(taskId, resumeEpoch)) return existing;
+              return resumeInvocations.get(taskId) ?? startFresh();
             }
-            try { await bridge?.clearPendingTransferCancel?.(taskId); } catch { /* best-effort */ }
+
+            try {
+              // Reuse the live control path: held dedicated transfers must obey
+              // the same ordering and per-child lifecycle rules as panel jobs.
+              const softOperation = softResumeTransfer({
+                getTasks: () => tasks,
+                setTasks: (next) => { tasks = next; emit(); },
+                getBridge: defaultTransferControlBridge,
+              }, taskId);
+              resumeEpoch = getTransferControlEpoch(taskId);
+              const soft = await softOperation;
+              if (soft.handled) return existing;
+              const streamGone = /no longer active|not active|not found|session is no longer|Resume unavailable|Transfer not found/i
+                .test(soft.reason ?? "");
+              if (!streamGone) {
+                tasks = tasks.map((candidate) => candidate.id === taskId ? {
+                  ...candidate,
+                  status: "paused" as const,
+                  speed: 0,
+                  phase: undefined,
+                  error: soft.reason,
+                } : candidate);
+                emit();
+                return existing;
+              }
+            } catch {
+              // Fall through to await + restart.
+            }
+            if (!isTransferControlEpochCurrent(taskId, resumeEpoch)) return existing;
             try {
               await existing;
-            } catch { /* previous aborted / cancelled */ }
-            // Clear again after wind-down in case cancel raced during await.
-            for (const id of childIds) {
-              try { await bridge?.clearPendingTransferCancel?.(id); } catch { /* best-effort */ }
-            }
-            try { await bridge?.clearPendingTransferCancel?.(taskId); } catch { /* best-effort */ }
+            } catch { /* previous aborted */ }
+            if (!isTransferControlEpochCurrent(taskId, resumeEpoch)) return existing;
             return resumeInvocations.get(taskId) ?? startFresh();
           }
 
-          try {
-            const resumeIds = [taskId, ...childIds.filter((id) => id !== taskId)];
-            const results = await Promise.all(resumeIds.map(async (id) =>
-              netcattyBridge.get()?.resumeTransfer?.(id) ?? { success: false },
-            ));
-            const after = tasks.find((candidate) => candidate.id === taskId);
-            if (after?.status === "cancelled") return existing;
-            // Only rejoin when at least one backend stream actually resumed.
-            // Empty/all-fail must not paint transferring over a dead held run.
-            const successIds = resumeIds.filter((_, index) => results[index]?.success);
-            if (successIds.length > 0) {
-              const resumed = new Set(successIds);
-              // Align with softResumeTransfer: prefer bridge lifecycleEpoch; clear
-              // if omitted so main-process progress is not stale-dropped.
-              let bridgeEpoch: number | undefined;
-              for (let index = 0; index < results.length; index += 1) {
-                if (!results[index]?.success) continue;
-                const epoch = (results[index] as { lifecycleEpoch?: number } | undefined)?.lifecycleEpoch;
-                if (!Number.isFinite(epoch)) continue;
-                bridgeEpoch = bridgeEpoch === undefined
-                  ? (epoch as number)
-                  : Math.max(bridgeEpoch, epoch as number);
-              }
-              tasks = tasks.map((candidate) => {
-                if (candidate.id === taskId || resumed.has(candidate.id)) {
-                  return {
-                    ...candidate,
-                    status: "transferring" as const,
-                    error: undefined,
-                    reconnectRequired: false,
-                    pauseUnavailableReason: undefined,
-                    phase: undefined,
-                    lifecycleEpoch: bridgeEpoch,
-                  };
-                }
-                return candidate;
-              });
-              emit();
-              return existing;
-            }
-          } catch {
-            // Fall through to await + restart.
+          // After demotion to interrupted/attention/failed while work unwinds:
+          // wait then re-invoke (do not rejoin a dying canceling promise).
+          if (task && (task.status === "interrupted" || task.status === "attention" || task.status === "failed")) {
+            const resumeEpoch = getTransferControlEpoch(taskId);
+            try {
+              await existing;
+            } catch { /* previous aborted */ }
+            if (getTransferControlEpoch(taskId) !== resumeEpoch) return existing;
+            return resumeInvocations.get(taskId) ?? startFresh();
           }
-          try {
-            await existing;
-          } catch { /* previous aborted */ }
-          return resumeInvocations.get(taskId) ?? startFresh();
+          return existing;
         }
-
-        // After demotion to interrupted/attention/failed while work unwinds:
-        // wait then re-invoke (do not rejoin a dying canceling promise).
-        if (task && (task.status === "interrupted" || task.status === "attention" || task.status === "failed")) {
-          try {
-            await existing;
-          } catch { /* previous aborted */ }
-          return resumeInvocations.get(taskId) ?? startFresh();
-        }
-        return existing;
+        return startFresh();
+      };
+      try {
+        return await runResume();
+      } finally {
+        if (resumeRequests.get(taskId) === request) clearResumeRequest(taskId);
       }
-      return startFresh();
     },
-    cancel: (taskId) => invoke(taskId, "cancel"),
+    async settleCancellation(taskId, taskIds, failedIds, retainedTasks, onSettled) {
+      const walkStillRunning = isTransferWalkInFlight(taskId);
+      const settlement = (async () => {
+        await waitForTransferWalkSettled(taskId);
+        // A later cancel attempt owns the outcome, even if this older attempt
+        // failed. Never repaint a successful retry as a failed cancellation.
+        if (cancelSettlements.get(taskId) !== settlement) return;
+        tasks = settleCancelledTransferTree(
+          tasks, taskId, taskIds, failedIds,
+          retainedTasks.map((retained) => retained.read() ?? retained.task),
+        );
+        await onSettled();
+        emit();
+      })().finally(() => {
+        for (const retained of retainedTasks) retained.dispose();
+        if (cancelSettlements.get(taskId) === settlement) cancelSettlements.delete(taskId);
+      });
+      cancelSettlements.set(taskId, settlement);
+      if (walkStillRunning) {
+        if (failedIds.size > 0) {
+          tasks = tasks.map((task) => task.id === taskId
+            && !["completed", "failed"].includes(task.status)
+            ? { ...task, status: "attention", error: "Could not cancel transfer. Please try again.", speed: 0 }
+            : task);
+          emit();
+        }
+        // Backend requests are done: let Cancel all dispatch its next batch.
+        // Resume, final status, and cleanup still wait on this settlement.
+        void settlement.catch(() => {});
+        return;
+      }
+      await settlement;
+    },
+    cancel(taskId) {
+      clearResumeRequest(taskId);
+      const existing = cancelInvocations.get(taskId);
+      if (existing) return existing;
+      bumpTransferControlEpoch(taskId);
+      for (const task of tasks) {
+        if (task.parentTaskId === taskId) bumpTransferControlEpoch(task.id);
+      }
+      const running = invoke(taskId, "cancel").finally(() => {
+        if (cancelInvocations.get(taskId) === running) cancelInvocations.delete(taskId);
+      });
+      cancelInvocations.set(taskId, running);
+      return running;
+    },
     async retry(taskId) {
       const ownerId = findOwner(taskId);
       const task = tasks.find((candidate) => candidate.id === taskId);
+      if (task?.controlKind === "packed-download") return;
       // The background-agent controller can only reopen an SFTP channel on the
       // original terminal session. Failed rows survive an app restart but that
       // session id does not, so Retry must take the same fresh dedicated path
@@ -1769,6 +2093,24 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       const controller = ownerId === "background-agent"
         ? undefined
         : controllers.get(ownerId ?? "");
+      // Live panel task whose connection dropped mid-file: the stage is valid
+      // up to the checkpoint. Continue through the reconnect-resume path a
+      // restored task uses (same id, so the same staged .part) instead of a
+      // fresh id from byte 0, which strands the old stage on the server.
+      // Orphaned rows (no live owner) keep the restart-from-0 contract below.
+      if (controller && canRetryFromCheckpoint(task)) {
+        tasks = tasks.map((candidate) => candidate.id === taskId ? {
+          ...candidate,
+          status: "interrupted" as const,
+          error: undefined,
+          reconnectRequired: true,
+          speed: 0,
+          endTime: undefined,
+        } : candidate);
+        emit();
+        await this.resume(taskId);
+        return;
+      }
       if (controller) {
         await controller.retry(taskId);
         return;
@@ -1797,7 +2139,7 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
             transferId: taskId,
             sourcePath: task.sourcePath,
             targetPath: task.targetPath,
-            stagedTargetPath: task.stagedTargetPath,
+            stagedTargetPath: getDirectoryCleanupPath(task),
           });
         } catch {
           // best-effort
@@ -1869,6 +2211,7 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       const removing = tasks.filter((candidate) => (
         candidate.id === taskId || candidate.parentTaskId === taskId
       ));
+      for (const removed of removing) restoredUnfinishedPackedIds.delete(removed.id);
       settleFinishedTransferControlState(removing, removing);
       tasks = tasks.filter((task) => task.id !== taskId && task.parentTaskId !== taskId);
       emit(true);
@@ -1885,6 +2228,7 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
         && (status === undefined || task.status === status)
         && !(task.parentTaskId && unfinishedParents.has(task.parentTaskId)),
       );
+      for (const removed of removing) restoredUnfinishedPackedIds.delete(removed.id);
       const removingIds = new Set(removing.map((task) => task.id));
       settleFinishedTransferControlState(removing, removing);
       tasks = tasks.filter((task) => !removingIds.has(task.id) && !removingIds.has(task.parentTaskId ?? ""));
@@ -1913,7 +2257,27 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
         backgroundEventsDuringRestore.set(event.transferId, pending);
         return;
       }
-      let existing = tasks.find((task) => task.id === event.transferId);
+      let existingIndex = tasks.findIndex((task) => task.id === event.transferId);
+      let existing = tasks[existingIndex];
+      if (event.type === "dismissed") {
+        // Unsupported packed attempts release their reservations in every
+        // window before the originating renderer starts ordinary downloads.
+        restoredUnfinishedPackedIds.delete(event.transferId);
+        if (existing?.controlKind === "packed-download") {
+          tasks = tasks.filter((task) => task.id !== event.transferId);
+          emit(true);
+        }
+        return;
+      }
+      if ((event.type === "cancelled" || event.type === "failed") && existing?.controlKind === "packed-download"
+        && !TERMINAL_OWNER_STATUSES.has(existing.status)) {
+        // Another window can cancel, or the worker can fail, while the owner
+        // waits for a lease or concurrency slot. Stop its local queue too.
+        markTransferCancelledTree(event.transferId);
+        globalSftpTransferScheduler.cancel(event.transferId);
+      }
+      const beforeEvent = existing;
+      let parentControlsChanged = false;
       const eventParent = event.parentTaskId
         ? tasks.find((task) => task.id === event.parentTaskId)
         : undefined;
@@ -1929,8 +2293,18 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           directoryEntryIdentity: event.directoryEntryIdentity ?? task.directoryEntryIdentity,
           background: false,
         } : task);
-        existing = tasks.find((task) => task.id === event.transferId);
+        existing = tasks[existingIndex];
+        captureObservedTask(existing);
+        // Structural recovery must survive restart even if an unchanged or
+        // already-terminal event returns before the normal persistence path.
+        persist();
       }
+      // Hierarchy repair has already changed the live row. Even an otherwise
+      // ignored event must publish that change; ordinary progress still emits
+      // only once at the end, without a second directory-sized snapshot build.
+      const publishRepairedHierarchy = () => {
+        if (existing !== beforeEvent) emitProgress(false, true);
+      };
       // A delayed child progress event can arrive after the renderer compacted
       // that completed child into its parent checkpoint. Never resurrect it as
       // a live row, especially after the parent itself has finished.
@@ -1949,16 +2323,36 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           && (event.type === "completed" || event.type === "failed" || event.type === "cancelled")
         )
         || (event.sourceFingerprint !== undefined && event.sourceFingerprint !== existing?.sourceFingerprint);
+      const isRestoredProvisionalPacked = Boolean(
+        existing
+        && existing.controlKind === "packed-download"
+        && restoredUnfinishedPackedIds.has(existing.id),
+      );
+      if (isRestoredProvisionalPacked && existing) {
+        restoredUnfinishedPackedIds.delete(existing.id);
+      }
       const terminal = existing
+        && !isRestoredProvisionalPacked
         && (existing.status === "cancelled" || existing.status === "completed" || existing.status === "failed");
       // Never resurrect a finished/cancelled agent row with late queued/progress.
       if (terminal && event.type !== "cancelled") {
         // Allow a late explicit cancel to stick; ignore everything else.
         if (event.type === "completed" || event.type === "failed") {
+          // An invoke response can complete the renderer row before its IPC
+          // event arrives. Enrich that same success with cleanup metadata,
+          // without replacing any terminal outcome or reviving stopped work.
+          if (existing.status === "completed" && event.type === "completed"
+            && event.warning && event.warning !== existing.warning) {
+            tasks = tasks.map((task) => task.id === existing.id ? { ...task, warning: event.warning } : task);
+            emit(true);
+            return;
+          }
           // Keep existing terminal state (prefer cancelled over late completed).
+          publishRepairedHierarchy();
           return;
         }
         if (event.type === "queued" || event.type === "started" || event.type === "progress" || event.type === "pausing" || event.type === "resumed" || event.type === "paused") {
+          publishRepairedHierarchy();
           return;
         }
       }
@@ -2003,16 +2397,19 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           && sameOptional(event.resumable, existing.resumable)
           && sameOptional(event.pauseUnavailableReason, existing.pauseUnavailableReason)
         ) {
+          publishRepairedHierarchy();
           return;
         }
       }
       if ((event.type === "queued" || event.type === "started" || event.type === "progress") && !existing) {
         const sourcePath = event.sourcePath ?? "";
         const targetPath = event.targetPath ?? "";
+        existingIndex = tasks.length;
         tasks.push({
           id: event.transferId,
           ownerId: eventParent?.ownerId
-            ?? (event.controlKind === "compressed-upload" ? "background-transfer" : "background-agent"),
+            ?? (event.controlKind === "compressed-upload" || event.controlKind === "packed-download"
+              ? "background-transfer" : "background-agent"),
           fileName: event.fileName ?? (
             targetPath.split(/[\\/]/).pop()
             || sourcePath.split(/[\\/]/).pop()
@@ -2020,9 +2417,12 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           ),
           sourcePath,
           targetPath,
-          sourceConnectionId: event.direction === "upload" ? "local" : (event.sessionId ?? "agent"),
+          packedTargetPaths: event.packedTargetPaths ? [...event.packedTargetPaths] : undefined,
+          sourceConnectionId: event.sourceConnectionId
+            ?? (event.direction === "upload" ? "local" : (event.sessionId ?? "agent")),
           targetConnectionId: event.direction === "download" ? "local" : (event.sessionId ?? "agent"),
           sourceHostId: event.sourceHostId,
+          sourceHostLabel: event.sourceHostLabel,
           targetHostId: event.targetHostId,
           parentTaskId: event.parentTaskId,
           directoryEntryIndex: event.directoryEntryIndex,
@@ -2034,9 +2434,11 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           speed: event.speed ?? 0,
           startTime: event.startedAt ?? Date.now(),
           isDirectory: event.isDirectory ?? false,
-          origin: "agent",
+          origin: event.origin ?? (event.controlKind === "packed-download" ? "manual" : "agent"),
           background: !event.parentTaskId,
-          resumable: event.resumable ?? true,
+          resumable: event.controlKind === "packed-download" ? false : event.resumable ?? true,
+          retryable: event.controlKind === "packed-download" ? false : event.retryable,
+          progressMode: event.controlKind === "packed-download" ? "bytes" : undefined,
           pauseUnavailableReason: event.pauseUnavailableReason,
           controlKind: event.controlKind,
           phase: event.phase,
@@ -2052,12 +2454,20 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
             : event.lifecycleEpoch !== undefined && incomingEpoch >= currentEpoch;
           return {
             ...task,
+            ownerId: isRestoredProvisionalPacked && !controllers.has(task.ownerId ?? "")
+              ? "background-transfer"
+              : task.ownerId,
             status: acceptsLifecycle
               ? (event.type === "queued" ? "queued" : "transferring")
               : task.status,
             error: acceptsLifecycle ? undefined : task.error,
             endTime: acceptsLifecycle ? undefined : task.endTime,
             fileName: event.fileName ?? task.fileName,
+            sourceConnectionId: event.sourceConnectionId ?? task.sourceConnectionId,
+            sourceHostId: event.sourceHostId ?? task.sourceHostId,
+            sourceHostLabel: event.sourceHostLabel ?? task.sourceHostLabel,
+            origin: event.origin ?? task.origin,
+            packedTargetPaths: event.packedTargetPaths ? [...event.packedTargetPaths] : task.packedTargetPaths,
             totalBytes: event.totalBytes ?? task.totalBytes,
             isDirectory: event.isDirectory ?? task.isDirectory,
             controlKind: event.controlKind ?? task.controlKind,
@@ -2066,7 +2476,9 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
             directoryEntryIdentity: event.directoryEntryIdentity ?? task.directoryEntryIdentity,
             background: event.parentTaskId ? false : task.background,
             phase: event.phase ?? task.phase,
-            resumable: event.resumable ?? task.resumable,
+            resumable: (event.controlKind ?? task.controlKind) === "packed-download" ? false : event.resumable ?? task.resumable,
+            retryable: (event.controlKind ?? task.controlKind) === "packed-download" ? false : event.retryable ?? task.retryable,
+            progressMode: (event.controlKind ?? task.controlKind) === "packed-download" ? "bytes" : task.progressMode,
             pauseUnavailableReason: event.pauseUnavailableReason ?? task.pauseUnavailableReason,
             lifecycleEpoch: acceptsLifecycle && event.lifecycleEpoch !== undefined
               ? event.lifecycleEpoch
@@ -2112,10 +2524,12 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
             task.parentTaskId ?? task.id,
             task.id,
           ) || isTransferPauseLatched(task.id);
-          const uiPauseLatched = task.status === "paused"
+          const rejectedChildPause = parentRow?.status === "pausing" && !!parentRow.pauseUnavailableReason
+            && task.status === "transferring" && !!task.pauseUnavailableReason;
+          const uiPauseLatched = !rejectedChildPause && (task.status === "paused"
             || task.status === "pausing"
             || parentHoldsPause
-            || selfLatched;
+            || selfLatched);
           const explicitResume = lifecycleStatus === "transferring"
             && event.lifecycleEpoch !== undefined
             && incomingEpoch > currentEpoch;
@@ -2158,6 +2572,9 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           const keepPaused = nextStatus === "paused" || nextStatus === "pausing";
           return {
             ...task,
+            ownerId: isRestoredProvisionalPacked && !controllers.has(task.ownerId ?? "")
+              ? "background-transfer"
+              : task.ownerId,
             status: nextStatus,
             transferredBytes: keepPaused ? task.transferredBytes : nextTransferred,
             totalBytes: event.totalBytes === undefined
@@ -2171,8 +2588,11 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
             downloadCheckpointBytes: event.downloadCheckpointBytes ?? task.downloadCheckpointBytes,
             uploadCheckpointBytes: event.uploadCheckpointBytes ?? task.uploadCheckpointBytes,
             sourceFingerprint: event.sourceFingerprint ?? task.sourceFingerprint,
+            packedTargetPaths: event.packedTargetPaths ? [...event.packedTargetPaths] : task.packedTargetPaths,
             phase: event.phase ?? task.phase,
-            resumable: event.resumable ?? task.resumable,
+            resumable: (event.controlKind ?? task.controlKind) === "packed-download" ? false : event.resumable ?? task.resumable,
+            retryable: (event.controlKind ?? task.controlKind) === "packed-download" ? false : task.retryable,
+            progressMode: (event.controlKind ?? task.controlKind) === "packed-download" ? "bytes" : task.progressMode,
             pauseUnavailableReason: event.pauseUnavailableReason ?? task.pauseUnavailableReason,
             error: keepPaused ? task.error : undefined,
             endTime: undefined,
@@ -2191,6 +2611,8 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
           };
         });
         if (event.resumable === false && existing.parentTaskId) {
+          const parent = tasks.find((task) => task.id === existing.parentTaskId);
+          parentControlsChanged = parent !== undefined && parent.resumable !== false;
           tasks = tasks.map((task) => task.id === existing.parentTaskId ? {
             ...task,
             resumable: false,
@@ -2236,16 +2658,23 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
             ? task.checkpointBytes
             : Math.max(task.checkpointBytes ?? 0, Number(event.checkpointBytes) || 0),
           error: event.error,
+          warning: event.type === "completed" ? event.warning ?? task.warning : undefined,
           endTime: event.endedAt ?? Date.now(),
           speed: 0,
           reconnectRequired: event.type === "failed" ? task.reconnectRequired : false,
           phase: undefined,
         } : task);
       }
+      // Ownership changes must be observed synchronously even when a progress
+      // event takes the lightweight UI path. Reuse the located row, not a scan.
+      if (existingIndex >= 0) captureObservedTask(tasks[existingIndex]);
       // Progress-only ticks skip prune + coalesce listener paints; lifecycle
       // events still take the full emit path so UI never lags on pause/cancel.
+      const currentTask = tasks[existingIndex];
+      const hierarchyOrLifecycleChanged = parentControlsChanged
+        || hasTransferListMetadataChange(beforeEvent, currentTask);
       if (event.type === "progress" && !persistImmediately) {
-        emitProgress(false);
+        emitProgress(false, hierarchyOrLifecycleChanged);
       } else {
         emit(persistImmediately);
       }
@@ -2283,6 +2712,9 @@ export function createSftpTransferCenterStore(persistence?: StorePersistence): S
       // Keep the live row for an ID collision, then run the canonical bounded
       // prune once more over the now-small merged result.
       const liveIds = new Set(tasks.map((task) => task.id));
+      for (const id of migrated.restoredPackedTaskIds) {
+        if (!liveIds.has(id)) restoredUnfinishedPackedIds.add(id);
+      }
       tasks = pruneSftpTransferHistory([
         ...migrated.tasks.filter((task) => !liveIds.has(task.id)),
         ...tasks,
@@ -2324,14 +2756,6 @@ const browserPersistence: StorePersistence | undefined = typeof globalThis.local
 
 export const sftpTransferCenterStore = createSftpTransferCenterStore(browserPersistence);
 
-export function useSftpTransferCenter(): SftpTransferCenterSnapshot {
-  return useSyncExternalStore(
-    sftpTransferCenterStore.subscribe,
-    sftpTransferCenterStore.getSnapshot,
-    sftpTransferCenterStore.getSnapshot,
-  );
-}
-
 /** Badge only — stable when counts are unchanged so TopTabs does not re-render every progress byte. */
 export function useSftpTransferCenterBadge(): { count: number; hasAttention: boolean } {
   return useSyncExternalStore(
@@ -2353,5 +2777,18 @@ export function useSftpTransferTask(taskId: string, fallback: TransferTask): Tra
     sftpTransferCenterStore.subscribeProgress,
     () => sftpTransferCenterStore.getTask(taskId) ?? fallbackRef.current,
     () => fallbackRef.current,
+  );
+}
+
+/** Shared control feedback for every transfer surface, including newly mounted rows. */
+export function useSftpTransferResuming(taskId: string): boolean {
+  return useSyncExternalStore(
+    (listener) => {
+      const unsubscribeTask = sftpTransferCenterStore.subscribe(listener);
+      const unsubscribeResume = sftpTransferCenterStore.subscribeResume(listener);
+      return () => { unsubscribeTask(); unsubscribeResume(); };
+    },
+    () => sftpTransferCenterStore.isResuming(taskId),
+    () => false,
   );
 }

@@ -19,6 +19,9 @@ export interface SftpConnection {
   id: string;
   hostId: string;
   hostLabel: string;
+  hostname?: string;
+  port?: number;
+  username?: string;
   isLocal: boolean;
   status: 'connecting' | 'connected' | 'disconnected' | 'error';
   error?: string;
@@ -45,7 +48,7 @@ export type TransferStatus =
 export type TransferDirection = 'upload' | 'download' | 'remote-to-remote' | 'local-copy';
 export type TransferOrigin = 'manual' | 'drag-drop' | 'editor-sync' | 'agent' | 'internal';
 export type TransferPhase = 'scanning' | 'compressing' | 'uploading' | 'transferring' | 'extracting' | 'verifying';
-export type TransferControlKind = 'stream' | 'compressed-upload';
+export type TransferControlKind = 'stream' | 'compressed-upload' | 'packed-download';
 
 export interface DirectoryResumeCheckpoint {
   /** Version 1 used a full SHA-256 digest for every appended entry. Version 2
@@ -69,6 +72,8 @@ export interface TransferTask {
   targetPath: string;
   sourceConnectionId: string;
   targetConnectionId: string;
+  /** The pane ID alone cannot distinguish a local stage from a disconnected remote one. */
+  targetIsLocal?: boolean;
   targetHostId?: string;
   /** Full endpoint key (hostId:hostname:port:protocol) for distinguishing
    * same-hostId uploads with different session-time overrides. */
@@ -80,12 +85,18 @@ export interface TransferTask {
   speed: number; // bytes per second
   error?: string;
   startTime: number;
+  /** Upload completed, but a generated backup needs manual cleanup. */
+  warning?: string;
   endTime?: number;
   isDirectory: boolean;
   progressMode?: 'bytes' | 'files';
+  /** A packed multi-selection reserves these sibling targets, not their shared parent. */
+  packedTargetPaths?: string[];
   childTasks?: string[]; // For directory transfers
   parentTaskId?: string;
   sourceLastModified?: number; // Cached from file list to avoid redundant stat
+  /** Bounded remote preflight already skipped this file; keep the cap after panel remount. */
+  preflightStatSkipped?: boolean;
   skipConflictCheck?: boolean; // Skip conflict check for replace operations
   replaceExistingTarget?: boolean; // Delete the existing target before transferring
   retryable?: boolean; // False for task types that cannot be safely replayed through generic retry

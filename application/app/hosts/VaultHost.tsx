@@ -36,6 +36,7 @@ export function VaultHost() {
     return {
       addShellHistoryEntry: actions?.addShellHistoryEntry,
       removeShellHistoryEntry: actions?.removeShellHistoryEntry,
+      clearAllCommandHistory: actions?.clearAllCommandHistory,
       commitPluginImporterData: actions?.commitPluginImporterData,
       commitVaultImportTransaction: actions?.commitVaultImportTransaction,
       commitVaultGroupMutation: actions?.commitVaultGroupMutation,
@@ -54,6 +55,7 @@ export function VaultHost() {
       hosts: vault.hosts,
       identities: vault.identities,
       importOrReuseKey: actions?.importOrReuseKey,
+      isVaultInitialized: vault.isVaultInitialized,
       keys: vault.keys,
       managedSources: vault.managedSources,
       navigateToSection: local.navigateToSection,
@@ -89,6 +91,7 @@ export function VaultHost() {
     vault.groupConfigs,
     vault.hosts,
     vault.identities,
+    vault.isVaultInitialized,
     vault.keys,
     vault.managedSources,
     vault.proxyProfiles,

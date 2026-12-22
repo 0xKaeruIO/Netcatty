@@ -76,7 +76,8 @@ test("host RPC middleware receives immutable host identity, method metadata, and
   assert.equal(Object.isFrozen(seen[0].metadata.permission.resources), true);
   assert.deepEqual(seen[0].params, { hostId: "host-1" });
   assert.equal(seen[0].requestId, 7);
-  assert.equal(seen[0].signal, signal);
+  assert.equal(seen[0].signal.aborted, signal.aborted);
+  assert.equal(typeof seen[0].addAuthorizationGuard, "function");
   assert.equal(typeof seen[0].assertActive, "function");
 });
 
@@ -306,4 +307,31 @@ test("reserved lifecycle and transport methods cannot be claimed as host capabil
     assert.throws(() => registry.registerRequest(method, () => null), /reserved/);
   }
   assert.equal(assertHostMethod("commands.execute"), "commands.execute");
+});
+
+test("storage.keys supports optional prefix filtering and rejects unknown parameters", async () => {
+  const { createDefaultPluginHostRpcRegistry } = require("./hostRpcRegistry.cjs");
+  const registry = createDefaultPluginHostRpcRegistry({
+    assertStorageParams: (params) => params,
+    database: {
+      listKeys: () => ["conn:1", "conn:2", "history:1", "draft:tab1"],
+      getValue: () => undefined,
+      setValue() {},
+      deleteValue() {},
+    },
+  });
+  const routes = registry.createRoutes(identity());
+  const transport = { signal: AbortSignal.timeout(100) };
+  assert.deepEqual(
+    await routes.requestHandlers["storage.keys"]({}, transport),
+    { keys: ["conn:1", "conn:2", "history:1", "draft:tab1"] },
+  );
+  assert.deepEqual(
+    await routes.requestHandlers["storage.keys"]({ prefix: "conn:" }, transport),
+    { keys: ["conn:1", "conn:2"] },
+  );
+  await assert.rejects(
+    routes.requestHandlers["storage.keys"]({ unknown: true }, transport),
+    /only accepts an optional prefix/,
+  );
 });

@@ -12,6 +12,7 @@ import {
   sanitizeSessionRestorePayload,
   shouldAttemptRestoreCwd,
 } from "./sessionRestore.ts";
+import { collectSessionIds, movePaneInWorkspace } from "./workspace.ts";
 import type { TerminalSession, Workspace } from "./models.ts";
 
 const session = (id: string, workspaceId?: string): TerminalSession => ({
@@ -88,21 +89,39 @@ test("buildSessionRestorePayload excludes ephemeral-host sessions and their tabs
   assert.notEqual(payload.activeTabId, "s2");
 });
 
-test("buildSessionRestorePayload excludes silent MCP sessions and their tabs", () => {
+test("会话恢复不保留外部 MCP 专用终端或静默终端", () => {
   const payload = buildSessionRestorePayload({
     sessions: [
       session("s1"),
       { ...session("s2"), hiddenFromTabs: true },
+      { ...session("ai"), externalMcpOwned: true },
     ],
     workspaces: [],
-    tabOrder: ["s1", "s2"],
-    activeTabId: "s2",
+    tabOrder: ["s1", "s2", "ai"],
+    activeTabId: "ai",
     now: 123,
   });
 
   assert.deepEqual(payload.sessions.map((entry) => entry.id), ["s1"]);
   assert.deepEqual(payload.tabOrder, ["s1"]);
-  assert.notEqual(payload.activeTabId, "s2");
+  assert.notEqual(payload.activeTabId, "ai");
+});
+
+test("buildSessionRestorePayload keeps tabs moved to their own window as plain tabs", () => {
+  const payload = buildSessionRestorePayload({
+    sessions: [
+      session("s1"),
+      { ...session("s2"), hiddenFromTabs: true, poppedOut: true },
+    ],
+    workspaces: [],
+    tabOrder: ["s1", "s2"],
+    activeTabId: "s1",
+    now: 123,
+  });
+
+  assert.deepEqual(payload.sessions.map((entry) => entry.id), ["s1", "s2"]);
+  assert.equal("hiddenFromTabs" in payload.sessions[1], false);
+  assert.equal("poppedOut" in payload.sessions[1], false);
 });
 
 test("buildSessionRestorePayload only stores allowlisted session fields", () => {
@@ -189,6 +208,7 @@ test("buildSessionRestorePayload deeply allowlists serial config fields", () => 
         localEcho: true,
         lineMode: true,
         backspaceBehavior: "ctrl-h",
+        byteOrientedBackspace: false,
         password: "do-not-store",
       },
     } as TerminalSession & { serialConfig: TerminalSession["serialConfig"] & { password: string } }],
@@ -208,6 +228,7 @@ test("buildSessionRestorePayload deeply allowlists serial config fields", () => 
     localEcho: true,
     lineMode: true,
     backspaceBehavior: "ctrl-h",
+    byteOrientedBackspace: false,
   });
 });
 
@@ -330,6 +351,92 @@ test("sanitizeSessionRestorePayload prunes invalid workspace panes and drops emp
   assert.deepEqual(sanitized.workspaces[0].focusSessionOrder, ["s1"]);
   assert.deepEqual(sanitized.tabOrder, ["ws-1"]);
   assert.equal(sanitized.activeTabId, "ws-1");
+});
+
+test("an empty workspace (all members closed) restores with the same id (#4098 phase 2)", () => {
+  const sanitized = sanitizeSessionRestorePayload({
+    version: 1,
+    savedAt: 1,
+    activeTabId: "ws-1",
+    tabOrder: ["ws-1"],
+    sessions: [],
+    workspaces: [{
+      id: "ws-1",
+      title: "Workspace",
+      root: {
+        id: "empty-root",
+        type: "split",
+        direction: "vertical",
+        children: [],
+        sizes: [],
+      },
+      anchorChatId: "chat-1",
+    }],
+  });
+
+  assert.equal(sanitized.workspaces.length, 1);
+  assert.equal(sanitized.workspaces[0].id, "ws-1");
+  assert.equal(sanitized.workspaces[0].root.type, "split");
+  assert.deepEqual(
+    sanitized.workspaces[0].root.type === "split" ? sanitized.workspaces[0].root.children : null,
+    [],
+  );
+  assert.equal(sanitized.workspaces[0].focusedSessionId, undefined);
+  assert.equal(sanitized.workspaces[0].anchorChatId, "chat-1");
+  assert.deepEqual(sanitized.tabOrder, ["ws-1"]);
+  assert.equal(sanitized.activeTabId, "ws-1");
+});
+
+test("a workspace whose member sessions are unrestorable is still dropped", () => {
+  const sanitized = sanitizeSessionRestorePayload({
+    version: 1,
+    savedAt: 1,
+    activeTabId: "vault",
+    tabOrder: ["ws-1"],
+    sessions: [],
+    workspaces: [{
+      id: "ws-1",
+      title: "Workspace",
+      root: {
+        id: "split-1",
+        type: "split",
+        direction: "vertical",
+        children: [{ id: "pane-1", type: "pane", sessionId: "s1" }],
+        sizes: [1],
+      },
+    }],
+  });
+
+  assert.equal(sanitized.workspaces.length, 0);
+  assert.deepEqual(sanitized.tabOrder, []);
+  assert.equal(sanitized.activeTabId, "vault");
+});
+
+test("anchorChatId survives the snapshot roundtrip and drops invalid values", () => {
+  const payload = buildSessionRestorePayload({
+    sessions: [session("s1", "ws-1")],
+    workspaces: [
+      {
+        id: "ws-1",
+        title: "Workspace",
+        root: { id: "pane-1", type: "pane", sessionId: "s1" },
+        focusedSessionId: "s1",
+        anchorChatId: "chat-1",
+      },
+      {
+        id: "ws-2",
+        title: "Workspace",
+        root: { id: "empty-root", type: "split", direction: "vertical", children: [], sizes: [] },
+        anchorChatId: "",
+      },
+    ],
+    tabOrder: ["ws-1", "ws-2"],
+    activeTabId: "ws-1",
+    now: 123,
+  });
+
+  assert.equal(payload.workspaces[0].anchorChatId, "chat-1");
+  assert.equal(payload.workspaces[1].anchorChatId, undefined);
 });
 
 test("sanitizeSessionRestorePayload preserves explicit workspace autoTitle across restore", () => {
@@ -862,3 +969,209 @@ test("resolveInheritedCwdIntent: skips mosh/et and network devices and bad paths
 test("resolveInheritedCwdIntent: skips windows local shells", () => {
   assert.equal(resolveInheritedCwdIntent({ session: { protocol: "local", shellType: "powershell", cwd: "/x" }, isNetworkDevice: false }), null);
 });
+
+test("restore retains an explicit backend-default local shell snapshot", () => {
+  const payload = buildSessionRestorePayload({
+    sessions: [{ ...session("local-default"), protocol: "local", localShell: "", localShellArgs: [], localStartDir: "~" }],
+    workspaces: [], tabOrder: [], activeTabId: "local-default", now: 123,
+  });
+  const restored = sanitizeSessionRestorePayload(JSON.parse(JSON.stringify(payload)));
+  assert.equal(restored.sessions[0].localShell, "");
+  assert.deepEqual(restored.sessions[0].localShellArgs, []);
+  assert.equal(restored.sessions[0].localStartDir, "~");
+});
+
+test("restore retains absent local display snapshots while legacy fields remain absent", () => {
+  const payload = buildSessionRestorePayload({
+    sessions: [
+      { ...session("empty-display"), protocol: "local", localShellName: "", localShellIcon: "" },
+      { ...session("named-display"), protocol: "local", localShellName: "Bash", localShellIcon: "bash" },
+      { ...session("legacy-display"), protocol: "local" },
+    ],
+    workspaces: [], tabOrder: [], activeTabId: "empty-display", now: 123,
+  });
+  const restored = sanitizeSessionRestorePayload(JSON.parse(JSON.stringify(payload)));
+  assert.equal(restored.sessions[0].localShellName, "");
+  assert.equal(restored.sessions[0].localShellIcon, "");
+  assert.equal(restored.sessions[1].localShellName, "Bash");
+  assert.equal(restored.sessions[1].localShellIcon, "bash");
+  assert.equal(restored.sessions[2].localShellName, undefined);
+  assert.equal(restored.sessions[2].localShellIcon, undefined);
+});
+
+test("a moved pane tree (#4037) roundtrips through the restore snapshot", () => {
+  const movedRoot = movePaneInWorkspace(
+    {
+      id: "split-1",
+      type: "split",
+      direction: "vertical",
+      children: [
+        { id: "pane-1", type: "pane", sessionId: "s1" },
+        { id: "pane-2", type: "pane", sessionId: "s2" },
+        { id: "pane-3", type: "pane", sessionId: "s3" },
+      ],
+      sizes: [1, 1, 1],
+    },
+    "s3",
+    { direction: "vertical", position: "left", targetSessionId: "s1" },
+  );
+
+  const sanitized = sanitizeSessionRestorePayload(
+    JSON.parse(JSON.stringify({
+      version: 1,
+      savedAt: 1,
+      activeTabId: "ws-1",
+      tabOrder: ["ws-1"],
+      sessions: [session("s1", "ws-1"), session("s2", "ws-1"), session("s3", "ws-1")],
+      workspaces: [{
+        id: "ws-1",
+        title: "Workspace",
+        root: movedRoot,
+        focusedSessionId: "s1",
+        focusSessionOrder: ["s1", "s2", "s3"],
+        anchorChatId: "chat-1",
+      }],
+    })),
+  );
+
+  assert.equal(sanitized.workspaces.length, 1);
+  const restored = sanitized.workspaces[0];
+  assert.equal(restored.id, "ws-1");
+  assert.equal(restored.anchorChatId, "chat-1");
+  assert.deepEqual(collectSessionIds(restored.root), ["s3", "s1", "s2"], "moved order survives the roundtrip");
+  // The inner split the move created keeps its shape (s3 sibling of s1).
+  assert.equal(restored.root.type, "split");
+  if (restored.root.type !== "split") return;
+  assert.equal(restored.root.children[0].type, "split");
+  assert.equal(restored.root.children[0].type === "split"
+    ? collectSessionIds(restored.root.children[0]).join(",")
+    : "", "s3,s1");
+});
+
+test("sessionRestore preserves vnc and rdp sessions with sanitized configs and companion flag", () => {
+  const payload = buildSessionRestorePayload({
+    sessions: [
+      {
+        ...session("rdp-1"),
+        protocol: "rdp",
+        port: 3389,
+        username: "Administrator",
+        rdpConfig: {
+          port: 3389,
+          domain: "CORP",
+          resolutionMode: "dynamic",
+          audioEnabled: true,
+          password: "must-be-stripped",
+        } as TerminalSession["rdpConfig"],
+      },
+      {
+        ...session("vnc-1"),
+        protocol: "vnc",
+        port: 5901,
+        username: "",
+        remoteDesktopCompanion: true,
+        vncConfig: {
+          enabled: true,
+          port: 5901,
+          scalingMode: "fit",
+          viewOnly: true,
+          password: "must-be-stripped",
+        } as TerminalSession["vncConfig"],
+      },
+    ],
+    workspaces: [],
+    tabOrder: ["rdp-1", "vnc-1"],
+    activeTabId: "rdp-1",
+    now: 500,
+  });
+
+  const roundtripped = sanitizeSessionRestorePayload(JSON.parse(JSON.stringify(payload)));
+  assert.equal(roundtripped.sessions.length, 2);
+  assert.equal(roundtripped.sessions[0].protocol, "rdp");
+  assert.deepEqual(roundtripped.sessions[0].rdpConfig, {
+    port: 3389,
+    domain: "CORP",
+    resolutionMode: "dynamic",
+    audioEnabled: true,
+  });
+  assert.equal("password" in (roundtripped.sessions[0].rdpConfig ?? {}), false);
+
+  assert.equal(roundtripped.sessions[1].protocol, "vnc");
+  assert.equal(roundtripped.sessions[1].username, "");
+  assert.equal(roundtripped.sessions[1].remoteDesktopCompanion, true);
+  assert.deepEqual(roundtripped.sessions[1].vncConfig, {
+    enabled: true,
+    port: 5901,
+    scalingMode: "fit",
+    viewOnly: true,
+  });
+  assert.equal("password" in (roundtripped.sessions[1].vncConfig ?? {}), false);
+
+  assert.equal(
+    shouldAttemptRestoreCwd({
+      enabled: true,
+      session: { ...roundtripped.sessions[0], lastCwd: "/home/admin" },
+      isNetworkDevice: false,
+    }),
+    false,
+  );
+});
+
+test("buildSessionRestorePayload preserves workspace identity and anchorChatId when omitting only external MCP panes", () => {
+  const payload = buildSessionRestorePayload({
+    sessions: [
+      { ...session("ai-1", "ws-anchor"), externalMcpOwned: true },
+      session("user-1", "ws-mixed"),
+      { ...session("ai-2", "ws-mixed"), externalMcpOwned: true },
+    ],
+    workspaces: [
+      {
+        id: "ws-anchor",
+        title: "Pinned Workspace",
+        autoTitle: false,
+        anchorChatId: "chat-anchor-1",
+        focusedSessionId: "ai-1",
+        focusSessionOrder: ["ai-1"],
+        root: { id: "pane-ai-1", type: "pane", sessionId: "ai-1" },
+      },
+      {
+        id: "ws-mixed",
+        title: "Mixed Workspace",
+        focusedSessionId: "ai-2",
+        focusSessionOrder: ["user-1", "ai-2"],
+        root: {
+          id: "split-mixed",
+          type: "split",
+          direction: "vertical",
+          children: [
+            { id: "pane-u1", type: "pane", sessionId: "user-1" },
+            { id: "pane-a2", type: "pane", sessionId: "ai-2" },
+          ],
+          sizes: [0.5, 0.5],
+        },
+      },
+    ],
+    tabOrder: ["ws-anchor", "ws-mixed"],
+    activeTabId: "ws-anchor",
+    now: 600,
+  });
+
+  assert.deepEqual(payload.sessions.map((s) => s.id), ["user-1"]);
+  assert.deepEqual(payload.workspaces.map((w) => w.id), ["ws-anchor", "ws-mixed"]);
+  const preserved = payload.workspaces[0];
+  assert.equal(preserved.title, "Pinned Workspace");
+  assert.equal(preserved.autoTitle, false);
+  assert.equal(preserved.anchorChatId, "chat-anchor-1");
+  assert.equal(preserved.root.type, "split");
+  assert.deepEqual(preserved.root.children, []);
+  assert.equal(preserved.focusedSessionId, undefined);
+  assert.deepEqual(preserved.focusSessionOrder, []);
+  assert.deepEqual(payload.tabOrder, ["ws-anchor", "ws-mixed"]);
+  assert.equal(payload.activeTabId, "ws-anchor");
+
+  const mixed = payload.workspaces[1];
+  assert.equal(mixed.root.type, "pane");
+  assert.equal(mixed.root.sessionId, "user-1");
+  assert.equal(mixed.focusedSessionId, "user-1");
+});
+

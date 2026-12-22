@@ -41,6 +41,28 @@ test('buildVaultHostMergeKey treats group as part of session identity', () => {
   );
 });
 
+test('buildVaultHostMergeKey normalizes the local-shell default port', () => {
+  // Vault-editor local hosts omit `port`; CSV export/import round-trips store
+  // the effective default (22). Both forms must dedupe as the same entry.
+  const localBase = {
+    hostname: 'localhost',
+    username: '',
+    protocol: 'local' as const,
+    group: 'lan',
+    os: 'windows' as const,
+    localShellName: 'PowerShell',
+  };
+  assert.equal(
+    buildVaultHostMergeKey({ ...localBase }),
+    buildVaultHostMergeKey({ ...localBase, port: 22 }),
+  );
+  // An explicit non-default port is still a distinct identity.
+  assert.notEqual(
+    buildVaultHostMergeKey({ ...localBase, port: 2222 }),
+    buildVaultHostMergeKey({ ...localBase, port: 22 }),
+  );
+});
+
 test('buildVaultHostFromDraft maps minimal unstructured fields to a vault host', () => {
   const built = buildVaultHostFromDraft({
     hostname: '192.168.1.10',
@@ -149,7 +171,7 @@ test('buildVaultHostFromDraft rejects an unsupported protocol instead of using S
 
   assert.equal(built.ok, false);
   if (built.ok) return;
-  assert.match(built.error, /ssh, telnet, or local/i);
+  assert.match(built.error, /ssh, telnet, local, rdp, or vnc/i);
 });
 
 test('buildVaultHostFromDraft rejects hostnames containing internal whitespace', () => {
@@ -667,7 +689,7 @@ test('applyVaultHostUpdate applies and clears advanced connection settings', () 
   assert.equal(cleared.ok, true);
   if (!cleared.ok) return;
   assert.deepEqual(cleared.updatedHost.hostChain, { hostIds: [] });
-  assert.equal(cleared.updatedHost.proxyProfileId, '');
+  assert.equal(cleared.updatedHost.proxyProfileId, undefined);
   assert.equal(cleared.updatedHost.startupCommand, '');
   assert.equal(cleared.updatedHost.startupCommandRunMode, undefined);
   assert.deepEqual(cleared.updatedHost.environmentVariables, []);
@@ -694,6 +716,49 @@ test('applyVaultHostUpdate stores startup command rules mode', () => {
     { expect: '', send: 'ssh jingyang@192.168.0.127' },
     { expect: 'password:', send: 'secret' },
   ]);
+});
+
+const proxyUpdateProfile: ProxyProfile = {
+  id: 'proxy-1', label: 'proxy', config: { type: 'socks5', host: '127.0.0.1', port: 1080 }, createdAt: 1,
+};
+const proxyUpdateHost = (overrides: Partial<Host> = {}): Host => ({
+  id: 'host-1', label: 'host', hostname: 'host.example.com', username: 'root', tags: [], os: 'linux',
+  ...overrides,
+});
+const updateProxy = (host: Host, patch: VaultHostUpdatePatch) => applyVaultHostUpdate(
+  [host], [], host.id, patch, { proxyProfiles: [proxyUpdateProfile] },
+);
+const proxyOptions = { validProxyProfileIds: new Set([proxyUpdateProfile.id]), globalProxyProfileId: '' };
+
+test('applyVaultHostUpdate selecting a proxy profile replaces an explicit direct choice', () => {
+  const result = updateProxy(
+    proxyUpdateHost({ directProxy: true }),
+    { proxyProfileId: proxyUpdateProfile.id },
+  );
+  assert.equal(result.ok, true);
+  if (!result.ok) return;
+  assert.equal(result.updatedHost.proxyProfileId, proxyUpdateProfile.id);
+  assert.equal(result.updatedHost.directProxy, undefined);
+  assert.equal(result.updatedHost.proxyConfig, undefined);
+  assert.equal(applyGroupDefaults(result.updatedHost, {}, proxyOptions).proxyProfileId, proxyUpdateProfile.id);
+});
+
+test('applyVaultHostUpdate clearing the proxy removes every host proxy setting so group proxies apply', () => {
+  const groupProxyConfig = { type: 'http' as const, host: 'group-proxy.example.com', port: 3128 };
+  for (const current of [
+    proxyUpdateHost({ proxyProfileId: proxyUpdateProfile.id }),
+    proxyUpdateHost({ proxyConfig: { type: 'http', host: 'host-proxy.example.com', port: 8080 } }),
+    proxyUpdateHost({ directProxy: true }),
+  ]) {
+    const result = updateProxy(current, { proxyProfileId: '' });
+    assert.equal(result.ok, true, JSON.stringify(current));
+    if (!result.ok) continue;
+    assert.equal(result.updatedHost.proxyProfileId, undefined);
+    assert.equal(result.updatedHost.proxyConfig, undefined);
+    assert.equal(result.updatedHost.directProxy, undefined);
+    const effective = applyGroupDefaults(result.updatedHost, { proxyConfig: groupProxyConfig }, proxyOptions);
+    assert.deepEqual(effective.proxyConfig, groupProxyConfig);
+  }
 });
 
 test('applyVaultHostUpdate rejects malformed advanced connection settings', () => {
@@ -731,6 +796,7 @@ test('applyVaultHostUpdate rejects malformed advanced connection settings', () =
     { patch: { serialConfig: { path: '/dev/ttyUSB0', baudRate: 9600, localEcho: 'maybe' } }, error: /localEcho/i },
     { patch: { serialConfig: { path: '/dev/ttyUSB0', baudRate: 9600, lineMode: 'maybe' } }, error: /lineMode/i },
     { patch: { serialConfig: { path: '/dev/ttyUSB0', baudRate: 9600, backspaceBehavior: 'bad' } }, error: /backspaceBehavior/i },
+    { patch: { serialConfig: { path: '/dev/ttyUSB0', baudRate: 9600, byteOrientedBackspace: 'maybe' } }, error: /byteOrientedBackspace/i },
   ];
 
   for (const entry of cases) {
@@ -873,6 +939,35 @@ test('applyVaultHostUpdate preserves serial Backspace override semantics', () =>
     assert.equal(updated.ok, true);
     if (!updated.ok) continue;
     assert.equal(updated.updatedHost.serialConfig?.backspaceBehavior, backspaceBehavior);
+  }
+});
+
+test('applyVaultHostUpdate preserves serial byteOrientedBackspace semantics', () => {
+  for (const byteOrientedBackspace of [true, false, undefined] as const) {
+    const host: Host = {
+      id: `serial-${byteOrientedBackspace ?? 'inherited'}`,
+      label: 'serial',
+      hostname: 'serial',
+      username: '',
+      protocol: 'serial',
+      tags: [],
+      os: 'linux',
+      serialConfig: {
+        path: '/dev/ttyUSB0',
+        baudRate: 9600,
+        ...(byteOrientedBackspace !== undefined ? { byteOrientedBackspace } : {}),
+      },
+    };
+
+    const updated = applyVaultHostUpdate([host], [], host.id, {
+      serialConfig: { path: '/dev/ttyUSB0', baudRate: 115200 },
+    });
+    assert.equal(updated.ok, true);
+    if (!updated.ok) continue;
+    assert.equal(
+      updated.updatedHost.serialConfig?.byteOrientedBackspace,
+      byteOrientedBackspace,
+    );
   }
 });
 
@@ -1969,4 +2064,71 @@ test('applyVaultHostDelete keeps jump hosts referenced by empty group defaults',
 
   assert.equal(result.ok, false);
   if (!result.ok) assert.match(result.error, /still used as a group jump host/i);
+});
+
+
+test('new SSH hosts explicitly use standard interactive input', () => {
+  const created = buildVaultHostFromDraft({ hostname: 'localhost', username: 'user' });
+  assert.equal(created.ok, true);
+  if (created.ok) assert.equal(created.host.sshInputCompatibility, false);
+});
+
+test('buildVaultHostFromDraft creates standalone RDP and VNC hosts with proper defaults and allows SSH jump chains', () => {
+  const rdpBuilt = buildVaultHostFromDraft({
+    hostname: '10.0.0.50',
+    protocol: 'rdp',
+    password: 'secret',
+  });
+  assert.equal(rdpBuilt.ok, true);
+  if (!rdpBuilt.ok) return;
+  assert.equal(rdpBuilt.host.protocol, 'rdp');
+  assert.equal(rdpBuilt.host.port, 3389);
+  assert.equal(rdpBuilt.host.os, 'windows');
+  assert.equal(rdpBuilt.host.username, '');
+  assert.deepEqual(rdpBuilt.host.tags, []);
+  assert.equal(rdpBuilt.host.authMethod, 'password');
+
+  const vncBuilt = buildVaultHostFromDraft({
+    hostname: '10.0.0.51',
+    protocol: 'vnc',
+    password: 'vnc-secret',
+  });
+  assert.equal(vncBuilt.ok, true);
+  if (!vncBuilt.ok) return;
+  assert.equal(vncBuilt.host.protocol, 'vnc');
+  assert.equal(vncBuilt.host.port, 5900);
+  assert.equal(vncBuilt.host.username, '');
+  assert.equal(vncBuilt.host.authMethod, 'password');
+
+  const jumpHost: Host = {
+    id: 'jump-1',
+    label: 'Bastion',
+    hostname: 'bastion.example.com',
+    port: 22,
+    username: 'ops',
+    protocol: 'ssh',
+    tags: [],
+    os: 'linux',
+  };
+
+  // RDP host can use an SSH jump host in hostChain
+  const rdpWithJump = applyVaultHostUpdate(
+    [jumpHost, rdpBuilt.host],
+    [],
+    rdpBuilt.host.id,
+    { jumpHostIds: [jumpHost.id] },
+  );
+  assert.equal(rdpWithJump.ok, true);
+  if (rdpWithJump.ok) {
+    assert.deepEqual(rdpWithJump.updatedHost.hostChain, { hostIds: [jumpHost.id] });
+  }
+
+  // RDP/VNC hosts cannot serve as jump hosts themselves
+  const sshUsingRdpJump = applyVaultHostUpdate(
+    [jumpHost, rdpBuilt.host],
+    [],
+    jumpHost.id,
+    { jumpHostIds: [rdpBuilt.host.id] },
+  );
+  assert.equal(sshUsingRdpJump.ok, false);
 });

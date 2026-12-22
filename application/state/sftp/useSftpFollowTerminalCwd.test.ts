@@ -85,6 +85,60 @@ test("first-open follow uses a fresh terminal cwd instead of the cached home pat
   await act(async () => renderer?.unmount());
 });
 
+test("first-open follow stays put when the terminal cwd is still an unresolved ~", async () => {
+  const navigatedPaths: string[] = [];
+  const connection = {
+    id: "conn-1",
+    hostId: "host-1",
+    currentPath: "/root",
+    homeDir: "/root",
+    status: "connected",
+    isLocal: false,
+  };
+  const sftpRef = {
+    current: {
+      leftPane: { connection, loading: false },
+      navigateTo: async (_side: "left", path: string) => {
+        navigatedPaths.push(path);
+        connection.currentPath = path;
+        return "reached" as const;
+      },
+    },
+  };
+  let renderer: ReactTestRenderer | null = null;
+
+  function Probe() {
+    useSftpFollowTerminalCwd({
+      activeSessionId: "session-1",
+      activeTerminalCwd: "~",
+      canFollowTerminalCwd: true,
+      connectionId: connection.id,
+      connectionIsLocal: connection.isLocal,
+      connectionLoading: false,
+      connectionPath: connection.currentPath,
+      connectionStatus: connection.status,
+      effectiveFollowTerminalCwd: true,
+      followTerminalCwdHost: host,
+      hasActiveWork: false,
+      isVisible: true,
+      ownerPanelOpen: true,
+      onGetTerminalCwd: async () => "~",
+      onPendingFollowOverride: () => {},
+      sftpRef,
+    });
+    return null;
+  }
+
+  await act(async () => {
+    renderer = create(React.createElement(Probe));
+    await new Promise((resolve) => setImmediate(resolve));
+  });
+
+  assert.deepEqual(navigatedPaths, []);
+  assert.equal(connection.currentPath, "/root");
+  await act(async () => renderer?.unmount());
+});
+
 test("first-open follow does not use a stale cached cwd while the fresh probe is pending", async () => {
   let resolveCwd: ((cwd: string) => void) | null = null;
   const navigatedPaths: string[] = [];
@@ -577,8 +631,12 @@ test("the command-submit cwd invalidation does not fight the real cwd publicatio
   await act(async () => renderer?.unmount());
 });
 
-test("an in-flight follow probe cannot navigate after the focused session changes", async () => {
+test("regular follow waits for trusted live cwd instead of polling after command clear", async () => {
+  // Regression for #3588: command submit clears cwd to null and schedules a
+  // backend-strict probe. Auto-follow must not preferFreshBackend-poll in that
+  // gap — that race aborted the navigate and left the panel stuck.
   const navigatedPaths: string[] = [];
+  let probeCalls = 0;
   const connection = {
     id: "conn-1",
     hostId: "host-1",
@@ -597,20 +655,15 @@ test("an in-flight follow probe cannot navigate after the focused session change
       },
     },
   };
-  let activeSessionId = "session-a";
   let activeTerminalCwd: string | null = "/home/alice";
-  let resolveCwd: ((cwd: string) => void) | null = null;
-  let deferProbe = false;
+  let activeTerminalCwdTrusted = false;
   let renderer: ReactTestRenderer | null = null;
-  const onGetTerminalCwd = () => {
-    if (!deferProbe) return Promise.resolve("/root/session-a");
-    return new Promise<string>((resolve) => { resolveCwd = resolve; });
-  };
 
   function Probe() {
     useSftpFollowTerminalCwd({
-      activeSessionId,
+      activeSessionId: "session-1",
       activeTerminalCwd,
+      activeTerminalCwdTrusted,
       canFollowTerminalCwd: true,
       connectionId: connection.id,
       connectionIsLocal: connection.isLocal,
@@ -622,7 +675,11 @@ test("an in-flight follow probe cannot navigate after the focused session change
       hasActiveWork: false,
       isVisible: true,
       ownerPanelOpen: true,
-      onGetTerminalCwd,
+      onGetTerminalCwd: async () => {
+        probeCalls += 1;
+        // First-open may probe; keep the pane where it already is.
+        return connection.currentPath;
+      },
       onPendingFollowOverride: () => {},
       sftpRef,
     });
@@ -633,24 +690,165 @@ test("an in-flight follow probe cannot navigate after the focused session change
     renderer = create(React.createElement(Probe));
     await new Promise((resolve) => setImmediate(resolve));
   });
-  assert.deepEqual(navigatedPaths, ["/root/session-a"]);
+  const probesAfterOpen = probeCalls;
+  assert.ok(probesAfterOpen >= 1, "first-open sync still probes");
+  assert.deepEqual(navigatedPaths, []);
 
-  // An untrusted live cwd still resolves the target through a fresh probe.
-  deferProbe = true;
-  activeTerminalCwd = "/var/log";
+  // Command-submit style clear: no trusted cwd yet.
+  activeTerminalCwd = null;
+  activeTerminalCwdTrusted = false;
   await act(async () => {
     renderer?.update(React.createElement(Probe));
     await new Promise((resolve) => setImmediate(resolve));
   });
-  assert.ok(resolveCwd);
+  assert.equal(probeCalls, probesAfterOpen, "regular follow must not poll while cwd is cleared");
+  assert.deepEqual(navigatedPaths, []);
 
-  activeSessionId = "session-b";
-  await act(async () => renderer?.update(React.createElement(Probe)));
+  // Post-command backend-strict (or OSC 7) publishes a trusted live cwd.
+  activeTerminalCwd = "/etc";
+  activeTerminalCwdTrusted = true;
   await act(async () => {
-    resolveCwd?.("/var/log");
+    renderer?.update(React.createElement(Probe));
     await new Promise((resolve) => setImmediate(resolve));
   });
-
-  assert.deepEqual(navigatedPaths, ["/root/session-a"]);
+  assert.deepEqual(navigatedPaths, ["/etc"]);
+  assert.equal(probeCalls, probesAfterOpen, "trusted live cwd must navigate without another poll");
   await act(async () => renderer?.unmount());
+});
+
+const wslHost = {
+  ...host,
+  id: "wsl-ubuntu-22-04",
+  protocol: "local",
+  localShell: "wsl.exe",
+  localShellArgs: ["-d", "Ubuntu-22.04"],
+} as Host;
+const wslRoot = "\\\\wsl.localhost\\Ubuntu-22.04";
+
+async function mountLocalFollow(options: {
+  wslLocalHost?: Host;
+  followEnabled?: boolean;
+  freshCwd?: string | null;
+}) {
+  const connection = {
+    id: "local-conn",
+    currentPath: options.wslLocalHost ? wslRoot : "C:\\Users\\trum",
+    homeDir: "C:\\Users\\trum",
+    status: "connected",
+    isLocal: true,
+  };
+  const navigatedPaths: string[] = [];
+  const requestedOptions: unknown[] = [];
+  const sftpRef = {
+    current: {
+      leftPane: { connection, loading: false },
+      navigateTo: async (_side: "left", path: string, navigation?: { shouldApply?: () => boolean }) => {
+        if (navigation?.shouldApply && !navigation.shouldApply()) return "aborted" as const;
+        navigatedPaths.push(path);
+        connection.currentPath = path;
+        return "reached" as const;
+      },
+    },
+  };
+  let activeTerminalCwd: string | null = null;
+  let freshCwd = options.freshCwd ?? null;
+  let actions: ReturnType<typeof useSftpFollowTerminalCwd>;
+  const onGetTerminalCwd = async (request: unknown) => {
+    requestedOptions.push(request);
+    return freshCwd;
+  };
+  function Probe() {
+    actions = useSftpFollowTerminalCwd({
+      wslLocalHost: options.wslLocalHost,
+      focusedSessionId: "local-terminal",
+      activeTerminalCwd,
+      activeTerminalCwdTrusted: !!activeTerminalCwd,
+      canFollowTerminalCwd: true,
+      connectionId: connection.id,
+      connectionIsLocal: true,
+      connectionLoading: false,
+      connectionPath: connection.currentPath,
+      connectionStatus: connection.status,
+      effectiveFollowTerminalCwd: options.followEnabled ?? true,
+      followTerminalCwdHost: options.wslLocalHost ?? null,
+      hasActiveWork: false,
+      isVisible: true,
+      ownerPanelOpen: true,
+      onGetTerminalCwd,
+      onPendingFollowOverride: () => {},
+      sftpRef,
+    });
+    return null;
+  }
+  let renderer: ReactTestRenderer;
+  await act(async () => { renderer = create(React.createElement(Probe)); });
+  return {
+    connection,
+    navigatedPaths,
+    requestedOptions,
+    async updateCwd(cwd: string | null) {
+      activeTerminalCwd = cwd;
+      await act(async () => { renderer.update(React.createElement(Probe)); });
+    },
+    async goTo(cwd: string | null) {
+      freshCwd = cwd;
+      await act(async () => { await actions.handleGoToTerminalCwd(); });
+    },
+    async unmount() { await act(async () => renderer.unmount()); },
+  };
+}
+
+test("WSL local first-open and auto-follow map cwd and preserve manually browsed paths", async () => {
+  const pane = await mountLocalFollow({ wslLocalHost: wslHost, freshCwd: "/home/vastbase" });
+  try {
+    assert.deepEqual(pane.navigatedPaths, [`${wslRoot}\\home\\vastbase`]);
+    assert.deepEqual(pane.requestedOptions, [{
+      preferFreshBackend: true, allowRendererFallback: false, requireActiveShellCwd: true,
+    }]);
+    await pane.updateCwd("/etc");
+    assert.deepEqual(pane.navigatedPaths, [`${wslRoot}\\home\\vastbase`, `${wslRoot}\\etc`]);
+    pane.connection.currentPath = "D:\\manual";
+    await pane.updateCwd("/etc");
+    assert.equal(pane.navigatedPaths.length, 2, "mapped handled cwd must not recapture manual browsing");
+    await pane.updateCwd("/mnt/c/Users/trum");
+    assert.equal(pane.connection.currentPath, "C:\\Users\\trum");
+  } finally { await pane.unmount(); }
+});
+
+test("manual WSL go-to maps Linux and drive mounts even with follow disabled", async () => {
+  const pane = await mountLocalFollow({ wslLocalHost: wslHost, followEnabled: false });
+  try {
+    assert.deepEqual(pane.requestedOptions, []);
+    await pane.goTo("/home/vastbase/project");
+    assert.equal(pane.connection.currentPath, `${wslRoot}\\home\\vastbase\\project`);
+    await pane.goTo("~/src");
+    assert.equal(pane.connection.currentPath, `${wslRoot}\\home\\vastbase\\src`);
+    await pane.goTo("/mnt/d/work");
+    assert.equal(pane.connection.currentPath, "D:\\work");
+    await pane.goTo(null);
+    assert.equal(pane.navigatedPaths.length, 3, "no live cwd leaves the pane in place");
+  } finally { await pane.unmount(); }
+});
+
+test("WSL without a real distro name skips Linux go-to instead of using the slug", async () => {
+  const pane = await mountLocalFollow({
+    wslLocalHost: { ...wslHost, localShellArgs: undefined }, followEnabled: false,
+  });
+  try {
+    await pane.goTo("/home/vastbase");
+    assert.deepEqual(pane.navigatedPaths, []);
+    await pane.goTo("/mnt/c/Users/trum");
+    assert.equal(pane.connection.currentPath, "C:\\Users\\trum");
+  } finally { await pane.unmount(); }
+});
+
+test("ordinary local panes cannot first-open or auto-follow; manual Windows cwd still works", async () => {
+  const pane = await mountLocalFollow({ freshCwd: "/home/vastbase" });
+  try {
+    assert.deepEqual(pane.requestedOptions, []);
+    await pane.updateCwd("C:\\work");
+    assert.deepEqual(pane.navigatedPaths, []);
+    await pane.goTo("C:\\work");
+    assert.deepEqual(pane.navigatedPaths, ["C:\\work"]);
+  } finally { await pane.unmount(); }
 });

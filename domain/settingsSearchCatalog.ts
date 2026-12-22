@@ -33,9 +33,16 @@ export const SYNC_SETTINGS_SUB_TAB_IDS = ["providers", "status"] as const;
 
 export type SyncSettingsSubTabId = (typeof SYNC_SETTINGS_SUB_TAB_IDS)[number];
 
+export type SettingsPlatform = "mac" | "win" | "linux";
+
 export type SettingsSearchEntry = {
   /** Stable id; also used as `data-settings-anchor` on the target element. */
   id: string;
+  /**
+   * Already-mounted parent to highlight when a prerequisite setting is off and
+   * this entry's own anchor is not in the DOM.
+   */
+  fallbackAnchorId?: string;
   tab: SettingsTabId;
   /** Nested AI settings tab when `tab === "ai"`. */
   aiSubTab?: AISettingsSubTabId;
@@ -49,7 +56,32 @@ export type SettingsSearchEntry = {
   sectionKey?: string;
   /** Extra English/Chinese aliases that are not full i18n strings. */
   keywords?: readonly string[];
+  /**
+   * Platforms where the destination actually renders. Omit for cross-platform
+   * entries. Entries must not be offered on a platform whose settings UI hides
+   * the anchor, otherwise search jumps to a tab with nothing to highlight.
+   */
+  platforms?: readonly SettingsPlatform[];
 };
+
+/** Resolve the host platform in the same terms the settings UI branches on. */
+export function resolveSettingsPlatform(
+  platform?: string,
+): SettingsPlatform {
+  const value = platform
+    ?? (typeof navigator !== "undefined" ? navigator.platform : "");
+  if (/mac|iphone|ipad/i.test(value)) return "mac";
+  if (/win/i.test(value)) return "win";
+  return "linux";
+}
+
+export function isSettingsEntryAvailableOn(
+  entry: SettingsSearchEntry,
+  platform: SettingsPlatform,
+): boolean {
+  if (!entry.platforms?.length) return true;
+  return entry.platforms.includes(platform);
+}
 
 const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
   // Application
@@ -116,6 +148,14 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     labelKey: "settings.appearance.terminalBackground",
     descriptionKey: "settings.appearance.terminalBackground.image.desc",
     keywords: ["wallpaper", "background image", "opacity", "blur", "背景图", "壁纸", "透明度"],
+  },
+  {
+    id: "appearance-window-background-blur",
+    tab: "appearance",
+    labelKey: "settings.appearance.windowBackgroundBlur",
+    descriptionKey: "settings.appearance.windowBackgroundBlur.desc",
+    keywords: ["blur", "frosted glass", "vibrancy", "模糊", "毛玻璃"],
+    platforms: ["mac"],
   },
   {
     id: "appearance-theme",
@@ -189,6 +229,27 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.vault.title",
   },
   {
+    id: "appearance-vault-notes-font",
+    tab: "appearance",
+    labelKey: "settings.vault.notesFont",
+    descriptionKey: "settings.vault.notesFontDesc",
+    sectionKey: "settings.vault.title",
+  },
+  {
+    id: "appearance-vault-notes-font-size",
+    tab: "appearance",
+    labelKey: "settings.vault.notesFontSize",
+    descriptionKey: "settings.vault.notesFontSizeDesc",
+    sectionKey: "settings.vault.title",
+  },
+  {
+    id: "appearance-vault-notes-code-font-size",
+    tab: "appearance",
+    labelKey: "settings.vault.notesCodeFontSize",
+    descriptionKey: "settings.vault.notesCodeFontSizeDesc",
+    sectionKey: "settings.vault.title",
+  },
+  {
     id: "appearance-custom-css",
     tab: "appearance",
     labelKey: "settings.appearance.customCss",
@@ -248,6 +309,13 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.terminal.section.font",
   },
   {
+    id: "terminal-font-ligatures",
+    tab: "terminal",
+    labelKey: "settings.terminal.font.ligatures",
+    descriptionKey: "settings.terminal.font.ligatures.desc",
+    sectionKey: "settings.terminal.section.font",
+  },
+  {
     id: "terminal-font-line-padding",
     tab: "terminal",
     labelKey: "settings.terminal.font.linePadding",
@@ -260,11 +328,20 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     labelKey: "settings.terminal.font.emulationType",
     sectionKey: "settings.terminal.section.font",
   },
+
   {
     id: "terminal-cursor-style",
     tab: "terminal",
     labelKey: "settings.terminal.cursor.style",
     sectionKey: "settings.terminal.section.cursor",
+  },
+  {
+    id: "terminal-cursor-bar-width",
+    tab: "terminal",
+    labelKey: "settings.terminal.cursor.barWidth",
+    descriptionKey: "settings.terminal.cursor.barWidth.desc",
+    sectionKey: "settings.terminal.section.cursor",
+    keywords: ["bar cursor", "cursor width", "vi", "vim", "竖线光标", "光标粗细"],
   },
   {
     id: "terminal-cursor-blink",
@@ -332,6 +409,20 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.terminal.section.behavior",
   },
   {
+    id: "terminal-right-click-long-press-menu",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.rightClick.longPressMenu",
+    descriptionKey: "settings.terminal.behavior.rightClick.longPressMenu.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-right-click-fullscreen-menu",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.rightClick.fullscreenMenu",
+    descriptionKey: "settings.terminal.behavior.rightClick.fullscreenMenu.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
     id: "terminal-copy-on-select",
     tab: "terminal",
     labelKey: "settings.terminal.behavior.copyOnSelect",
@@ -374,10 +465,45 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.terminal.section.behavior",
   },
   {
+    id: "terminal-confirm-multiline-paste",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.confirmMultilinePaste",
+    descriptionKey: "settings.terminal.behavior.confirmMultilinePaste.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-confirm-multiline-paste-min-lines",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.confirmMultilinePasteMinLines",
+    descriptionKey: "settings.terminal.behavior.confirmMultilinePasteMinLines.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
     id: "terminal-shift-enter-newline",
     tab: "terminal",
     labelKey: "settings.terminal.behavior.shiftEnterNewline",
     descriptionKey: "settings.terminal.behavior.shiftEnterNewline.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-shift-enter-newline-text",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.shiftEnterNewlineText",
+    descriptionKey: "settings.terminal.behavior.shiftEnterNewlineText.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-shift-enter-force-text",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.shiftEnterForceText",
+    descriptionKey: "settings.terminal.behavior.shiftEnterForceText.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-context-chips",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.contextChips",
+    descriptionKey: "settings.terminal.behavior.contextChips.desc",
     sectionKey: "settings.terminal.section.behavior",
   },
   {
@@ -386,6 +512,28 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     labelKey: "settings.terminal.behavior.clearWipesScrollback",
     descriptionKey: "settings.terminal.behavior.clearWipesScrollback.desc",
     sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-preserve-selection-on-input",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.preserveSelectionOnInput",
+    descriptionKey: "settings.terminal.behavior.preserveSelectionOnInput.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-force-prompt-new-line",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.forcePromptNewLine",
+    descriptionKey: "settings.terminal.behavior.forcePromptNewLine.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-tab-double-click",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.tabDoubleClick",
+    descriptionKey: "settings.terminal.behavior.tabDoubleClick.desc",
+    sectionKey: "settings.terminal.section.behavior",
+    keywords: ["tab", "double click", "复制会话", "双击"],
   },
   {
     id: "terminal-dynamic-tab-title",
@@ -406,6 +554,55 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     tab: "terminal",
     labelKey: "settings.terminal.behavior.osc52Clipboard",
     descriptionKey: "settings.terminal.behavior.osc52Clipboard.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-scroll-on-input",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.scrollOnInput",
+    descriptionKey: "settings.terminal.behavior.scrollOnInput.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-scroll-on-output",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.scrollOnOutput",
+    descriptionKey: "settings.terminal.behavior.scrollOnOutput.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-scroll-on-key-press",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.scrollOnKeyPress",
+    descriptionKey: "settings.terminal.behavior.scrollOnKeyPress.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-scroll-on-paste",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.scrollOnPaste",
+    descriptionKey: "settings.terminal.behavior.scrollOnPaste.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-smooth-scrolling",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.smoothScrolling",
+    descriptionKey: "settings.terminal.behavior.smoothScrolling.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-link-browser",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.linkBrowser",
+    descriptionKey: "settings.terminal.behavior.linkBrowser.desc",
+    sectionKey: "settings.terminal.section.behavior",
+  },
+  {
+    id: "terminal-link-modifier",
+    tab: "terminal",
+    labelKey: "settings.terminal.behavior.linkModifier",
+    descriptionKey: "settings.terminal.behavior.linkModifier.desc",
     sectionKey: "settings.terminal.section.behavior",
   },
   {
@@ -430,6 +627,27 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.terminal.section.sidePanel",
   },
   {
+    id: "terminal-side-panel-auto-open-pane",
+    tab: "terminal",
+    labelKey: "settings.terminal.sidePanel.autoOpenPane",
+    descriptionKey: "settings.terminal.sidePanel.autoOpenPane.desc",
+    sectionKey: "settings.terminal.section.sidePanel",
+  },
+  {
+    id: "terminal-local-shell-side-panel-auto-open",
+    tab: "terminal",
+    labelKey: "settings.terminal.localShellSidePanel.autoOpen",
+    descriptionKey: "settings.terminal.localShellSidePanel.autoOpen.desc",
+    sectionKey: "settings.terminal.section.localShellSidePanel",
+  },
+  {
+    id: "terminal-local-shell-side-panel-auto-open-pane",
+    tab: "terminal",
+    labelKey: "settings.terminal.localShellSidePanel.autoOpenPane",
+    descriptionKey: "settings.terminal.localShellSidePanel.autoOpenPane.desc",
+    sectionKey: "settings.terminal.section.localShellSidePanel",
+  },
+  {
     id: "terminal-keyword-highlight",
     tab: "terminal",
     labelKey: "settings.terminal.keywordHighlight.title",
@@ -444,11 +662,42 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.terminal.section.localShell",
   },
   {
+    id: "terminal-local-shell-start-dir",
+    tab: "terminal",
+    labelKey: "settings.terminal.localShell.startDir",
+    descriptionKey: "settings.terminal.localShell.startDir.desc",
+    sectionKey: "settings.terminal.section.localShell",
+  },
+  {
+    id: "terminal-default-proxy",
+    tab: "terminal",
+    labelKey: "settings.terminal.connection.defaultProxy",
+    descriptionKey: "settings.terminal.connection.defaultProxy.desc",
+    sectionKey: "settings.terminal.section.connection",
+    keywords: ["proxy", "socks", "默认代理", "全域"],
+  },
+  {
     id: "terminal-verify-host-keys",
     tab: "terminal",
     labelKey: "settings.terminal.connection.verifyHostKeys",
     descriptionKey: "settings.terminal.connection.verifyHostKeys.desc",
     sectionKey: "settings.terminal.section.connection",
+  },
+  {
+    id: "terminal-temporary-legacy-algorithms",
+    tab: "terminal",
+    labelKey: "settings.terminal.connection.temporaryLegacyAlgorithms",
+    descriptionKey: "settings.terminal.connection.temporaryLegacyAlgorithms.desc",
+    sectionKey: "settings.terminal.section.connection",
+    keywords: ["legacy", "kex", "putty", "旧版算法", "演算法", "堡垒机"],
+  },
+  {
+    id: "terminal-temporary-network-device-mode",
+    tab: "terminal",
+    labelKey: "settings.terminal.connection.temporaryNetworkDeviceMode",
+    descriptionKey: "settings.terminal.connection.temporaryNetworkDeviceMode.desc",
+    sectionKey: "settings.terminal.section.connection",
+    keywords: ["network", "device", "switch", "router", "网络设备", "網路裝置"],
   },
   {
     id: "terminal-ssh-auto-reconnect",
@@ -458,10 +707,24 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.terminal.section.connection",
   },
   {
+    id: "terminal-ssh-auto-reconnect-interval",
+    tab: "terminal",
+    labelKey: "settings.terminal.connection.sshAutoReconnectInterval",
+    descriptionKey: "settings.terminal.connection.sshAutoReconnectInterval.desc",
+    sectionKey: "settings.terminal.section.connection",
+  },
+  {
     id: "terminal-keepalive-interval",
     tab: "terminal",
     labelKey: "settings.terminal.connection.keepaliveInterval",
     descriptionKey: "settings.terminal.connection.keepaliveInterval.desc",
+    sectionKey: "settings.terminal.section.connection",
+  },
+  {
+    id: "terminal-keepalive-count-max",
+    tab: "terminal",
+    labelKey: "settings.terminal.connection.keepaliveCountMax",
+    descriptionKey: "settings.terminal.connection.keepaliveCountMax.desc",
     sectionKey: "settings.terminal.section.connection",
   },
   {
@@ -473,11 +736,62 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     keywords: ["x11", "display"],
   },
   {
+    id: "terminal-host-info-bar-show",
+    tab: "terminal",
+    labelKey: "settings.terminal.hostInfoBar.show",
+    descriptionKey: "settings.terminal.hostInfoBar.show.desc",
+    sectionKey: "settings.terminal.section.serverStats",
+  },
+  {
+    id: "terminal-host-info-bar-title-mode",
+    fallbackAnchorId: "terminal-host-info-bar-show",
+    tab: "terminal",
+    labelKey: "settings.terminal.hostInfoBar.titleMode",
+    descriptionKey: "settings.terminal.hostInfoBar.titleMode.desc",
+    sectionKey: "settings.terminal.section.serverStats",
+  },
+  {
     id: "terminal-server-stats-show",
     tab: "terminal",
     labelKey: "settings.terminal.serverStats.show",
     descriptionKey: "settings.terminal.serverStats.show.desc",
     sectionKey: "settings.terminal.section.serverStats",
+  },
+  {
+    id: "terminal-server-stats-refresh-interval",
+    fallbackAnchorId: "terminal-server-stats-show",
+    tab: "terminal",
+    labelKey: "settings.terminal.serverStats.refreshInterval",
+    descriptionKey: "settings.terminal.serverStats.refreshInterval.desc",
+    sectionKey: "settings.terminal.section.serverStats",
+  },
+  {
+    id: "terminal-system-manager-process-refresh-interval",
+    tab: "terminal",
+    labelKey: "settings.terminal.systemManager.processRefreshInterval",
+    descriptionKey: "settings.terminal.systemManager.processRefreshInterval.desc",
+    sectionKey: "settings.terminal.section.systemManager",
+  },
+  {
+    id: "terminal-system-manager-tmux-refresh-interval",
+    tab: "terminal",
+    labelKey: "settings.terminal.systemManager.tmuxRefreshInterval",
+    descriptionKey: "settings.terminal.systemManager.tmuxRefreshInterval.desc",
+    sectionKey: "settings.terminal.section.systemManager",
+  },
+  {
+    id: "terminal-system-manager-docker-list-refresh-interval",
+    tab: "terminal",
+    labelKey: "settings.terminal.systemManager.dockerListRefreshInterval",
+    descriptionKey: "settings.terminal.systemManager.dockerListRefreshInterval.desc",
+    sectionKey: "settings.terminal.section.systemManager",
+  },
+  {
+    id: "terminal-system-manager-docker-stats-refresh-interval",
+    tab: "terminal",
+    labelKey: "settings.terminal.systemManager.dockerStatsRefreshInterval",
+    descriptionKey: "settings.terminal.systemManager.dockerStatsRefreshInterval.desc",
+    sectionKey: "settings.terminal.section.systemManager",
   },
   {
     id: "terminal-renderer",
@@ -488,12 +802,107 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     keywords: ["webgl", "canvas"],
   },
   {
+    id: "terminal-hibernate-hidden-tabs",
+    tab: "terminal",
+    labelKey: "settings.terminal.rendering.hibernateHiddenTabs",
+    descriptionKey: "settings.terminal.rendering.hibernateHiddenTabs.desc",
+    sectionKey: "settings.terminal.section.rendering",
+  },
+  {
+    id: "terminal-hibernate-hidden-tabs-delay",
+    fallbackAnchorId: "terminal-hibernate-hidden-tabs",
+    tab: "terminal",
+    labelKey: "settings.terminal.rendering.hibernateHiddenTabsDelay",
+    descriptionKey: "settings.terminal.rendering.hibernateHiddenTabsDelay.desc",
+    sectionKey: "settings.terminal.section.rendering",
+  },
+  {
+    id: "terminal-hibernate-skip-alt-screen",
+    fallbackAnchorId: "terminal-hibernate-hidden-tabs",
+    tab: "terminal",
+    labelKey: "settings.terminal.rendering.hibernateSkipAltScreen",
+    descriptionKey: "settings.terminal.rendering.hibernateSkipAltScreen.desc",
+    sectionKey: "settings.terminal.section.rendering",
+  },
+  {
+    id: "terminal-hibernate-keep-renderer-count",
+    fallbackAnchorId: "terminal-hibernate-hidden-tabs",
+    tab: "terminal",
+    labelKey: "settings.terminal.rendering.hibernateKeepRendererCount",
+    descriptionKey: "settings.terminal.rendering.hibernateKeepRendererCount.desc",
+    sectionKey: "settings.terminal.section.rendering",
+  },
+  {
+    id: "terminal-hibernate-replay-chunk-bytes",
+    fallbackAnchorId: "terminal-hibernate-hidden-tabs",
+    tab: "terminal",
+    labelKey: "settings.terminal.rendering.hibernateReplayChunkBytes",
+    descriptionKey: "settings.terminal.rendering.hibernateReplayChunkBytes.desc",
+    sectionKey: "settings.terminal.section.rendering",
+  },
+  {
+    id: "terminal-hibernate-prefer-wasm-serialize",
+    fallbackAnchorId: "terminal-hibernate-hidden-tabs",
+    tab: "terminal",
+    labelKey: "settings.terminal.rendering.hibernatePreferWasmSerialize",
+    descriptionKey: "settings.terminal.rendering.hibernatePreferWasmSerialize.desc",
+    sectionKey: "settings.terminal.section.rendering",
+  },
+  {
     id: "terminal-inline-images-enabled",
     tab: "terminal",
     labelKey: "settings.terminal.inlineImages.enabled",
     descriptionKey: "settings.terminal.inlineImages.enabled.desc",
     sectionKey: "settings.terminal.section.inlineImages",
     keywords: ["sixel", "kitty", "iip"],
+  },
+  {
+    id: "terminal-inline-images-kitty",
+    fallbackAnchorId: "terminal-inline-images-enabled",
+    tab: "terminal",
+    labelKey: "settings.terminal.inlineImages.kitty",
+    descriptionKey: "settings.terminal.inlineImages.kitty.desc",
+    sectionKey: "settings.terminal.section.inlineImages",
+  },
+  {
+    id: "terminal-inline-images-sixel",
+    fallbackAnchorId: "terminal-inline-images-enabled",
+    tab: "terminal",
+    labelKey: "settings.terminal.inlineImages.sixel",
+    descriptionKey: "settings.terminal.inlineImages.sixel.desc",
+    sectionKey: "settings.terminal.section.inlineImages",
+  },
+  {
+    id: "terminal-inline-images-iip",
+    fallbackAnchorId: "terminal-inline-images-enabled",
+    tab: "terminal",
+    labelKey: "settings.terminal.inlineImages.iip",
+    descriptionKey: "settings.terminal.inlineImages.iip.desc",
+    sectionKey: "settings.terminal.section.inlineImages",
+  },
+  {
+    id: "terminal-inline-images-storage-limit",
+    fallbackAnchorId: "terminal-inline-images-enabled",
+    tab: "terminal",
+    labelKey: "settings.terminal.inlineImages.storageLimit",
+    descriptionKey: "settings.terminal.inlineImages.storageLimit.desc",
+    sectionKey: "settings.terminal.section.inlineImages",
+  },
+  {
+    id: "terminal-inline-images-max-megapixels",
+    fallbackAnchorId: "terminal-inline-images-enabled",
+    tab: "terminal",
+    labelKey: "settings.terminal.inlineImages.maxMegapixels",
+    descriptionKey: "settings.terminal.inlineImages.maxMegapixels.desc",
+    sectionKey: "settings.terminal.section.inlineImages",
+  },
+  {
+    id: "terminal-inline-images-sequence-limit",
+    fallbackAnchorId: "terminal-inline-images-enabled",
+    tab: "terminal",
+    labelKey: "settings.terminal.inlineImages.sequenceLimit",
+    descriptionKey: "settings.terminal.inlineImages.sequenceLimit.desc",
+    sectionKey: "settings.terminal.section.inlineImages",
   },
   {
     id: "terminal-workspace-focus-style",
@@ -509,6 +918,35 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     descriptionKey: "settings.terminal.autocomplete.enabled.desc",
     sectionKey: "settings.terminal.section.autocomplete",
     keywords: ["completion", "补全"],
+  },
+  {
+    id: "terminal-autocomplete-ghost-text",
+    tab: "terminal",
+    labelKey: "settings.terminal.autocomplete.ghostText",
+    descriptionKey: "settings.terminal.autocomplete.ghostText.desc",
+    sectionKey: "settings.terminal.section.autocomplete",
+  },
+  {
+    id: "terminal-autocomplete-popup-menu",
+    tab: "terminal",
+    labelKey: "settings.terminal.autocomplete.popupMenu",
+    descriptionKey: "settings.terminal.autocomplete.popupMenu.desc",
+    sectionKey: "settings.terminal.section.autocomplete",
+  },
+  {
+    id: "terminal-autocomplete-history-scope",
+    tab: "terminal",
+    labelKey: "settings.terminal.autocomplete.historyScope",
+    descriptionKey: "settings.terminal.autocomplete.historyScope.desc",
+    sectionKey: "settings.terminal.section.autocomplete",
+  },
+  {
+    id: "terminal-autocomplete-show-snippets",
+    tab: "terminal",
+    labelKey: "settings.terminal.autocomplete.showSnippets",
+    descriptionKey: "settings.terminal.autocomplete.showSnippets.desc",
+    sectionKey: "settings.terminal.section.autocomplete",
+    keywords: ["snippet", "snippets", "code snippets", "代码片段", "程式碼片段", "补全", "補全"],
   },
   {
     id: "terminal-password-prompt-assist",
@@ -570,6 +1008,26 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     descriptionKey: "settings.sftp.defaultViewMode.desc",
   },
   {
+    id: "sftp-tree-folder-double-click",
+    tab: "file-associations",
+    labelKey: "settings.sftp.treeFolderDoubleClick",
+    descriptionKey: "settings.sftp.treeFolderDoubleClick.desc",
+    keywords: [
+      "tree view",
+      "double click folder",
+      "expand collapse",
+      "enter directory",
+      "树形视图",
+      "双击文件夹",
+      "原地展开",
+      "进入目录",
+      "樹形檢視",
+      "雙擊資料夾",
+      "原地展開",
+      "進入目錄",
+    ],
+  },
+  {
     id: "sftp-show-hidden-files",
     tab: "file-associations",
     labelKey: "settings.sftp.showHiddenFiles.enable",
@@ -582,6 +1040,28 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     labelKey: "settings.sftp.autoSync.enable",
     descriptionKey: "settings.sftp.autoSync.enableDesc",
     sectionKey: "settings.sftp.autoSync",
+  },
+  {
+    id: "sftp-compressed-upload",
+    tab: "file-associations",
+    labelKey: "settings.sftp.compressedUpload.enable",
+    descriptionKey: "settings.sftp.compressedUpload.enableDesc",
+    sectionKey: "settings.sftp.compressedUpload",
+  },
+  {
+    id: "sftp-default-download-directory",
+    tab: "file-associations",
+    labelKey: "settings.sftp.downloadLocation.directory",
+    descriptionKey: "settings.sftp.downloadLocation.directoryDesc",
+    sectionKey: "settings.sftp.downloadLocation",
+    keywords: ["download folder", "download path", "save location", "下载目录", "保存位置", "下載目錄", "儲存位置"],
+  },
+  {
+    id: "sftp-packed-download",
+    tab: "file-associations",
+    labelKey: "settings.sftp.packedDownload.enable",
+    descriptionKey: "settings.sftp.packedDownload.enableDesc",
+    sectionKey: "settings.sftp.packedDownload",
   },
   {
     id: "sftp-follow-terminal-cwd",
@@ -604,6 +1084,54 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     descriptionKey: "settings.sftp.transferConcurrency.desc",
   },
   {
+    id: "sftp-skip-unchanged",
+    tab: "file-associations",
+    labelKey: "settings.sftp.skipUnchanged.enable",
+    descriptionKey: "settings.sftp.skipUnchanged.enableDesc",
+    sectionKey: "settings.sftp.transferConcurrency",
+  },
+  {
+    id: "sftp-transport-idle-ttl",
+    tab: "file-associations",
+    labelKey: "settings.ssh.transportIdleTtl",
+    descriptionKey: "settings.ssh.transportIdleTtl.desc",
+    sectionKey: "settings.sftp.transferConcurrency",
+  },
+  {
+    id: "external-editor-settings",
+    tab: "file-associations",
+    labelKey: "settings.externalEditor.title",
+    descriptionKey: "settings.externalEditor.desc",
+  },
+  {
+    id: "external-editor-default",
+    tab: "file-associations",
+    labelKey: "settings.externalEditor.preferredEditor",
+    descriptionKey: "settings.externalEditor.preferredEditor.desc",
+    sectionKey: "settings.externalEditor.title",
+  },
+  {
+    id: "external-editor-ssh-bridge",
+    tab: "file-associations",
+    labelKey: "settings.externalEditor.sshBridge.title",
+    descriptionKey: "settings.externalEditor.sshBridge.desc",
+    sectionKey: "settings.externalEditor.title",
+  },
+  {
+    id: "external-editor-terminal-requests",
+    tab: "file-associations",
+    labelKey: "settings.externalEditor.terminalRequests",
+    descriptionKey: "settings.externalEditor.terminalRequests.desc",
+    sectionKey: "settings.externalEditor.title",
+  },
+  {
+    id: "external-editor-auto-setup",
+    tab: "file-associations",
+    labelKey: "settings.externalEditor.autoSetup",
+    descriptionKey: "settings.externalEditor.autoSetup.desc",
+    sectionKey: "settings.externalEditor.title",
+  },
+  {
     id: "sftp-default-opener",
     tab: "file-associations",
     labelKey: "settings.sftp.defaultOpener",
@@ -624,7 +1152,7 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     aiSubTab: "providers",
     labelKey: "ai.providers",
     descriptionKey: "ai.providers.empty",
-    keywords: ["openai", "anthropic", "gemini", "provider"],
+    keywords: ["openai", "anthropic", "gemini", "provider", "opencode"],
   },
   {
     id: "ai-codex",
@@ -671,6 +1199,13 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     descriptionKey: "ai.defaultAgent.description",
   },
   {
+    id: "ai-privacy",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.privacy.title",
+    descriptionKey: "ai.privacy.description",
+  },
+  {
     id: "ai-chat-shortcuts-selection",
     tab: "ai",
     aiSubTab: "tools",
@@ -701,6 +1236,74 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     keywords: ["mcp"],
   },
   {
+    id: "ai-external-mcp-http",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.externalMcp.http.title",
+    descriptionKey: "ai.externalMcp.http.description",
+    sectionKey: "ai.externalMcp.title",
+    keywords: ["http", "sse", "streamable", "wsl", "codex"],
+  },
+  {
+    id: "ai-external-mcp-approval-alert",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.externalMcp.approvalAlert",
+    descriptionKey: "ai.externalMcp.approvalAlert.description",
+    sectionKey: "ai.externalMcp.title",
+    keywords: ["notification", "approval", "dock"],
+  },
+  {
+    id: "ai-chat-history-message-cap",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.chatHistory.messageCap",
+    descriptionKey: "ai.chatHistory.messageCap.description",
+    sectionKey: "ai.chatHistory.title",
+  },
+  {
+    id: "ai-chat-history-storage-usage",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.chatHistory.storageUsage",
+    descriptionKey: "ai.chatHistory.storageUsage.description",
+    sectionKey: "ai.chatHistory.title",
+  },
+  {
+    id: "ai-chat-history-auto-llm-title",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.chatHistory.autoLlmTitle",
+    descriptionKey: "ai.chatHistory.autoLlmTitle.description",
+    sectionKey: "ai.chatHistory.title",
+    keywords: ["title", "llm", "auto", "标题", "標題"],
+  },
+  {
+    id: "ai-chat-history-title-model",
+    fallbackAnchorId: "ai-chat-history-auto-llm-title",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.chatHistory.titleModel",
+    descriptionKey: "ai.chatHistory.titleModel.description",
+    sectionKey: "ai.chatHistory.title",
+    keywords: ["title", "model", "provider", "标题模型", "標題模型"],
+  },
+  {
+    id: "ai-external-mcp-behavior",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.toolSettings.behavior",
+    sectionKey: "ai.externalMcp.title",
+  },
+  {
+    id: "ai-external-mcp-client-configuration",
+    tab: "ai",
+    aiSubTab: "tools",
+    labelKey: "ai.externalMcp.clientConfiguration",
+    descriptionKey: "ai.externalMcp.clientConfiguration.description",
+    sectionKey: "ai.externalMcp.title",
+  },
+  {
     id: "ai-user-skills",
     tab: "ai",
     aiSubTab: "tools",
@@ -721,7 +1324,7 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     labelKey: "ai.webSearch.enable",
     descriptionKey: "ai.webSearch.enable.description",
     sectionKey: "ai.webSearch.title",
-    keywords: ["tavily", "brave", "web search"],
+    keywords: ["tavily", "brave", "deepseek", "web search"],
   },
   {
     id: "ai-web-search-provider",
@@ -729,6 +1332,31 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     aiSubTab: "search",
     labelKey: "ai.webSearch.provider",
     descriptionKey: "ai.webSearch.provider.description",
+    sectionKey: "ai.webSearch.title",
+  },
+  {
+    id: "ai-web-search-api-key",
+    fallbackAnchorId: "ai-web-search-provider",
+    tab: "ai",
+    aiSubTab: "search",
+    labelKey: "ai.webSearch.apiKey",
+    descriptionKey: "ai.webSearch.apiKey.description",
+    sectionKey: "ai.webSearch.title",
+  },
+  {
+    id: "ai-web-search-api-host",
+    tab: "ai",
+    aiSubTab: "search",
+    labelKey: "ai.webSearch.apiHost",
+    descriptionKey: "ai.webSearch.apiHost.description",
+    sectionKey: "ai.webSearch.title",
+  },
+  {
+    id: "ai-web-search-max-results",
+    tab: "ai",
+    aiSubTab: "search",
+    labelKey: "ai.webSearch.maxResults",
+    descriptionKey: "ai.webSearch.maxResults.description",
     sectionKey: "ai.webSearch.title",
   },
   {
@@ -756,6 +1384,23 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     descriptionKey: "ai.safety.responseIdleTimeout.description",
     sectionKey: "ai.safety.title",
     keywords: ["response", "request", "idle", "timeout", "响应", "请求", "超时"],
+  },
+  {
+    id: "ai-safety-max-iterations",
+    tab: "ai",
+    aiSubTab: "safety",
+    labelKey: "ai.safety.maxIterations",
+    descriptionKey: "ai.safety.maxIterations.description",
+    sectionKey: "ai.safety.title",
+  },
+  {
+    id: "ai-safety-tool-output-max-chars",
+    tab: "ai",
+    aiSubTab: "safety",
+    labelKey: "ai.safety.toolOutputMaxChars",
+    descriptionKey: "ai.safety.toolOutputMaxChars.description",
+    sectionKey: "ai.safety.title",
+    keywords: ["tool", "output", "truncate", "limit", "chars", "工具", "返回", "输出", "截断", "限制", "傳回", "輸出"],
   },
   {
     id: "ai-safety-blocklist",
@@ -795,6 +1440,13 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     syncSubTab: "status",
     labelKey: "cloudSync.strategy.title",
     descriptionKey: "cloudSync.strategy.desc",
+  },
+  {
+    id: "sync-ai-sessions",
+    tab: "sync",
+    syncSubTab: "status",
+    labelKey: "cloudSync.aiSessions.title",
+    descriptionKey: "cloudSync.aiSessions.desc",
   },
   {
     id: "sync-local-backups",
@@ -851,11 +1503,35 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     keywords: ["proxy", "http", "代理"],
   },
   {
+    id: "system-network-proxy-url",
+    fallbackAnchorId: "system-network-proxy-mode",
+    tab: "system",
+    labelKey: "settings.system.networkProxy.url",
+    descriptionKey: "settings.system.networkProxy.url.desc",
+    sectionKey: "settings.system.networkProxy.title",
+  },
+  {
+    id: "system-network-proxy-bypass",
+    fallbackAnchorId: "system-network-proxy-mode",
+    tab: "system",
+    labelKey: "settings.system.networkProxy.bypass",
+    descriptionKey: "settings.system.networkProxy.bypass.desc",
+    sectionKey: "settings.system.networkProxy.title",
+  },
+  {
     id: "system-app-lock",
     tab: "system",
     labelKey: "settings.appLock.title",
     descriptionKey: "settings.appLock.description",
     keywords: ["app lock", "applock", "lock", "应用锁", "锁屏", "idle", "timeout", "无操作"],
+  },
+  {
+    id: "system-app-lock-timeout",
+    fallbackAnchorId: "system-app-lock",
+    tab: "system",
+    labelKey: "settings.appLock.timeout",
+    descriptionKey: "settings.appLock.timeoutDesc",
+    sectionKey: "settings.appLock.title",
   },
   {
     id: "system-credentials",
@@ -906,6 +1582,67 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     sectionKey: "settings.sessionLogs.title",
   },
   {
+    id: "system-session-logs-directory",
+    tab: "system",
+    labelKey: "settings.sessionLogs.directory",
+    descriptionKey: "settings.sessionLogs.directoryHint",
+    sectionKey: "settings.sessionLogs.title",
+  },
+  {
+    id: "system-session-logs-format",
+    tab: "system",
+    labelKey: "settings.sessionLogs.format",
+    descriptionKey: "settings.sessionLogs.formatDesc",
+    sectionKey: "settings.sessionLogs.title",
+  },
+  {
+    id: "system-session-logs-timestamps",
+    tab: "system",
+    labelKey: "settings.sessionLogs.timestamps",
+    descriptionKey: "settings.sessionLogs.timestampsDesc",
+    sectionKey: "settings.sessionLogs.title",
+  },
+  {
+    id: "system-remote-desktop-recordings-auto",
+    tab: "system",
+    labelKey: "settings.remoteDesktopRecordings.autoRecord",
+    descriptionKey: "settings.remoteDesktopRecordings.autoRecordDesc",
+    sectionKey: "settings.remoteDesktopRecordings.title",
+    keywords: ["rdp", "vnc", "recording", "video", "webm", "录屏", "录制"],
+  },
+  {
+    id: "system-remote-desktop-recordings-fps",
+    tab: "system",
+    labelKey: "settings.remoteDesktopRecordings.fps",
+    descriptionKey: "settings.remoteDesktopRecordings.fpsDesc",
+    sectionKey: "settings.remoteDesktopRecordings.title",
+    keywords: ["fps", "frame rate", "recording", "帧率"],
+  },
+  {
+    id: "system-remote-desktop-recordings-audio",
+    tab: "system",
+    labelKey: "settings.remoteDesktopRecordings.includeAudio",
+    descriptionKey: "settings.remoteDesktopRecordings.includeAudioDesc",
+    sectionKey: "settings.remoteDesktopRecordings.title",
+    keywords: ["rdp", "audio", "sound", "recording", "音频"],
+  },
+  {
+    id: "system-remote-desktop-recordings-max-mb",
+    tab: "system",
+    labelKey: "settings.remoteDesktopRecordings.maxStorage",
+    descriptionKey: "settings.remoteDesktopRecordings.maxStorageDesc",
+    sectionKey: "settings.remoteDesktopRecordings.title",
+    keywords: ["quota", "storage", "cap", "mb", "gb", "存储上限"],
+  },
+  {
+    id: "system-remote-desktop-recordings-retention",
+    tab: "system",
+    labelKey: "settings.remoteDesktopRecordings.retentionDays",
+    descriptionKey: "settings.remoteDesktopRecordings.retentionDaysDesc",
+    sectionKey: "settings.remoteDesktopRecordings.title",
+    keywords: ["retention", "days", "cleanup", "保留天数"],
+  },
+  {
     id: "system-ssh-deep-link",
     tab: "system",
     labelKey: "settings.sshDeepLink.enable",
@@ -952,6 +1689,13 @@ const SETTINGS_SEARCH_CATALOG_ALL: readonly SettingsSearchEntry[] = [
     tab: "system",
     labelKey: "settings.globalHotkey.closeToTray",
     descriptionKey: "settings.globalHotkey.closeToTrayDesc",
+    sectionKey: "settings.globalHotkey.title",
+  },
+  {
+    id: "system-show-tray-icon",
+    tab: "system",
+    labelKey: "settings.globalHotkey.showTrayIcon",
+    descriptionKey: "settings.globalHotkey.showTrayIconDesc",
     sectionKey: "settings.globalHotkey.title",
   },
 

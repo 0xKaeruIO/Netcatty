@@ -8,7 +8,7 @@ export const readVaultImportFile = (
   file: File,
   encoding: VaultImportFileEncoding = "auto",
 ): Promise<string> => {
-  const useLegacyChineseFallback = format === "mobaxterm" || format === "xshell";
+  const useLegacyChineseFallback = format === "mobaxterm" || format === "xshell" || format === "csv";
   if (!useLegacyChineseFallback) return readTextFile(file);
   if (encoding !== "auto") return readTextFile(file, { encoding });
   return readTextFile(file, { fallbackEncoding: "gb18030" });

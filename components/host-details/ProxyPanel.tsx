@@ -27,11 +27,14 @@ export interface ProxyPanelProps {
     proxyProfiles?: ProxyProfile[];
     identities?: Identity[];
     selectedProxyProfileId?: string;
+    directProxy?: boolean;
     onUpdateProxy: (field: keyof ProxyConfig, value: ProxyConfig[keyof ProxyConfig]) => void;
     onSelectProxyProfile?: (profileId: string | undefined) => void;
+    onSelectDirectProxy?: () => void;
     onClearProxy: () => void;
     onBack: () => void;
     onCancel: () => void;
+    allowClear?: boolean;
     layout?: AsidePanelLayout;
 }
 
@@ -42,11 +45,14 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
     proxyProfiles = [],
     identities = [],
     selectedProxyProfileId,
+    directProxy = false,
     onUpdateProxy,
     onSelectProxyProfile,
+    onSelectDirectProxy,
     onClearProxy,
     onBack,
     onCancel,
+    allowClear = true,
     layout = 'overlay',
     resizable,
     persistWidthStorageKey,
@@ -54,25 +60,30 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
 }) => {
     const { t } = useI18n();
     const customValue = '__custom__';
+    const directValue = '__direct__';
     const selectedProfile = useMemo(
         () => proxyProfiles.find((profile) => profile.id === selectedProxyProfileId),
         [proxyProfiles, selectedProxyProfileId],
     );
-    const hasMissingProfile = Boolean(selectedProxyProfileId && !selectedProfile);
-    const selectedValue = selectedProfile ? selectedProfile.id : customValue;
-    const isUsingProfile = Boolean(selectedProfile);
+    const hasMissingProfile = Boolean(selectedProxyProfileId && !selectedProfile && !directProxy);
+    const selectedValue = directProxy
+        ? directValue
+        : selectedProfile
+            ? selectedProfile.id
+            : customValue;
+    const isUsingProfile = Boolean(selectedProfile) && !directProxy;
     const isCommandProxy = isProxyCommandConfig(proxyConfig);
     const hasManualProxyHost = Boolean(proxyConfig?.host?.trim());
     const hasManualProxyCommand = Boolean(proxyConfig?.command?.trim());
     const hasManualProxyValue = isCommandProxy ? hasManualProxyCommand : hasManualProxyHost;
     const hasInvalidManualProxyPort = !isCommandProxy && hasManualProxyHost && !isValidProxyPort(proxyConfig?.port);
-    const effectiveProxyConfig = selectedProfile?.config ?? proxyConfig;
+    const effectiveProxyConfig = directProxy ? undefined : (selectedProfile?.config ?? proxyConfig);
     const hasMissingIdentity = hasMissingProxyIdentity(effectiveProxyConfig, identities);
     const hasIncompleteIdentity = hasIncompleteProxyIdentity(effectiveProxyConfig, identities);
     const hasUnreadableIdentity = hasUnreadableProxyCredential(effectiveProxyConfig, identities);
     const hasInvalidIdentity = hasMissingIdentity || hasIncompleteIdentity || hasUnreadableIdentity;
-    const canSave = (isUsingProfile && !hasInvalidIdentity) ||
-        (!isUsingProfile && hasManualProxyValue && !hasInvalidManualProxyPort && !hasInvalidIdentity);
+    const canSave = directProxy || (isUsingProfile && !hasInvalidIdentity) ||
+        (!isUsingProfile && !directProxy && hasManualProxyValue && !hasInvalidManualProxyPort && !hasInvalidIdentity);
     const manualCredentialsValue = '__manual_credentials__';
     const missingIdentityValue = '__missing_identity__';
     const selectedIdentity = useMemo(
@@ -81,9 +92,9 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
     );
     const selectedIdentityValue = selectedIdentity?.id || (hasMissingIdentity ? missingIdentityValue : manualCredentialsValue);
     const handleBack = useCallback(() => {
-        if (hasInvalidManualProxyPort || hasInvalidIdentity) return;
+        if (!directProxy && (hasInvalidManualProxyPort || hasInvalidIdentity)) return;
         onBack();
-    }, [hasInvalidManualProxyPort, hasInvalidIdentity, onBack]);
+    }, [directProxy, hasInvalidManualProxyPort, hasInvalidIdentity, onBack]);
 
     return (
         <AsidePanel
@@ -103,7 +114,7 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
             }
         >
             <AsidePanelContent>
-                {(proxyProfiles.length > 0 || hasMissingProfile) && onSelectProxyProfile && (
+                {(proxyProfiles.length > 0 || hasMissingProfile || onSelectDirectProxy) && onSelectProxyProfile && (
                     <Card className="p-3 space-y-3 bg-card border-border/80">
                         <div className="flex items-center gap-2">
                             <Globe size={14} className="text-muted-foreground" />
@@ -111,7 +122,13 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
                         </div>
                         <Select
                             value={selectedValue}
-                            onValueChange={(value) => onSelectProxyProfile(value === customValue ? undefined : value)}
+                            onValueChange={(value) => {
+                                if (value === directValue) {
+                                    onSelectDirectProxy?.();
+                                    return;
+                                }
+                                onSelectProxyProfile(value === customValue ? undefined : value);
+                            }}
                         >
                             <SelectTrigger
                                 aria-label={t('hostDetails.proxyPanel.savedProxy')}
@@ -120,6 +137,9 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
                                 <SelectValue placeholder={t('hostDetails.proxyPanel.selectSaved')} />
                             </SelectTrigger>
                             <SelectContent>
+                                {onSelectDirectProxy && (
+                                    <SelectItem value={directValue}>{t('hostDetails.proxy.direct')}</SelectItem>
+                                )}
                                 <SelectItem value={customValue}>{t('hostDetails.proxyPanel.customProxy')}</SelectItem>
                                 {proxyProfiles.map((profile) => (
                                     <SelectItem key={profile.id} value={profile.id}>
@@ -133,7 +153,7 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
                                 {t('hostDetails.proxyPanel.missingSaved')}
                             </div>
                         )}
-                        {selectedProfile && (
+                        {isUsingProfile && selectedProfile && (
                             <div className="min-w-0 rounded-md bg-secondary/50 p-2 text-sm">
                                 <div className="flex min-w-0 items-center gap-2">
                                     <Badge variant="secondary" className="text-xs shrink-0">
@@ -145,17 +165,17 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
                                 </div>
                             </div>
                         )}
-                        {selectedProfile && hasMissingIdentity && (
+                        {isUsingProfile && selectedProfile && hasMissingIdentity && (
                             <div className="min-w-0 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-sm text-destructive">
                                 {t('hostDetails.proxyPanel.missingIdentity')}
                             </div>
                         )}
-                        {selectedProfile && hasIncompleteIdentity && (
+                        {isUsingProfile && selectedProfile && hasIncompleteIdentity && (
                             <div className="min-w-0 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-sm text-destructive">
                                 {t('hostDetails.proxyPanel.incompleteIdentity')}
                             </div>
                         )}
-                        {selectedProfile && hasUnreadableIdentity && (
+                        {isUsingProfile && selectedProfile && hasUnreadableIdentity && (
                             <div className="min-w-0 rounded-md border border-destructive/30 bg-destructive/10 p-2 text-sm text-destructive">
                                 {t('hostDetails.proxyPanel.unreadableIdentity')}
                             </div>
@@ -163,7 +183,7 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
                     </Card>
                 )}
 
-                {!isUsingProfile && (
+                {!isUsingProfile && !directProxy && (
                     <>
                         <Card className="p-3 space-y-3 bg-card border-border/80">
                             <div className="space-y-2">
@@ -328,7 +348,7 @@ export const ProxyPanel: React.FC<ProxyPanelPropsWithResize> = ({
                     </>
                 )}
 
-                {(proxyConfig?.host || proxyConfig?.command || selectedProxyProfileId) && (
+                {allowClear && (proxyConfig?.host || proxyConfig?.command || selectedProxyProfileId || directProxy) && (
                     <Button variant="ghost" className="w-full h-10 text-destructive" onClick={onClearProxy}>
                         <Trash2 size={14} className="mr-2" /> {t('hostDetails.proxyPanel.remove')}
                     </Button>

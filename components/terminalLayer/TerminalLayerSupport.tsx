@@ -27,6 +27,19 @@ import {
   resolveTerminalHibernateEnabled,
   resolveTerminalHibernateEnabledForProtocol,
 } from '../../domain/terminalHibernate';
+import {
+  hasCompanionRdp,
+  hasCompanionVnc,
+  isRemoteDesktopProtocol,
+  type RemoteDesktopProtocol,
+} from '../../domain/remoteDesktop';
+import {
+  createRemoteDesktopUploadedFile,
+  subscribeAddRemoteScreenToAI,
+  type RemoteDesktopScreenshotDraftPayload,
+} from '../ai/remoteDesktopAiDraft';
+import { canOpenCompanionRemoteDesktopSftp } from '../remoteDesktop/remoteDesktopHelpers';
+import { RdpProtocolIcon, VncProtocolIcon } from '../icons/RemoteDesktopIcons';
 import { KeyBinding, TerminalSettings } from '../../domain/models';
 import type { TerminalCwdChangeMeta } from '../terminal/sftpCwd';
 import { STORAGE_KEY_AI_SHOW_TERMINAL_SELECTION_ACTION } from '../../infrastructure/config/storageKeys';
@@ -43,6 +56,7 @@ import type { TerminalContextReader } from '../../domain/terminalContextRead';
 import {
   getTerminalPaneRenderSnapshot,
   parseTerminalPaneRenderSnapshot,
+  resolveTerminalPaneInputProps,
   resolveInactiveTerminalPaneStyle,
   shouldUseTerminalPaneSplitLayout,
   type TerminalPaneHiddenSize,
@@ -51,7 +65,13 @@ import type { ResolvedAppearance, TerminalAppearanceHostScope } from '../../doma
 import type { TerminalSidePanelAutoOpenTab } from '../../domain/terminalSidePanelAutoOpen';
 import type { SidePanelTool } from '../../domain/sidePanelLayout';
 import {
+  getWorkspacePaneOuterEdges,
+  PANE_MAGNIFICATION_DURATION_MS,
+  resolveNextMagnifiedSurfaceBounds,
+  resolvePaneMagnificationLayoutGeometry,
   resolvePaneMagnificationStyle,
+  shouldAnimatePaneMagnificationTransition,
+  type MagnifiedSurfaceBounds,
   type PaneMagnificationController,
   type PaneMagnificationTarget,
 } from '../../domain/paneMagnification';
@@ -61,12 +81,13 @@ export type SidePanelTab = SidePanelTool;
 const LazyAIChatSidePanel = lazy(() =>
   import('../AIChatSidePanel').then((module) => ({ default: module.AIChatSidePanel })),
 );
+const LazyRemoteDesktopPane = lazy(() =>
+  import('../remoteDesktop/RemoteDesktopPane').then((module) => ({ default: module.RemoteDesktopPane })),
+);
 
-if (typeof requestIdleCallback === 'function') {
-  requestIdleCallback(() => {
-    void import('../AIChatSidePanel');
-  });
-}
+// AIChatSidePanel (along with vendor-ai, globalAgentRuntime, and capability
+// tool specs) is loaded on demand via LazyAIChatSidePanel when the user opens
+// the AI side panel, avoiding ~15-20 MiB of V8 heap on terminal-only sessions.
 
 const AIChatSidePanelFallback = memo(function AIChatSidePanelFallback() {
   return (
@@ -111,8 +132,15 @@ export type SnippetExecutor = (
   options?: {
     broadcast?: boolean;
     multiLineRunMode?: Snippet["multiLineRunMode"];
+    preferBracketedPaste?: boolean;
     /** When false, do not steal keyboard focus (multi-tab fan-out). Default true. */
     focus?: boolean;
+    /**
+     * Force sensitive classification on the target's own write (bypassed
+     * password fan-out, #3488): the peer has not necessarily classified its
+     * own prompt as sensitive, so it must keep input interceptors skipped.
+     */
+    sensitive?: boolean;
   },
   /**
    * Returns true when the command was written to the session. False means the
@@ -127,54 +155,67 @@ export type PendingTerminalSelectionForAI = {
   text: string;
 };
 
-export function hexToHslToken(hex: string): string {
-  const normalized = hex.startsWith('#') ? hex : `#${hex}`;
-  const r = parseInt(normalized.slice(1, 3), 16) / 255;
-  const g = parseInt(normalized.slice(3, 5), 16) / 255;
-  const b = parseInt(normalized.slice(5, 7), 16) / 255;
-  const max = Math.max(r, g, b);
-  const min = Math.min(r, g, b);
-  let h = 0;
-  let s = 0;
-  const l = (max + min) / 2;
+type RemoteDesktopAskAiHandler = (
+  sessionId: string,
+  payload: RemoteDesktopScreenshotDraftPayload | null,
+) => void;
 
-  if (max !== min) {
-    const d = max - min;
-    s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-    switch (max) {
-      case r:
-        h = ((g - b) / d + (g < b ? 6 : 0)) / 6;
-        break;
-      case g:
-        h = ((b - r) / d + 2) / 6;
-        break;
-      default:
-        h = ((r - g) / d + 4) / 6;
-        break;
-    }
+const EMPTY_SIDE_PANEL_OPEN_TABS: ReadonlyMap<string, SidePanelTab> = new Map();
+let remoteDesktopSidePanelOpenTabs: ReadonlyMap<string, SidePanelTab> = EMPTY_SIDE_PANEL_OPEN_TABS;
+let remoteDesktopAskAiHandler: RemoteDesktopAskAiHandler | null = null;
+const remoteDesktopLayerBridgeListeners = new Set<() => void>();
+const pendingRemoteScreenDraftQueue: RemoteDesktopScreenshotDraftPayload[] = [];
+
+export function publishRemoteDesktopLayerBridge(state: {
+  sidePanelOpenTabs: ReadonlyMap<string, SidePanelTab>;
+  onAddRemoteScreenToAI: RemoteDesktopAskAiHandler | null;
+}): void {
+  const tabsChanged = remoteDesktopSidePanelOpenTabs !== state.sidePanelOpenTabs;
+  const handlerChanged = remoteDesktopAskAiHandler !== state.onAddRemoteScreenToAI;
+  if (!tabsChanged && !handlerChanged) return;
+  remoteDesktopSidePanelOpenTabs = state.sidePanelOpenTabs;
+  remoteDesktopAskAiHandler = state.onAddRemoteScreenToAI;
+  for (const listener of remoteDesktopLayerBridgeListeners) {
+    listener();
   }
-
-  return `${Math.round(h * 3600) / 10} ${Math.round(s * 1000) / 10}% ${Math.round(l * 1000) / 10}%`;
 }
 
-export function adjustLightnessToken(hsl: string, delta: number): string {
-  const parts = hsl.split(/\s+/);
-  const newL = Math.max(0, Math.min(100, parseFloat(parts[2]) + delta));
-  return `${parts[0]} ${parts[1]} ${Math.round(newL * 10) / 10}%`;
+export function enqueuePendingRemoteScreenForAI(
+  payload: RemoteDesktopScreenshotDraftPayload,
+): void {
+  pendingRemoteScreenDraftQueue.push(payload);
+  if (pendingRemoteScreenDraftQueue.length > 8) {
+    pendingRemoteScreenDraftQueue.shift();
+  }
 }
 
-export function adjustSaturationToken(hsl: string, factor: number): string {
-  const parts = hsl.split(/\s+/);
-  const newS = Math.max(0, Math.min(100, parseFloat(parts[1]) * factor));
-  return `${parts[0]} ${Math.round(newS * 10) / 10}% ${parts[2]}`;
+function subscribeRemoteDesktopLayerBridge(listener: () => void): () => void {
+  remoteDesktopLayerBridgeListeners.add(listener);
+  return () => {
+    remoteDesktopLayerBridgeListeners.delete(listener);
+  };
 }
 
-export type { TerminalThemePreviewState } from './terminalThemePreview';
+function getRemoteDesktopSftpOpenForTab(tabId: string): boolean {
+  return remoteDesktopSidePanelOpenTabs.get(tabId) === 'sftp';
+}
+
+function getHasRemoteDesktopAskAiHandler(): boolean {
+  return remoteDesktopAskAiHandler !== null;
+}
+
+function invokeRemoteDesktopAskAi(
+  sessionId: string,
+  payload: RemoteDesktopScreenshotDraftPayload | null,
+): void {
+  remoteDesktopAskAiHandler?.(sessionId, payload);
+}
+
 export {
-  emptyTerminalThemePreview,
-  listThemePreviewSessionIds,
-  resolvePaneThemePreviewId,
-} from './terminalThemePreview';
+  adjustLightnessToken,
+  adjustSaturationToken,
+  hexToHslToken,
+} from '../../domain/colorContrast';
 
 export const clearTerminalPreviewVars = (sessionId: string | null) => {
   if (!sessionId || typeof document === 'undefined') return;
@@ -276,7 +317,15 @@ interface AIChatPanelsHostProps {
   mountedTabIds: string[];
   activeTabId: string | null;
   activeSidePanelTab: SidePanelTab | null;
+  /** All live terminal+workspace target ids (for /chats dangling detection). */
+  liveScopeTargetIds: Set<string>;
   contextsByTabId: Map<string, AIPanelContext>;
+  /**
+   * Per-session AI info for EVERY live terminal (full terminal session store,
+   * all tabs) — the global session manager's rebind targets and dangling
+   * detection must include terminals whose tab has no mounted AI context.
+   */
+  appTerminalSessions?: AITerminalSessionInfo[];
   resolveExecutorContext: (scope: {
     type: 'terminal' | 'workspace';
     targetId?: string;
@@ -291,6 +340,12 @@ interface AIChatPanelsHostProps {
   onOpenVaultHostFromChat?: (hostId: string) => void;
   onOpenVaultSectionFromChat?: (section: 'notes' | 'hosts' | 'snippets') => void;
   onOpenVaultSnippetFromChat?: (snippetId: string) => void;
+  /** Issue #4098 phase 2: pin the AI chat a workspace scope is anchored to. */
+  onSetWorkspaceAnchorChat?: (workspaceId: string, chatId: string | null) => void;
+  /** Focus an already-open terminal or workspace hosting an active AI chat. */
+  onFocusAIScopeTarget?: (target: { type: 'terminal' | 'workspace'; targetId: string }) => boolean;
+  /** Live workspaces, threaded to AI chats for `/chats` scope titles. */
+  workspaces?: Workspace[] | null;
 }
 
 const EMPTY_WORKSPACES: Workspace[] = [];
@@ -382,6 +437,7 @@ const AIStateMaintenanceHostInner: React.FC<AIStateMaintenanceHostProps> = ({
         previousMemberTerminalIds: previousMemberIds,
         currentMemberTerminalIds: currentMemberIds,
         preferredTerminalId: workspace.focusedSessionId,
+        activeTargetIds: validAIScopeTargetIds,
       });
     }
 
@@ -443,7 +499,9 @@ function aiChatPanelsHostAreEqual(
   next: AIChatPanelsHostProps,
 ): boolean {
   if (prev.mountedTabIds !== next.mountedTabIds) return false;
+  if (prev.liveScopeTargetIds !== next.liveScopeTargetIds) return false;
   if (prev.contextsByTabId !== next.contextsByTabId) return false;
+  if (prev.appTerminalSessions !== next.appTerminalSessions) return false;
   if (prev.activeSidePanelTab !== next.activeSidePanelTab) return false;
   if (prev.pendingTerminalSelection !== next.pendingTerminalSelection) return false;
   if (prev.onPendingTerminalSelectionConsumed !== next.onPendingTerminalSelectionConsumed) return false;
@@ -455,6 +513,9 @@ function aiChatPanelsHostAreEqual(
   if (prev.onOpenVaultHostFromChat !== next.onOpenVaultHostFromChat) return false;
   if (prev.onOpenVaultSectionFromChat !== next.onOpenVaultSectionFromChat) return false;
   if (prev.onOpenVaultSnippetFromChat !== next.onOpenVaultSnippetFromChat) return false;
+  if (prev.onSetWorkspaceAnchorChat !== next.onSetWorkspaceAnchorChat) return false;
+  if (prev.onFocusAIScopeTarget !== next.onFocusAIScopeTarget) return false;
+  if (prev.workspaces !== next.workspaces) return false;
   if (prev.activeTabId === next.activeTabId) return true;
 
   for (let i = 0; i < prev.mountedTabIds.length; i += 1) {
@@ -482,7 +543,9 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
   mountedTabIds,
   activeTabId,
   activeSidePanelTab,
+  liveScopeTargetIds,
   contextsByTabId,
+  appTerminalSessions,
   resolveExecutorContext,
   pendingTerminalSelection,
   onPendingTerminalSelectionConsumed,
@@ -493,6 +556,9 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
   onOpenVaultHostFromChat,
   onOpenVaultSectionFromChat,
   onOpenVaultSnippetFromChat,
+  onSetWorkspaceAnchorChat,
+  onFocusAIScopeTarget,
+  workspaces,
 }) => {
   const aiConfig = useContext(AIConfigContext);
 
@@ -510,6 +576,62 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
     showDraftView,
     updateDraft,
   } = aiConfig;
+  const previousAiPanelWorkspacesRef = useRef<Array<{ id: string; title: string; anchorChatId?: string; hostIds?: string[] }> | null>(null);
+  const aiPanelWorkspaces = useMemo(() => {
+    const hostIdBySessionId = new Map<string, string>();
+    for (const info of appTerminalSessions ?? []) {
+      if (info.sessionId && info.hostId) {
+        hostIdBySessionId.set(info.sessionId, info.hostId);
+      }
+    }
+    const next = (workspaces ?? []).map((workspace) => {
+      const hostIds = Array.from(
+        new Set(
+          collectSessionIds(workspace.root)
+            .map((sessionId) => hostIdBySessionId.get(sessionId))
+            .filter((hostId): hostId is string => !!hostId),
+        ),
+      );
+      return hostIds.length > 0
+        ? { id: workspace.id, title: workspace.title, anchorChatId: workspace.anchorChatId, hostIds }
+        : { id: workspace.id, title: workspace.title, anchorChatId: workspace.anchorChatId };
+    });
+    const prev = previousAiPanelWorkspacesRef.current;
+    if (
+      prev
+      && prev.length === next.length
+      && prev.every((entry, idx) => {
+        const candidate = next[idx];
+        if (
+          entry.id !== candidate.id
+          || entry.title !== candidate.title
+          || entry.anchorChatId !== candidate.anchorChatId
+        ) {
+          return false;
+        }
+        const a = entry.hostIds ?? [];
+        const b = candidate.hostIds ?? [];
+        return a.length === b.length && a.every((id, i) => id === b[i]);
+      })
+    ) {
+      return prev;
+    }
+    previousAiPanelWorkspacesRef.current = next;
+    return next;
+  }, [workspaces, appTerminalSessions]);
+
+  // Rebind resolves the destination workspace title from live state so the
+  // chat's name snapshot always reflects its actual binding.
+  const rebindSessionScopeWithSnapshot = useCallback((
+    sessionId: string,
+    scope: { type: 'terminal' | 'workspace'; targetId: string; hostIds?: string[] },
+  ) => aiConfig.rebindSessionScope(
+    sessionId,
+    scope,
+    scope.type === 'workspace'
+      ? (workspaces ?? []).find((workspace) => workspace.id === scope.targetId)?.title
+      : undefined,
+  ), [aiConfig, workspaces]);
 
   useEffect(() => {
     if (!pendingTerminalSelection) return;
@@ -547,6 +669,54 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
     updateDraft,
   ]);
 
+  // P2-AI: Attach full-screen or region-snip remote desktop screenshots to the tab's AI draft.
+  useEffect(() => {
+    const attachRemoteScreen = (payload: RemoteDesktopScreenshotDraftPayload): boolean => {
+      const targetTabId = payload.workspaceId || payload.sessionId;
+      const context = contextsByTabId.get(targetTabId) ?? contextsByTabId.get(payload.sessionId);
+      if (!context) return false;
+      const scopeKey = `${context.scopeType}:${context.scopeTargetId ?? ''}`;
+      const isSessionView =
+        panelViewByScope[scopeKey]?.mode === 'session'
+        || activeSessionIdMap[scopeKey] != null;
+      if (!isSessionView) {
+        showDraftView(scopeKey);
+      }
+      const uploaded = createRemoteDesktopUploadedFile(payload);
+      updateDraft(scopeKey, defaultAgentId, (draft) => ({
+        ...draft,
+        attachments: [...draft.attachments, uploaded],
+      }));
+      return true;
+    };
+
+    // Drain any screenshot queued right before the AI panel mounted on a fresh remote desktop tab.
+    if (pendingRemoteScreenDraftQueue.length > 0) {
+      const remaining: RemoteDesktopScreenshotDraftPayload[] = [];
+      for (const queued of pendingRemoteScreenDraftQueue) {
+        if (!attachRemoteScreen(queued)) {
+          remaining.push(queued);
+        }
+      }
+      pendingRemoteScreenDraftQueue.length = 0;
+      pendingRemoteScreenDraftQueue.push(...remaining);
+    }
+
+    return subscribeAddRemoteScreenToAI((payload) => {
+      if (attachRemoteScreen(payload)) {
+        const idx = pendingRemoteScreenDraftQueue.indexOf(payload);
+        if (idx >= 0) pendingRemoteScreenDraftQueue.splice(idx, 1);
+      }
+    });
+  }, [
+    activeSessionIdMap,
+    contextsByTabId,
+    defaultAgentId,
+    panelViewByScope,
+    showDraftView,
+    updateDraft,
+  ]);
+
   return (
     <>
       {mountedTabIds.map((tabId) => {
@@ -578,13 +748,20 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
                     addDraftFiles={aiConfig.addDraftFiles}
                     removeDraftFile={aiConfig.removeDraftFile}
                     createSession={aiConfig.createSession}
+                    undoLastTurnInSession={aiConfig.undoLastTurnInSession}
                     deleteSession={aiConfig.deleteSession}
                     updateSessionTitle={aiConfig.updateSessionTitle}
+                    autoTitleSession={aiConfig.autoTitleSession}
+                    regenerateSessionTitle={aiConfig.regenerateSessionTitle}
+                    rebindSessionScope={rebindSessionScopeWithSnapshot}
+                    exportSessionsBackup={aiConfig.exportSessionsBackup}
+                    importSessionsBackup={aiConfig.importSessionsBackup}
                     updateSessionExternalSessionId={aiConfig.updateSessionExternalSessionId}
                     addMessageToSession={aiConfig.addMessageToSession}
                     updateLastMessage={aiConfig.updateLastMessage}
                     updateMessageById={aiConfig.updateMessageById}
                     persistContextCompaction={aiConfig.persistContextCompaction}
+                    forkSessionFromMessage={aiConfig.forkSessionFromMessage}
                     providers={aiConfig.providers}
                     activeProviderId={aiConfig.activeProviderId}
                     activeModelId={aiConfig.activeModelId}
@@ -605,6 +782,7 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
                     commandTimeout={aiConfig.commandTimeout}
                     responseIdleTimeout={aiConfig.responseIdleTimeout}
                     maxIterations={aiConfig.maxIterations}
+                    toolOutputMaxChars={aiConfig.toolOutputMaxChars}
                     webSearchConfig={aiConfig.webSearchConfig}
                     quickMessages={aiConfig.quickMessages}
                     scopeType={context.scopeType}
@@ -612,7 +790,12 @@ const AIChatPanelsHostInner: React.FC<AIChatPanelsHostProps> = ({
                     scopeHostIds={context.scopeHostIds}
                     scopeLabel={context.scopeLabel}
                     focusedSessionId={context.focusedSessionId}
+                    workspaces={aiPanelWorkspaces}
+                    onSetWorkspaceAnchorChat={onSetWorkspaceAnchorChat}
+                    onFocusAIScopeTarget={onFocusAIScopeTarget}
                     terminalSessions={context.terminalSessions}
+                    appTerminalSessions={appTerminalSessions}
+                    liveScopeTargetIds={liveScopeTargetIds}
                     resolveExecutorContext={resolveExecutorContext}
                     isVisible={isVisible}
                     notes={notes}
@@ -636,6 +819,7 @@ export const AIChatPanelsHost = memo(AIChatPanelsHostInner, aiChatPanelsHostAreE
 AIChatPanelsHost.displayName = 'AIChatPanelsHost';
 
 export interface TerminalLayerProps {
+  isVaultInitialized?: boolean;
   hosts: Host[];
   portForwardingRules?: import('../../domain/models').PortForwardingRule[];
   customGroups: string[];
@@ -678,6 +862,11 @@ export interface TerminalLayerProps {
   onUpdateSessionFontSize?: (sessionId: string, fontSize: number) => void;
   onUpdateSessionRestoreCwd?: (sessionId: string, cwd: string | null) => void;
   onUpdateSessionDynamicTitle?: (sessionId: string, title: string | null) => void;
+  onUpdateSessionPromptHost?: (
+    sessionId: string,
+    hostname: string | null,
+    options?: { fromJumpServer?: boolean },
+  ) => void;
   onUpdateSessionCodingCliProvider?: (sessionId: string, providerId: import('../../domain/codingCliProviders').CodingCliProviderId | null) => void;
   onClearSessionFontSizeOverride?: (sessionId: string) => void;
   onCloseSession: (sessionId: string, e?: React.MouseEvent) => void;
@@ -687,15 +876,19 @@ export interface TerminalLayerProps {
   onAddKnownHost?: (knownHost: KnownHost) => void;
   onCommandExecuted?: (command: string, hostId: string, hostLabel: string, sessionId: string) => void;
   onDeleteShellHistoryEntry?: (entryId: string) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onClearCommandHistory?: () => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onCreateWorkspaceFromSessions: (baseSessionId: string, joiningSessionId: string, hint: Exclude<SplitHint, null>) => void;
   onAddSessionToWorkspace: (workspaceId: string, sessionId: string, hint: Exclude<SplitHint, null>) => void;
+  onMoveWorkspacePane: (workspaceId: string, sessionId: string, hint: Exclude<SplitHint, null>) => void;
   onRequestAddToWorkspace?: (workspaceId: string) => void;
   onAppendHostToWorkspace?: (workspaceId: string, hostId: string) => void;
   onUpdateSplitSizes: (workspaceId: string, splitId: string, sizes: number[]) => void;
   onSetDraggingSessionId: (id: string | null) => void;
   onToggleWorkspaceViewMode?: (workspaceId: string) => void;
   onSetWorkspaceFocusedSession?: (workspaceId: string, sessionId: string) => void;
+  /** Issue #4098 phase 2: pin the AI chat a workspace scope is anchored to. */
+  onSetWorkspaceAnchorChat?: (workspaceId: string, chatId: string | null) => void;
   onReorderWorkspaceSessions?: (workspaceId: string, draggedSessionId: string, targetSessionId: string, position: 'before' | 'after') => void;
   onReorderTabs?: (draggedId: string, targetId: string, position: 'before' | 'after', additionalTabIds?: readonly string[]) => void;
   onCopySession?: (sessionId: string) => void;
@@ -707,10 +900,23 @@ export interface TerminalLayerProps {
   ) => void;
   onSplitSession?: (sessionId: string, direction: SplitDirection) => void;
   onConnectToHost: (host: Host) => string | void;
+  onConnectRemoteDesktop?: (
+    host: Host,
+    protocol: RemoteDesktopProtocol,
+    options?: { splitFromSessionId?: string },
+  ) => string | null | void;
+  onOpenSystemRemoteDesktop?: (host: Host, protocol: RemoteDesktopProtocol) => void;
   onCreateLocalTerminal?: () => void;
   // Broadcast mode
   isBroadcastEnabled?: (workspaceId: string) => boolean;
+  isComposeSendToAll?: (workspaceId: string) => boolean;
+  onToggleComposeSendTarget?: (workspaceId: string) => void;
+  isGlobalBroadcastEnabled?: boolean;
+  isGlobalComposeSendToAll?: boolean;
+  canUseGlobalBroadcast?: boolean;
   onToggleBroadcast?: (workspaceId: string) => void;
+  onToggleGlobalBroadcast?: () => void;
+  onToggleGlobalComposeSendTarget?: () => void;
   // SFTP side panel
   updateHosts: (hosts: Host[]) => void;
   updateSnippets?: (snippets: Snippet[]) => void;
@@ -723,6 +929,8 @@ export interface TerminalLayerProps {
   sftpAutoOpenSidebar: boolean;
   terminalSidePanelAutoOpen?: boolean;
   terminalSidePanelAutoOpenTab?: TerminalSidePanelAutoOpenTab;
+  localShellSidePanelAutoOpen?: boolean;
+  localShellSidePanelAutoOpenTab?: TerminalSidePanelAutoOpenTab;
   sftpFollowTerminalCwd: boolean;
   setSftpFollowTerminalCwd: (enabled: boolean) => void;
   editorWordWrap: boolean;
@@ -761,6 +969,7 @@ interface TerminalPaneProps {
   splitVerticalHandlersRef: React.MutableRefObject<Map<string, () => void>>;
   resolveSessionAppearance: (hostScope: TerminalAppearanceHostScope) => ResolvedAppearance;
   hostMap: Map<string, Host>;
+  isVaultInitialized?: boolean;
   keys: SSHKey[];
   identities: Identity[];
   snippets: Snippet[];
@@ -799,9 +1008,9 @@ interface TerminalPaneProps {
   onOpenTheme: () => void;
   onOpenSystem?: () => void;
   onCloseSession: (sessionId: string) => void;
-  onStatusChange: (sessionId: string, status: TerminalSession['status']) => void;
+  onStatusChange: (sessionId: string, status: TerminalSession['status'], sftpHost?: Host) => void;
   onSessionExit: (sessionId: string, evt: TerminalSessionExitEvent) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onOsDetected: (hostId: string, distro: string) => void;
   onUpdateHost: (host: Host) => void;
   onAddKnownHost?: (knownHost: KnownHost) => void;
@@ -809,7 +1018,19 @@ interface TerminalPaneProps {
   onCommandSubmitted?: (command: string, hostId: string, hostLabel: string, sessionId: string) => void;
   onSetWorkspaceFocusedSession?: (workspaceId: string, sessionId: string) => void;
   onSplitSession?: (sessionId: string, direction: SplitDirection) => void;
+  onConnectRemoteDesktop?: (
+    host: Host,
+    protocol: RemoteDesktopProtocol,
+    options?: { splitFromSessionId?: string },
+  ) => string | null | void;
+  onCopySessionToNewWindow?: (sessionId: string) => void;
   isBroadcastEnabled?: (workspaceId: string) => boolean;
+  isComposeSendToAll?: (workspaceId: string) => boolean;
+  isGlobalBroadcastEnabled?: boolean;
+  isGlobalComposeSendToAll?: boolean;
+  canUseGlobalBroadcast?: boolean;
+  onToggleGlobalBroadcast?: () => void;
+  onToggleGlobalComposeSendTarget?: () => void;
   onBroadcastInput: (
     data: string,
     sourceSessionId: string,
@@ -838,6 +1059,7 @@ interface TerminalPaneProps {
   onReorderTabs?: (draggedId: string, targetId: string, position: 'before' | 'after', additionalTabIds?: readonly string[]) => void;
   onStartSessionDrag?: (sessionId: string) => void;
   onEndSessionDrag?: () => void;
+  onDropWorkspacePane?: (sessionId: string, point: { clientX: number; clientY: number }) => void;
 }
 
 const getPaneAppearanceThemeId = (props: TerminalPaneProps): string => {
@@ -856,8 +1078,11 @@ const getPaneRenderedWorkspaceRect = (props: Pick<TerminalPaneProps, 'session' |
   if (!workspaceId) return null;
   const workspace = props.workspaceById.get(workspaceId);
   if (!workspace) return null;
-  if (resolveTerminalHibernateEnabledForProtocol(props.terminalSettings, props.host.protocol)
-    && activeTabStore.getActiveTabId() !== workspaceId) {
+  if (
+    !isRemoteDesktopProtocol(props.session.protocol)
+    && resolveTerminalHibernateEnabledForProtocol(props.terminalSettings, props.host.protocol)
+    && activeTabStore.getActiveTabId() !== workspaceId
+  ) {
     return null;
   }
   if (workspace.viewMode === 'focus' && workspace.focusedSessionId === props.session.id) {
@@ -893,6 +1118,7 @@ const terminalPanePropsAreEqual = (
   prev.splitHorizontalHandlersRef === next.splitHorizontalHandlersRef &&
   prev.splitVerticalHandlersRef === next.splitVerticalHandlersRef &&
   getPaneAppearanceThemeId(prev) === getPaneAppearanceThemeId(next) &&
+  prev.isVaultInitialized === next.isVaultInitialized &&
   prev.keys === next.keys &&
   prev.identities === next.identities &&
   prev.snippets === next.snippets &&
@@ -934,7 +1160,15 @@ const terminalPanePropsAreEqual = (
   prev.onCommandSubmitted === next.onCommandSubmitted &&
   prev.onSetWorkspaceFocusedSession === next.onSetWorkspaceFocusedSession &&
   prev.onSplitSession === next.onSplitSession &&
+  prev.onConnectRemoteDesktop === next.onConnectRemoteDesktop &&
+  prev.onCopySessionToNewWindow === next.onCopySessionToNewWindow &&
   prev.isBroadcastEnabled === next.isBroadcastEnabled &&
+  prev.isComposeSendToAll === next.isComposeSendToAll &&
+  prev.isGlobalBroadcastEnabled === next.isGlobalBroadcastEnabled &&
+  prev.isGlobalComposeSendToAll === next.isGlobalComposeSendToAll &&
+  prev.canUseGlobalBroadcast === next.canUseGlobalBroadcast &&
+  prev.onToggleGlobalBroadcast === next.onToggleGlobalBroadcast &&
+  prev.onToggleGlobalComposeSendTarget === next.onToggleGlobalComposeSendTarget &&
   prev.onBroadcastInput === next.onBroadcastInput &&
   prev.onBroadcastInterruptPriorityChange === next.onBroadcastInterruptPriorityChange &&
   prev.onToggleWorkspaceComposeBar === next.onToggleWorkspaceComposeBar &&
@@ -945,6 +1179,7 @@ const terminalPanePropsAreEqual = (
   prev.onRemoveSessionFromWorkspace === next.onRemoveSessionFromWorkspace &&
   prev.onReorderTabs === next.onReorderTabs &&
   prev.onStartSessionDrag === next.onStartSessionDrag &&
+  prev.onDropWorkspacePane === next.onDropWorkspacePane &&
   prev.onEndSessionDrag === next.onEndSessionDrag
 );
 
@@ -952,9 +1187,9 @@ type WorkspaceDetachPointerDragOptions = {
   inActiveWorkspace: boolean;
   session: TerminalSession;
   terminalSettings?: TerminalSettings;
-  workspaceById: Map<string, Workspace>;
   onStartSessionDrag?: (sessionId: string) => void;
   onEndSessionDrag?: () => void;
+  onDropWorkspacePane?: (sessionId: string, point: { clientX: number; clientY: number }) => void;
   onRemoveSessionFromWorkspace?: TerminalPaneProps['onRemoveSessionFromWorkspace'];
   onReorderTabs?: TerminalPaneProps['onReorderTabs'];
 };
@@ -963,9 +1198,9 @@ export function useWorkspaceDetachPointerDrag({
   inActiveWorkspace,
   session,
   terminalSettings,
-  workspaceById,
   onStartSessionDrag,
   onEndSessionDrag,
+  onDropWorkspacePane,
   onRemoveSessionFromWorkspace,
   onReorderTabs,
 }: WorkspaceDetachPointerDragOptions): (event: React.PointerEvent<HTMLElement>) => void {
@@ -1071,19 +1306,6 @@ export function useWorkspaceDetachPointerDrag({
       return insertionTarget;
     };
 
-    const resolveStableInsertionTarget = (insertionTarget: ReturnType<typeof getTopTabInsertionTarget>) => {
-      if (!insertionTarget || insertionTarget.tabId !== session.workspaceId) return insertionTarget;
-      const sourceWorkspace = session.workspaceId ? workspaceById.get(session.workspaceId) : undefined;
-      if (!sourceWorkspace) return insertionTarget;
-      const remainingSessionIds = collectSessionIds(sourceWorkspace.root)
-        .filter((candidateId) => candidateId !== session.id);
-      if (remainingSessionIds.length !== 1) return insertionTarget;
-      return {
-        tabId: remainingSessionIds[0],
-        position: insertionTarget.position,
-      };
-    };
-
     const startDragIfNeeded = (pointerEvent: PointerEvent) => {
       if (cleanupFinished || dragStarted) return;
       const dx = pointerEvent.clientX - startPoint.clientX;
@@ -1130,9 +1352,10 @@ export function useWorkspaceDetachPointerDrag({
       const shouldDetach = dragStarted
         && !!topTabsRoot
         && isPointInsideRect(pointerEvent, topTabsRoot.getBoundingClientRect());
+      if (dragStarted && !shouldDetach) onDropWorkspacePane?.(session.id, pointerEvent);
       cleanup();
       if (shouldDetach) {
-        const stableInsertionTarget = resolveStableInsertionTarget(insertionTarget);
+        const stableInsertionTarget = insertionTarget;
         if (onRemoveSessionFromWorkspace) {
           onRemoveSessionFromWorkspace(
             session.id,
@@ -1162,13 +1385,13 @@ export function useWorkspaceDetachPointerDrag({
     cleanupActiveDrag,
     inActiveWorkspace,
     onEndSessionDrag,
+    onDropWorkspacePane,
     onRemoveSessionFromWorkspace,
     onReorderTabs,
     onStartSessionDrag,
     session,
     terminalSettings?.dynamicTabTitleMode,
-    workspaceById,
-  ]);
+    ]);
 }
 
 const TerminalPane: React.FC<TerminalPaneProps> = memo(({
@@ -1190,6 +1413,7 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   splitVerticalHandlersRef,
   resolveSessionAppearance,
   hostMap,
+  isVaultInitialized,
   keys,
   identities,
   snippets,
@@ -1232,7 +1456,15 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   onCommandSubmitted,
   onSetWorkspaceFocusedSession,
   onSplitSession,
+  onConnectRemoteDesktop,
+  onCopySessionToNewWindow,
   isBroadcastEnabled,
+  isComposeSendToAll,
+  isGlobalBroadcastEnabled,
+  isGlobalComposeSendToAll,
+  canUseGlobalBroadcast,
+  onToggleGlobalBroadcast,
+  onToggleGlobalComposeSendTarget,
   onBroadcastInput,
   onBroadcastInterruptPriorityChange,
   onToggleWorkspaceComposeBar,
@@ -1245,6 +1477,7 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   onReorderTabs,
   onStartSessionDrag,
   onEndSessionDrag,
+  onDropWorkspacePane,
 }) => {
   const layoutSuppressActive = useTerminalLayoutSuppressActive();
   const deferPaneLayoutUpdate = isResizing || layoutSuppressActive;
@@ -1260,7 +1493,9 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     [isTerminalLayerVisible, session.id, session.workspaceId, workspaceById],
   );
   const renderSnapshot = useSyncExternalStore(activeTabStore.subscribe, getRenderSnapshot, getRenderSnapshot);
-  const { paneState, isFocusedPane } = parseTerminalPaneRenderSnapshot(renderSnapshot);
+  const parsedPane = parseTerminalPaneRenderSnapshot(renderSnapshot);
+  const { paneState, isFocusedPane } = parsedPane;
+  const terminalInputProps = resolveTerminalPaneInputProps(parsedPane);
   // Live titles/icons are store-driven; per-session snapshot so other panes do
   // not re-render when only a sibling title changes.
   const presentedSession = usePresentedSession(session);
@@ -1280,10 +1515,12 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     setPaneVisible(session.id, isVisible);
   }, [session.id, isVisible]);
   useEffect(() => () => removePaneVisible(session.id), [session.id]);
+  const isRemoteDesktop = isRemoteDesktopProtocol(session.protocol);
   const inActiveWorkspace = !!activeWorkspaceId;
   const isFocusMode = paneState.mode === 'focus';
   const isSplitViewVisible = paneState.mode === 'split';
-  const hibernateHiddenTabs = resolveTerminalHibernateEnabledForProtocol(terminalSettings, host.protocol);
+  const hibernateHiddenTabs = !isRemoteDesktop
+    && resolveTerminalHibernateEnabledForProtocol(terminalSettings, host.protocol);
   const layoutWorkspaceId = activeWorkspaceId ?? (!hibernateHiddenTabs ? session.workspaceId : undefined);
   const layoutWorkspace = layoutWorkspaceId ? workspaceById.get(layoutWorkspaceId) : undefined;
   const keepsWorkspacePresentation = !!layoutWorkspace;
@@ -1342,6 +1579,14 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   }, [deferPaneLayoutUpdate, isFocusedPane, isFocusMode, isSplitViewVisible, isVisible, livePaneLayoutKey]);
 
   const paneLayoutKey = paneLayoutKeyRef.current;
+  const workspacePaneCount = layoutWorkspace ? collectSessionIds(layoutWorkspace.root).length : 0;
+  const hasMultipleWorkspacePanes = inActiveWorkspace && !isFocusMode && workspacePaneCount > 1;
+  const paneOuterEdges = useMemo(
+    () => (hasMultipleWorkspacePanes
+      ? getWorkspacePaneOuterEdges(layoutWorkspace?.root, session.id)
+      : { left: false, right: false, top: false, bottom: false }),
+    [hasMultipleWorkspacePanes, layoutWorkspace?.root, session.id],
+  );
   const isMagnified = isVisible
     && magnifiedPane?.target.kind === 'terminal'
     && magnifiedPane.target.sessionId === session.id
@@ -1349,39 +1594,80 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
   const isCoveredByMagnification = isVisible
     && magnifiedPane?.tabId === (activeWorkspaceId ?? session.id)
     && !isMagnified;
-  const [magnifiedSurfaceBounds, setMagnifiedSurfaceBounds] = useState<{
-    left: number;
-    top: number;
-    width: number;
-    height: number;
-  } | null>(null);
+  const [magnifiedSurfaceBounds, setMagnifiedSurfaceBounds] = useState<MagnifiedSurfaceBounds | null>(null);
+  const prevMagnificationTransitionRef = useRef({
+    isVisible,
+    isMagnified,
+  });
   useLayoutEffect(() => {
+    const prev = prevMagnificationTransitionRef.current;
+    prevMagnificationTransitionRef.current = { isVisible, isMagnified };
+    const shouldAnimate = shouldAnimatePaneMagnificationTransition({
+      wasVisible: prev.isVisible,
+      isVisible,
+      wasMagnified: prev.isMagnified,
+      isMagnified,
+    });
     if (!isMagnified) {
-      setMagnifiedSurfaceBounds(null);
-      return undefined;
+      if (!isVisible || !shouldAnimate) {
+        setMagnifiedSurfaceBounds(null);
+        return undefined;
+      }
+      // Keep the geometry transition and stacking level through restore.
+      const timerId = window.setTimeout(
+        () => setMagnifiedSurfaceBounds(null),
+        PANE_MAGNIFICATION_DURATION_MS + 50,
+      );
+      return () => window.clearTimeout(timerId);
     }
     const pane = paneElementRef.current;
     const surface = pane?.closest<HTMLElement>('[data-section="terminal-workspace"]');
-    if (!surface) return undefined;
-    const update = () => {
+    // The direct parent is the relative split layout container, even while
+    // the pane is fixed (offsetParent would be null during a quick re-zoom).
+    const layoutParent = pane?.parentElement;
+    if (!surface || !layoutParent) return undefined;
+    const update = (animate: boolean) => {
       const bounds = surface.getBoundingClientRect();
-      setMagnifiedSurfaceBounds({
+      const origin = layoutParent.getBoundingClientRect();
+      if (animate && pane && pane.style.position !== 'fixed') {
+        const geometry = {
+          left: pane.style.left,
+          top: pane.style.top,
+          width: pane.style.width,
+          height: pane.style.height,
+        };
+        if (Object.values(geometry).some((value) => value.endsWith('%'))) {
+          // Commit parent-resolved pixels while still absolute. Flush layout
+          // before switching to fixed so the transition starts from these px,
+          // rather than re-resolving the old percentages against the viewport.
+          Object.assign(pane.style, resolvePaneMagnificationLayoutGeometry(geometry, origin));
+          pane.getBoundingClientRect();
+        }
+      }
+      setMagnifiedSurfaceBounds((current) => resolveNextMagnifiedSurfaceBounds(current, {
         left: bounds.left,
         top: bounds.top,
         width: bounds.width,
         height: bounds.height,
-      });
+        layoutOrigin: { left: origin.left, top: origin.top, width: origin.width, height: origin.height },
+        animate,
+      }));
     };
-    update();
+    update(shouldAnimate);
     if (typeof ResizeObserver === 'undefined') return undefined;
-    const observer = new ResizeObserver(update);
+    const observer = new ResizeObserver(() => update(false));
     observer.observe(surface);
     return () => observer.disconnect();
-  }, [isMagnified]);
+  }, [isMagnified, isVisible]);
+  const magnifiedDevicePixelRatio = typeof window === 'undefined' ? 1 : (window.devicePixelRatio || 1);
+  const animateMagnification = !isMagnified || (magnifiedSurfaceBounds?.animate ?? true);
   const style: React.CSSProperties = resolvePaneMagnificationStyle(
     layoutStyle,
     isMagnified && !!magnifiedSurfaceBounds,
     magnifiedSurfaceBounds,
+    magnifiedDevicePixelRatio,
+    magnifiedSurfaceBounds?.layoutOrigin,
+    animateMagnification,
   );
 
   useLayoutEffect(() => {
@@ -1459,7 +1745,15 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     : undefined;
   const splitHorizontalHandler = splitHorizontalHandlersRef.current.get(session.id);
   const splitVerticalHandler = splitVerticalHandlersRef.current.get(session.id);
-  const broadcastEnabled = activeWorkspaceId ? !!isBroadcastEnabled?.(activeWorkspaceId) : false;
+  const broadcastEnabled = activeWorkspaceId
+    ? !!isBroadcastEnabled?.(activeWorkspaceId)
+    : (isGlobalBroadcastEnabled ?? false);
+  const composeSendToAll = activeWorkspaceId
+    ? !!isComposeSendToAll?.(activeWorkspaceId)
+    : !!isGlobalComposeSendToAll;
+  const toggleComposeSendTarget = !activeWorkspaceId && canUseGlobalBroadcast
+    ? onToggleGlobalComposeSendTarget
+    : undefined;
   const isHostEphemeral = !isSavedVaultHost(hostMap.get(host.id));
   const sessionAppearance = useMemo(
     () => resolveSessionAppearance({ host, isEphemeral: isHostEphemeral }),
@@ -1510,9 +1804,9 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     inActiveWorkspace,
     session,
     terminalSettings,
-    workspaceById,
     onStartSessionDrag,
     onEndSessionDrag,
+    onDropWorkspacePane,
     onRemoveSessionFromWorkspace,
     onReorderTabs,
   });
@@ -1520,25 +1814,129 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
     onTerminalFontSizeChange?.(session.id, nextFontSize);
   }, [onTerminalFontSizeChange, session.id]);
 
+  const companionVnc = !isRemoteDesktop && hasCompanionVnc(host);
+  const companionRdp = !isRemoteDesktop && hasCompanionRdp(host);
+  const showCompanionQuickActions = Boolean(
+    onConnectRemoteDesktop && (companionVnc || companionRdp) && isVisible && session.status === 'connected',
+  );
+  const remoteDesktopTabId = activeWorkspaceId ?? session.id;
+  const subscribeRemoteDesktopBridge = useCallback(
+    (listener: () => void) => (isRemoteDesktop ? subscribeRemoteDesktopLayerBridge(listener) : () => {}),
+    [isRemoteDesktop],
+  );
+  const isRemoteDesktopSftpOpen = useSyncExternalStore(
+    subscribeRemoteDesktopBridge,
+    () => (isRemoteDesktop ? getRemoteDesktopSftpOpenForTab(remoteDesktopTabId) : false),
+    () => false,
+  );
+  const hasRemoteDesktopAskAi = useSyncExternalStore(
+    subscribeRemoteDesktopBridge,
+    () => (isRemoteDesktop ? getHasRemoteDesktopAskAiHandler() : false),
+    () => false,
+  );
+  const canOpenCompanionSftp = isRemoteDesktop && canOpenCompanionRemoteDesktopSftp(session, host);
+  const handleOpenCompanionSftp = useCallback(() => {
+    onOpenSftp(host, undefined, undefined, session.id);
+  }, [host, onOpenSftp, session.id]);
+  const handleRemoteDesktopAskAi = useCallback(
+    (payload: RemoteDesktopScreenshotDraftPayload | null) => {
+      invokeRemoteDesktopAskAi(session.id, payload);
+    },
+    [session.id],
+  );
+  const handleRemoteDesktopStatusChange = useCallback(
+    (sid: string, nextStatus: 'connecting' | 'connected' | 'disconnected') => {
+      onStatusChange(sid, nextStatus);
+    },
+    [onStatusChange],
+  );
+
   return (
     <div
       ref={paneElementRef}
       data-session-id={session.id}
       data-section="terminal-split-pane"
       data-focused={isFocusedPane ? 'true' : undefined}
+      data-multi-pane={hasMultipleWorkspacePanes ? 'true' : undefined}
+      data-magnified={magnifiedSurfaceBounds ? 'true' : undefined}
+      data-workspace-corner-bl={paneOuterEdges.left && paneOuterEdges.bottom ? 'true' : undefined}
+      data-workspace-corner-br={paneOuterEdges.right && paneOuterEdges.bottom ? 'true' : undefined}
       inert={isVisible && !isCoveredByMagnification ? undefined : true}
       className={cn(
         "absolute bg-background",
         inActiveWorkspace && "workspace-pane",
         isVisible && "z-10",
-        isMagnified && magnifiedSurfaceBounds && "animate-in fade-in zoom-in-95 duration-150",
+        magnifiedSurfaceBounds && "overflow-hidden rounded-md shadow-2xl [clip-path:inset(0_round_0.375rem)]",
       )}
       style={style}
       tabIndex={-1}
       onClick={handlePaneClick}
       onFocusCapture={handlePaneClick}
     >
-      <Terminal
+      {isRemoteDesktop && isRemoteDesktopProtocol(session.protocol) ? (
+        <LazyLoadBoundary name="Remote desktop" resetKey={session.id}>
+          <Suspense fallback={<div className="h-full w-full bg-black" aria-hidden="true" />}>
+            <LazyRemoteDesktopPane
+              sessionId={session.id}
+              workspaceId={session.workspaceId}
+              protocol={session.protocol}
+              host={host}
+              chainHosts={chainHosts}
+              keys={keys}
+              identities={identities}
+              knownHosts={knownHosts}
+              isVisible={isVisible}
+              isFocused={paneState.mode === 'split' ? isFocusedPane : true}
+              inWorkspace={keepsWorkspacePresentation}
+              onStatusChange={handleRemoteDesktopStatusChange}
+              onCloseSession={onCloseSession}
+              onPopOut={onCopySessionToNewWindow}
+              onOpenSftp={canOpenCompanionSftp ? handleOpenCompanionSftp : undefined}
+              isSftpOpen={canOpenCompanionSftp ? isRemoteDesktopSftpOpen : false}
+              onAskAi={hasRemoteDesktopAskAi ? handleRemoteDesktopAskAi : undefined}
+              onTerminalDataCapture={onTerminalDataCapture}
+            />
+          </Suspense>
+        </LazyLoadBoundary>
+      ) : (
+        <>
+          {showCompanionQuickActions && (
+            <div
+              className="pointer-events-auto absolute right-2 top-1.5 z-20 flex items-center gap-1 opacity-45 transition-opacity hover:opacity-100"
+              data-section="ssh-companion-desktop-actions"
+              onMouseDown={(e) => e.stopPropagation()}
+            >
+              {companionRdp && (
+                <button
+                  type="button"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-blue-500/30 bg-background/90 px-1.5 text-[10px] font-semibold text-foreground shadow-sm backdrop-blur-sm transition-colors hover:bg-blue-500/15 hover:border-blue-500/50"
+                  title="Open RDP in split pane"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onConnectRemoteDesktop?.(host, 'rdp', { splitFromSessionId: session.id });
+                  }}
+                >
+                  <RdpProtocolIcon size={12} className="text-blue-500" />
+                  <span>RDP</span>
+                </button>
+              )}
+              {companionVnc && (
+                <button
+                  type="button"
+                  className="inline-flex h-6 items-center gap-1 rounded-md border border-teal-500/30 bg-background/90 px-1.5 text-[10px] font-semibold text-foreground shadow-sm backdrop-blur-sm transition-colors hover:bg-teal-500/15 hover:border-teal-500/50"
+                  title="Open VNC in split pane"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onConnectRemoteDesktop?.(host, 'vnc', { splitFromSessionId: session.id });
+                  }}
+                >
+                  <VncProtocolIcon size={12} className="text-teal-500" />
+                  <span>VNC</span>
+                </button>
+              )}
+            </div>
+          )}
+          <Terminal
         host={host}
         keys={keys}
         identities={identities}
@@ -1546,14 +1944,12 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         chainHosts={chainHosts}
         appearanceTheme={sessionAppearanceTheme}
         knownHosts={knownHosts}
-        isVisible={isVisible}
+        {...terminalInputProps}
         paneLayoutKey={paneLayoutKey}
         inWorkspace={keepsWorkspacePresentation}
         isResizing={isResizing}
         isFocusMode={layoutWorkspace?.viewMode === 'focus'}
         isPaneMagnified={isMagnified}
-        isFocused={isFocusedPane}
-        isFocusedPane={isSplitViewVisible ? isFocusedPane : undefined}
         fontFamilyId={terminalFontFamilyId}
         fontSize={fontSize}
         terminalTheme={terminalTheme}
@@ -1565,6 +1961,7 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         workspaceId={session.workspaceId}
         orgShareRole={session.orgShareRole}
         restoreState={session.restoreState}
+        vaultInitializedOverride={isVaultInitialized}
         pendingInitialCwd={session.pendingInitialCwd}
         shellType={session.shellType}
         lastCwd={session.lastCwd}
@@ -1606,10 +2003,18 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         onSplitHorizontal={session.orgShareRole === "guest" ? undefined : (onSplitSession ? splitHorizontalHandler : undefined)}
         onSplitVertical={session.orgShareRole === "guest" ? undefined : (onSplitSession ? splitVerticalHandler : undefined)}
         isBroadcastEnabled={session.orgShareRole === "guest" ? false : broadcastEnabled}
-        onToggleBroadcast={session.orgShareRole === "guest" ? undefined : (inActiveWorkspace ? workspaceBroadcastHandler : undefined)}
+        composeSendToAll={inActiveWorkspace || session.orgShareRole === "guest" ? undefined : composeSendToAll}
+        onToggleComposeSendTarget={session.orgShareRole === "guest" ? undefined : toggleComposeSendTarget}
+        onToggleBroadcast={
+          session.orgShareRole === "guest"
+            ? undefined
+            : inActiveWorkspace
+              ? workspaceBroadcastHandler
+              : (canUseGlobalBroadcast ? onToggleGlobalBroadcast : undefined)
+        }
         onToggleComposeBar={inActiveWorkspace ? onToggleWorkspaceComposeBar : undefined}
         isWorkspaceComposeBarOpen={inActiveWorkspace ? isComposeBarOpen : undefined}
-        onBroadcastInput={broadcastEnabled ? onBroadcastInput : undefined}
+        onBroadcastInput={onBroadcastInput}
         onBroadcastInterruptPriorityChange={onBroadcastInterruptPriorityChange}
         onSnippetExecutorChange={onSnippetExecutorChange}
         onProgrammaticCommandLogRewriteChange={onProgrammaticCommandLogRewriteChange}
@@ -1628,6 +2033,20 @@ const TerminalPane: React.FC<TerminalPaneProps> = memo(({
         onDetachDragStart={session.orgShareRole === "guest" ? undefined : (inActiveWorkspace ? handleDetachDragStart : undefined)}
         onDetachDragEnd={session.orgShareRole === "guest" ? undefined : (inActiveWorkspace ? handleDetachDragEnd : undefined)}
       />
+        </>
+      )}
+      {magnifiedSurfaceBounds && (
+        <div
+          aria-hidden="true"
+          data-section="pane-magnification-stroke"
+          className="pointer-events-none absolute inset-0 z-50"
+          style={{
+            boxSizing: 'border-box',
+            border: '1px solid hsl(var(--primary))',
+            borderRadius: 'inherit',
+          }}
+        />
+      )}
     </div>
   );
 }, terminalPanePropsAreEqual);
@@ -1655,6 +2074,7 @@ interface TerminalPanesHostProps {
   splitVerticalHandlersRef: React.MutableRefObject<Map<string, () => void>>;
   resolveSessionAppearance: (hostScope: TerminalAppearanceHostScope) => ResolvedAppearance;
   hostMap: Map<string, Host>;
+  isVaultInitialized?: boolean;
   keys: SSHKey[];
   identities: Identity[];
   snippets: Snippet[];
@@ -1687,9 +2107,9 @@ interface TerminalPanesHostProps {
   onOpenTheme: () => void;
   onOpenSystem?: () => void;
   onCloseSession: (sessionId: string) => void;
-  onStatusChange: (sessionId: string, status: TerminalSession['status']) => void;
+  onStatusChange: (sessionId: string, status: TerminalSession['status'], sftpHost?: Host) => void;
   onSessionExit: (sessionId: string, evt: TerminalSessionExitEvent) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onOsDetected: (hostId: string, distro: string) => void;
   onUpdateHost: (host: Host) => void;
   onAddKnownHost?: (knownHost: KnownHost) => void;
@@ -1697,7 +2117,19 @@ interface TerminalPanesHostProps {
   onCommandSubmitted?: (command: string, hostId: string, hostLabel: string, sessionId: string) => void;
   onSetWorkspaceFocusedSession?: (workspaceId: string, sessionId: string) => void;
   onSplitSession?: (sessionId: string, direction: SplitDirection) => void;
+  onConnectRemoteDesktop?: (
+    host: Host,
+    protocol: RemoteDesktopProtocol,
+    options?: { splitFromSessionId?: string },
+  ) => string | null | void;
+  onCopySessionToNewWindow?: (sessionId: string) => void;
   isBroadcastEnabled?: (workspaceId: string) => boolean;
+  isComposeSendToAll?: (workspaceId: string) => boolean;
+  isGlobalBroadcastEnabled?: boolean;
+  isGlobalComposeSendToAll?: boolean;
+  canUseGlobalBroadcast?: boolean;
+  onToggleGlobalBroadcast?: () => void;
+  onToggleGlobalComposeSendTarget?: () => void;
   onBroadcastInput: (
     data: string,
     sourceSessionId: string,
@@ -1719,6 +2151,7 @@ interface TerminalPanesHostProps {
   onReorderTabs?: (draggedId: string, targetId: string, position: 'before' | 'after', additionalTabIds?: readonly string[]) => void;
   onStartSessionDrag?: (sessionId: string) => void;
   onEndSessionDrag?: () => void;
+  onDropWorkspacePane?: (sessionId: string, point: { clientX: number; clientY: number }) => void;
 }
 
 const terminalPanesHostPropsAreEqual = (
@@ -1743,6 +2176,7 @@ const terminalPanesHostPropsAreEqual = (
   if (prev.splitVerticalHandlersRef !== next.splitVerticalHandlersRef) return false;
   if (prev.resolveSessionAppearance !== next.resolveSessionAppearance) return false;
   if (prev.hostMap !== next.hostMap) return false;
+  if (prev.isVaultInitialized !== next.isVaultInitialized) return false;
   if (prev.keys !== next.keys) return false;
   if (prev.identities !== next.identities) return false;
   if (prev.snippets !== next.snippets) return false;
@@ -1784,7 +2218,15 @@ const terminalPanesHostPropsAreEqual = (
   if (prev.onCommandSubmitted !== next.onCommandSubmitted) return false;
   if (prev.onSetWorkspaceFocusedSession !== next.onSetWorkspaceFocusedSession) return false;
   if (prev.onSplitSession !== next.onSplitSession) return false;
+  if (prev.onConnectRemoteDesktop !== next.onConnectRemoteDesktop) return false;
+  if (prev.onCopySessionToNewWindow !== next.onCopySessionToNewWindow) return false;
   if (prev.isBroadcastEnabled !== next.isBroadcastEnabled) return false;
+  if (prev.isComposeSendToAll !== next.isComposeSendToAll) return false;
+  if (prev.isGlobalBroadcastEnabled !== next.isGlobalBroadcastEnabled) return false;
+  if (prev.isGlobalComposeSendToAll !== next.isGlobalComposeSendToAll) return false;
+  if (prev.canUseGlobalBroadcast !== next.canUseGlobalBroadcast) return false;
+  if (prev.onToggleGlobalBroadcast !== next.onToggleGlobalBroadcast) return false;
+  if (prev.onToggleGlobalComposeSendTarget !== next.onToggleGlobalComposeSendTarget) return false;
   if (prev.onBroadcastInput !== next.onBroadcastInput) return false;
   if (prev.onBroadcastInterruptPriorityChange !== next.onBroadcastInterruptPriorityChange) return false;
   if (prev.onToggleWorkspaceComposeBar !== next.onToggleWorkspaceComposeBar) return false;
@@ -1796,6 +2238,7 @@ const terminalPanesHostPropsAreEqual = (
   if (prev.onReorderTabs !== next.onReorderTabs) return false;
   if (prev.onStartSessionDrag !== next.onStartSessionDrag) return false;
   if (prev.onEndSessionDrag !== next.onEndSessionDrag) return false;
+  if (prev.onDropWorkspacePane !== next.onDropWorkspacePane) return false;
 
   if (prev.workspaceRectsById === next.workspaceRectsById) return true;
 
@@ -1810,10 +2253,12 @@ const terminalPanesHostPropsAreEqual = (
   const activeWorkspace = activeTabId ? next.workspaceById.get(activeTabId) : undefined;
 
   return prev.sessions.every((session) => {
-    const isLocalTerminal = next.sessionHostsMap.get(session.id)?.protocol === 'local';
+    const isLocalOrRemoteDesktop =
+      next.sessionHostsMap.get(session.id)?.protocol === 'local'
+      || isRemoteDesktopProtocol(session.protocol);
     const isInVisibleSplitWorkspace = activeWorkspace?.viewMode !== 'focus'
       && session.workspaceId === activeWorkspace?.id;
-    if (!isLocalTerminal && !isInVisibleSplitWorkspace) return true;
+    if (!isLocalOrRemoteDesktop && !isInVisibleSplitWorkspace) return true;
     return workspaceRectsEqual(
       getPaneWorkspaceRect({ session, workspaceRectsById: prev.workspaceRectsById }),
       getPaneWorkspaceRect({ session, workspaceRectsById: next.workspaceRectsById }),

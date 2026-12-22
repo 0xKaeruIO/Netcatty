@@ -44,7 +44,7 @@ describe('mcpClientTools', () => {
     assert.ok(tool);
     const result = await tool.execute?.(
       { query: 'routing' },
-      { toolCallId: 't1', messages: [] },
+      { toolCallId: 't1', messages: [] } as unknown as Parameters<NonNullable<typeof tool.execute>>[1],
     );
     assert.deepEqual(result, { hits: 1 });
     assert.deepEqual(calls, [{

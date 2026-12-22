@@ -6,7 +6,7 @@
  * and a bottom toolbar with muted controls + subtle send button.
  */
 
-import { ArrowUp, AtSign, Check, ChevronDown, ChevronRight, Cpu, Eye, FileText, ImageIcon, Loader2, MessageSquare, Package, Plus, ShieldCheck, SquareTerminal, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUp, AtSign, BookOpen, Check, ChevronDown, ChevronRight, Cpu, Eye, FileText, ImageIcon, Loader2, MessageSquare, Package, Plus, ShieldCheck, Sparkles, SquareTerminal, X, Zap } from 'lucide-react';
 import {
   resolveModelSelectionWithThinking,
   resolveThinkingSelection,
@@ -33,6 +33,8 @@ import {
   filterQuickMessages,
   filterSystemSlashCommands,
   filterUserSkillsForSlash,
+  getRebindSlashCommandArg,
+  getRenameSlashCommandTitle,
   getSlashCommandItemKey,
   getSystemSlashCommand,
   SYSTEM_BUILTIN_SLASH_COMMANDS,
@@ -41,7 +43,7 @@ import {
   type UserSkillSlashOption,
 } from '../../infrastructure/ai/quickMessages';
 import { SlashCommandPicker } from './SlashCommandPicker';
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useI18n } from '../../application/i18n/I18nProvider';
 import { createPortal } from 'react-dom';
 import type { FormEvent } from 'react';
@@ -54,6 +56,8 @@ import {
 } from '../ai-elements/prompt-input';
 import type { PromptInputStatus } from '../ai-elements/prompt-input';
 import type { AgentModelPreset, AIPermissionMode, ProviderConfig, UploadedFile } from '../../infrastructure/ai/types';
+import type { VaultNote } from '../../domain/models';
+import { createVaultNoteSearchIndex } from '../../domain/notes';
 import { ProviderIconBadge } from '../settings/tabs/ai/ProviderIconBadge';
 import { VariableSizeVirtualList, type VariableSizeVirtualListHandle } from '../ui/VariableSizeVirtualList';
 import { Tooltip, TooltipContent, TooltipTrigger } from '../ui/tooltip';
@@ -71,6 +75,11 @@ import {
   resolveVisibleChatInputHeight,
   resolveVisibleChatInputMaxHeight,
 } from './chatInputResize';
+import { resolveModelVisionSupport } from '../../infrastructure/ai/visionCapability';
+import {
+  isRemoteDesktopScreenshotFile,
+  REMOTE_DESKTOP_QUICK_PROMPTS,
+} from './remoteDesktopAiDraft';
 
 const PERMISSION_PICKER_WIDTH = 200;
 const THINKING_PICKER_WIDTH = 168;
@@ -78,10 +87,23 @@ const MENU_VIEWPORT_GUTTER = 8;
 const CONTEXT_USAGE_RING_RADIUS = 10;
 const CONTEXT_USAGE_RING_CIRCUMFERENCE = 2 * Math.PI * CONTEXT_USAGE_RING_RADIUS;
 
+export function replaceSlashQueryWithCommand(
+  text: string,
+  range: { start: number; end: number } | null,
+  command: string,
+): string {
+  const replacement = `/${command} `;
+  return range ? `${text.slice(0, range.start)}${replacement}${text.slice(range.end)}` : replacement;
+}
+
+export function replaceSlashQueryWithRename(text: string, range: { start: number; end: number } | null): string {
+  return replaceSlashQueryWithCommand(text, range, 'rename');
+}
+
 function formatContextTokens(tokens: number): string {
-  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
-  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(tokens >= 100_000 ? 0 : 1)}K`;
-  return String(Math.max(0, Math.round(tokens)));
+  if (tokens < 1_000) return String(Math.max(0, Math.round(tokens)));
+  const thousands = Math.round(tokens / 100) / 10;
+  return thousands < 1_000 ? `${thousands}K` : `${Math.round(tokens / 10_000) / 100}M`;
 }
 
 /**
@@ -100,6 +122,7 @@ export interface ProviderSwitcherConfig {
   selectedModelId?: string;
   /** Fires when the user picks a (providerId, modelId) pair. */
   onSelect: (providerId: string, modelId: string, contextWindow?: number) => void;
+  onContextWindow?: (providerId: string, modelId: string, contextWindow: number) => void;
 }
 
 type ComposerHasTextStore = {
@@ -185,8 +208,14 @@ const ComposerSendUi = React.memo(function ComposerSendUi({
 
 interface ChatInputProps {
   value: string;
+  /**
+   * Monotonic revision bumped by the parent whenever an authoritative reset
+   * (e.g. post-send draft clear) must be applied to the uncontrolled textarea
+   * even when `value` stayed equal across renders (such as `""` -> `""`).
+   */
+  valueRevision?: number;
   onChange: (value: string) => void;
-  onSend: () => void;
+  onSend: (textOverride?: string) => void;
   onCompact?: () => void;
   /** When false, hide/ignore `/compact` so the composer is not cleared as a silent no-op. */
   canCompact?: boolean;
@@ -204,6 +233,23 @@ interface ChatInputProps {
   placeholder?: string;
   /** Available model presets for the current agent */
   modelPresets?: AgentModelPreset[];
+  /** Live agent model catalog is still loading. */
+  modelCatalogLoading?: boolean;
+  /** Provenance of the active model list, rendered as the picker status chip. */
+  modelCatalogSource?: 'live' | 'last-known-good' | 'presets';
+  /** ISO timestamp of the successful fetch backing `modelCatalogSource`. */
+  modelCatalogFetchedAt?: string;
+  /** The catalog warning text behind the host's retry banner, when present. */
+  modelCatalogWarning?: string;
+  /** Manual refresh action for the picker's refresh button (force path). */
+  onRefreshModelCatalog?: () => void;
+  onModelPickerOpen?: () => void;
+  /**
+   * Offer the picker's "use custom model" action. Disable when the current
+   * agent locks the model (e.g. managed Codex `model` config overrides the
+   * selection on every send).
+   */
+  allowCustomModelEntry?: boolean;
   /** Currently selected model ID */
   selectedModelId?: string;
   /** Callback when user selects a model */
@@ -215,7 +261,18 @@ interface ChatInputProps {
   /** Callback to remove a file */
   onRemoveFile?: (id: string) => void;
   /** Available hosts for @ mention */
-  hosts?: Array<{ sessionId: string; hostname: string; label: string; connected: boolean }>;
+  hosts?: Array<{ sessionId: string; hostname: string; label: string; connected: boolean; protocol?: string }>;
+  /** Explicit signal that the active tab/scope is a VNC or RDP remote desktop. */
+  isRemoteDesktopContext?: boolean;
+  onSendWithGrokMode?: (text: string) => void;
+  /** Optional handler invoked when a remote desktop quick prompt chip is clicked. */
+  onSendQuickPrompt?: (promptText: string) => void;
+  /** Force-show remote desktop quick prompt chips (auto-shown when a remote screen image is attached). */
+  showRemoteScreenQuickPrompts?: boolean;
+  /** Available Vault → Notes entries for the Mention Note picker */
+  notes?: VaultNote[];
+  /** Callback when the user picks a note to attach as context */
+  onMentionNote?: (note: VaultNote) => void;
   /** User skills currently selected for the next send */
   selectedUserSkills?: Array<{ id: string; slug: string; name: string; description: string }>;
   /** Available user skills for /skill-slug insertion */
@@ -244,10 +301,17 @@ interface ChatInputProps {
   onThinkingLevelChange?: (level: string) => void;
   /** Hidden retained panels must not leave body-portaled menus open. */
   parked?: boolean;
+  /** `/rename <title>`: rename the current chat (panel action, never sent to the agent). */
+  onRenameSession?: (title: string) => void;
+  /** `/chats`: list the chats visible to this panel (panel action, never sent to the agent). */
+  onListChats?: () => void;
+  /** `/rebind <n>`: rebind a dangling chat to this panel's scope (panel action, never sent to the agent). */
+  onRebindChat?: (arg: string) => void;
 }
 
 const ChatInput: React.FC<ChatInputProps> = ({
   value,
+  valueRevision = 0,
   onChange,
   onSend,
   onCompact,
@@ -265,12 +329,25 @@ const ChatInput: React.FC<ChatInputProps> = ({
   agentName,
   placeholder,
   modelPresets = [],
+  modelCatalogLoading = false,
+  modelCatalogSource,
+  modelCatalogFetchedAt,
+  modelCatalogWarning,
+  onRefreshModelCatalog,
+  onModelPickerOpen,
+  allowCustomModelEntry = true,
   selectedModelId,
   onModelSelect,
   files = [],
   onAddFiles,
   onRemoveFile,
   hosts = [],
+  isRemoteDesktopContext = false,
+  onSendQuickPrompt,
+  onSendWithGrokMode,
+  showRemoteScreenQuickPrompts,
+  notes = [],
+  onMentionNote,
   selectedUserSkills = [],
   userSkills = [],
   quickMessages = [],
@@ -283,9 +360,16 @@ const ChatInput: React.FC<ChatInputProps> = ({
   thinkingLevel,
   onThinkingLevelChange,
   parked = false,
+  onRenameSession,
+  onListChats,
+  onRebindChat,
 }) => {
   const { t } = useI18n();
-  const hasTerminalSelectionAttachment = files.some((file) => file.terminalSelection);
+  const hasImageAttachment = files.some((file) => file.mediaType.startsWith('image/'));
+  const hasRemoteScreenAttachment = files.some((file) => isRemoteDesktopScreenshotFile(file));
+  const hasTerminalSelectionAttachment = files.some(
+    (file) => file.terminalSelection || file.vaultNoteId || file.mediaType.startsWith('image/'),
+  );
   const composerDisabled = disabled || isSteering;
   const composerTextRef = useRef(value);
   const hasTextStoreRef = useRef<ComposerHasTextStore | null>(null);
@@ -298,13 +382,15 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const [composerMaxHeight, setComposerMaxHeight] = useState(CHAT_INPUT_MAX_HEIGHT);
   const composerDesiredHeightRef = useRef<number | null>(null);
   // Consolidate menu state into a single discriminated union to prevent multiple menus open simultaneously
-  type ActiveMenu = 'model' | 'thinking' | 'attach' | 'atMention' | 'slashCommand' | 'perm' | null;
+  type ActiveMenu = 'model' | 'thinking' | 'attach' | 'atMention' | 'noteMention' | 'slashCommand' | 'perm' | null;
   const [activeMenu, setActiveMenu] = useState<ActiveMenu>(null);
   const [menuPos, setMenuPos] = useState<{ left: number; bottom: number } | null>(null);
   const [inputPanelPos, setInputPanelPos] = useState<{ left: number; bottom: number; width: number } | null>(null);
   const [modelPrefs, setModelPrefs] = useState<ComposerModelPrefs>(() => readComposerModelPrefs(pickerScope));
   const [slashQuery, setSlashQuery] = useState('');
   const [slashRange, setSlashRange] = useState<{ start: number; end: number } | null>(null);
+  // Search query for the Mention Note picker
+  const [noteQuery, setNoteQuery] = useState('');
   // Active highlight index for @ mention / slash skill keyboard navigation
   const [activeMenuIndex, setActiveMenuIndex] = useState(0);
 
@@ -313,6 +399,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const showThinkingPicker = activeMenu === 'thinking';
   const showAttachMenu = activeMenu === 'attach';
   const showAtMention = activeMenu === 'atMention';
+  const showNoteMention = activeMenu === 'noteMention';
   const showSlashCommandPicker = activeMenu === 'slashCommand';
   const showPermPicker = activeMenu === 'perm';
 
@@ -322,6 +409,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
     setInputPanelPos(null);
     setSlashQuery('');
     setSlashRange(null);
+    setNoteQuery('');
   }, []);
 
   useEffect(() => {
@@ -470,15 +558,18 @@ const ChatInput: React.FC<ChatInputProps> = ({
     textareaRef.current?.value ?? composerTextRef.current
   ), []);
 
-  useEffect(() => {
-    if (value === pushedParentTextRef.current) return;
+  const lastValueRevisionRef = useRef(valueRevision);
+  useLayoutEffect(() => {
+    const revisionChanged = valueRevision !== lastValueRevisionRef.current;
+    lastValueRevisionRef.current = valueRevision;
+    if (!revisionChanged && value === pushedParentTextRef.current) return;
     pushedParentTextRef.current = value;
     composerTextRef.current = value;
     if (textareaRef.current && textareaRef.current.value !== value) {
       textareaRef.current.value = value;
     }
     syncHasComposerText(value);
-  }, [syncHasComposerText, value]);
+  }, [syncHasComposerText, value, valueRevision]);
 
   const commitComposerText = useCallback((next: string) => {
     composerTextRef.current = next;
@@ -490,13 +581,20 @@ const ChatInput: React.FC<ChatInputProps> = ({
     onChange(next);
   }, [onChange, syncHasComposerText]);
 
+  const syncUncommittedComposerText = useCallback(() => {
+    const current = readComposerText();
+    if (current !== pushedParentTextRef.current) {
+      commitComposerText(current);
+    }
+  }, [commitComposerText, readComposerText]);
+
   const parkedRef = useRef(parked);
   useEffect(() => {
     const becameParked = parked && !parkedRef.current;
     parkedRef.current = parked;
     if (!becameParked) return;
-    commitComposerText(readComposerText());
-  }, [commitComposerText, parked, readComposerText]);
+    syncUncommittedComposerText();
+  }, [parked, syncUncommittedComposerText]);
 
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
@@ -582,7 +680,12 @@ const ChatInput: React.FC<ChatInputProps> = ({
     closeAllMenus();
   }, [readComposerText, commitComposerText, closeAllMenus]);
 
-  const openInputPanelMenu = useCallback((menu: 'atMention' | 'slashCommand') => {
+  const handleSelectNoteMention = useCallback((note: VaultNote) => {
+    onMentionNote?.(note);
+    closeAllMenus();
+  }, [onMentionNote, closeAllMenus]);
+
+  const openInputPanelMenu = useCallback((menu: 'atMention' | 'noteMention' | 'slashCommand') => {
     const pos = getInputPanelMenuPos();
     if (!pos) return;
     setMenuPos(null);
@@ -711,6 +814,20 @@ const ChatInput: React.FC<ChatInputProps> = ({
         onCompact?.();
       }
       if (command === 'stop') onStop?.();
+      if (command === 'chats') onListChats?.();
+      if (command === 'rebind') {
+        // Replace a partial slash query (e.g. `/re`) with `/rebind ` so the
+        // user can finish the dangling-chat number; never leave `/re 1` to
+        // be sent to the agent.
+        commitComposerText(replaceSlashQueryWithCommand(readComposerText(), slashRange, 'rebind'));
+        closeAllMenus();
+        return;
+      }
+      if (command === 'rename') {
+        commitComposerText(replaceSlashQueryWithRename(readComposerText(), slashRange));
+        closeAllMenus();
+        return;
+      }
       commitComposerText('');
       closeAllMenus();
       return;
@@ -720,7 +837,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
       return;
     }
     insertUserSkillToken(item.skill);
-  }, [canCompact, closeAllMenus, commitComposerText, insertQuickMessage, insertUserSkillToken, onCompact, onStop]);
+  }, [canCompact, closeAllMenus, commitComposerText, insertQuickMessage, insertUserSkillToken, onCompact, onListChats, onStop, readComposerText, slashRange]);
 
   // Reset active highlight when a menu opens or when the *identity* of the
   // visible items changes. Watching only `.length` misses cases where the
@@ -745,6 +862,58 @@ const ChatInput: React.FC<ChatInputProps> = ({
   useEffect(() => {
     if (showSlashCommandPicker) setActiveMenuIndex(0);
   }, [showSlashCommandPicker, slashCommandKey]);
+
+  // Mention Note picker: filtered notes, highlight reset, search-input focus
+  const searchMentionNotes = useMemo(
+    () => showNoteMention ? createVaultNoteSearchIndex(notes) : null,
+    [notes, showNoteMention],
+  );
+  const noteMentionItems = useMemo(
+    () => searchMentionNotes?.(noteQuery) ?? [],
+    [searchMentionNotes, noteQuery],
+  );
+  const noteMentionKey = useMemo(
+    () => JSON.stringify(noteMentionItems.map((note) => note.id)),
+    [noteMentionItems],
+  );
+  const noteSearchInputRef = useRef<HTMLInputElement>(null);
+  const noteListId = React.useId();
+  useEffect(() => {
+    if (showNoteMention) setActiveMenuIndex(0);
+  }, [showNoteMention, noteMentionKey]);
+  useEffect(() => {
+    if (!showNoteMention || noteMentionItems.length === 0) return;
+    atMentionListRef.current?.scrollToIndex(activeMenuIndex);
+  }, [activeMenuIndex, noteMentionKey, noteMentionItems.length, showNoteMention]);
+  useEffect(() => {
+    if (!showNoteMention) return;
+    noteSearchInputRef.current?.focus();
+  }, [showNoteMention]);
+
+  const handleNoteMentionKeyDown = useCallback((e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.nativeEvent.isComposing) return;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeAllMenus();
+      return;
+    }
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const note = noteMentionItems[Math.min(activeMenuIndex, noteMentionItems.length - 1)];
+      if (note) handleSelectNoteMention(note);
+      return;
+    }
+    if (noteMentionItems.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setActiveMenuIndex((i) => (i + 1) % noteMentionItems.length);
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setActiveMenuIndex((i) => (i - 1 + noteMentionItems.length) % noteMentionItems.length);
+    }
+  }, [activeMenuIndex, closeAllMenus, handleSelectNoteMention, noteMentionItems]);
 
   useEffect(() => {
     if (!showSlashCommandPicker || !menuPos || slashCommandItems.length === 0) return;
@@ -871,6 +1040,21 @@ const ChatInput: React.FC<ChatInputProps> = ({
           commitComposerText('');
           return;
         }
+        if (systemCommand === 'rename') {
+          onRenameSession?.(getRenameSlashCommandTitle(submittedText));
+          commitComposerText('');
+          return;
+        }
+        if (systemCommand === 'chats') {
+          onListChats?.();
+          commitComposerText('');
+          return;
+        }
+        if (systemCommand === 'rebind') {
+          onRebindChat?.(getRebindSlashCommandArg(submittedText));
+          commitComposerText('');
+          return;
+        }
         return;
       }
       if (isStreaming && canSteer) {
@@ -881,7 +1065,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
       // abort; the parent clears value only after the user message is accepted.
       onSend();
     },
-    [canCompact, canSteer, commitComposerText, isStreaming, onCompact, onSend, onSteer, onStop, readComposerText],
+    [canCompact, canSteer, commitComposerText, isStreaming, onCompact, onListChats, onRebindChat, onRenameSession, onSend, onSteer, onStop, readComposerText],
   );
 
   const status: PromptInputStatus = isStreaming ? 'streaming' : 'idle';
@@ -921,7 +1105,11 @@ const ChatInput: React.FC<ChatInputProps> = ({
     ? providerSwitcherChipLabel
     : (selectedPreset?.name || modelName || providerName || t('ai.chat.noModel'));
   const modelChipMaxWidth = hasProviderSwitcher ? 'max-w-[168px]' : 'max-w-[96px]';
-  const hasModelPicker = hasProviderSwitcher || (modelPresets.length > 0 && !!onModelSelect);
+  // Keep the picker open-able while an SDK catalog load is pending: the host
+  // now shows build-time presets during loading, with the loading row when
+  // presets are still empty (#3584).
+  const hasModelPicker = hasProviderSwitcher
+    || ((modelPresets.length > 0 || modelCatalogLoading || !!onModelPickerOpen) && !!onModelSelect);
   const thinkingLevels = useMemo(
     () => (
       hasProviderSwitcher && onThinkingLevelChange
@@ -967,8 +1155,51 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const popoverMaxWidth = hasProviderSwitcher
     ? COMPOSER_PROVIDER_PICKER_WIDTH
     : COMPOSER_MODEL_PICKER_WIDTH;
+  const activeVisionProviderId = hasProviderSwitcher
+    ? selectedSwitcherProvider?.providerId
+    : undefined;
+  const activeVisionModelId = hasProviderSwitcher
+    ? (providerSwitcher?.selectedModelId || selectedSwitcherProvider?.defaultModel)
+    : (selectedBaseModelId || selectedModelId || modelName);
+  const hasRemoteDesktopHostInScope = hosts.some((host) => {
+    const protocol = host.protocol?.toLowerCase();
+    return protocol === 'vnc' || protocol === 'rdp';
+  });
+  const hasVisionContext = hasImageAttachment || isRemoteDesktopContext || hasRemoteDesktopHostInScope;
+  const activeModelVisionSupport = useMemo(
+    () => resolveModelVisionSupport({
+      providerId: activeVisionProviderId,
+      modelId: activeVisionModelId,
+    }),
+    [activeVisionProviderId, activeVisionModelId],
+  );
+  const showVisionWarningBanner = hasVisionContext && activeModelVisionSupport === 'no';
+  const showQuickPromptChips = (showRemoteScreenQuickPrompts ?? hasRemoteScreenAttachment)
+    && !isStreaming
+    && !composerDisabled;
+
+  const openModelPickerPopover = useCallback(() => {
+    if (!hasModelPicker || lockTurnConfiguration) return;
+    const rect = modelBtnRef.current?.getBoundingClientRect();
+    if (rect) {
+      const left = Math.max(8, Math.min(rect.left, window.innerWidth - popoverMaxWidth - 8));
+      setMenuPos({ left, bottom: window.innerHeight - rect.top + 6 });
+    }
+    setActiveMenu('model');
+    if (!hasProviderSwitcher) onModelPickerOpen?.();
+  }, [hasModelPicker, hasProviderSwitcher, lockTurnConfiguration, onModelPickerOpen, popoverMaxWidth]);
+
+  const handleQuickPromptClick = useCallback((promptText: string) => {
+    if (composerDisabled || isStreaming) return;
+    if (onSendQuickPrompt) {
+      onSendQuickPrompt(promptText);
+      return;
+    }
+    commitComposerText(promptText);
+    onSend(promptText);
+  }, [commitComposerText, composerDisabled, isStreaming, onSend, onSendQuickPrompt]);
   const contextUsagePercent = contextUsage
-    ? Math.min(100, Math.max(0, (contextUsage.inputTokens / contextUsage.contextWindow) * 100))
+    ? Math.min(100, Math.max(0, (contextUsage.usedTokens / contextUsage.contextWindow) * 100))
     : 0;
   const contextUsageRingColor = contextUsagePercent >= 80
     ? 'stroke-red-400'
@@ -978,9 +1209,9 @@ const ChatInput: React.FC<ChatInputProps> = ({
   const contextUsageRingOffset = CONTEXT_USAGE_RING_CIRCUMFERENCE
     * (1 - contextUsagePercent / 100);
   const contextUsageLabel = contextUsage
-    ? `${contextUsage.estimated ? '~' : ''}${t('ai.chat.contextUsage')}`
-      .replace('{used}', formatContextTokens(contextUsage.inputTokens))
-      .replace('{max}', formatContextTokens(contextUsage.contextWindow))
+    ? t('ai.chat.contextUsage', {
+      usage: `${formatContextTokens(contextUsage.usedTokens)} / ${formatContextTokens(contextUsage.contextWindow)}`,
+    })
     : '';
   const chipClassName =
     'inline-flex h-6 items-center gap-1 rounded-full px-1.5 text-[10.5px] text-foreground/72';
@@ -991,6 +1222,48 @@ const ChatInput: React.FC<ChatInputProps> = ({
 
   return (
     <div className="shrink-0 px-4 pb-4">
+      {showVisionWarningBanner && (
+        <div
+          role="status"
+          data-testid="ai-vision-model-warning"
+          className="mb-2 flex items-center gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-4 text-amber-600 dark:text-amber-400"
+        >
+          <AlertTriangle size={12} className="shrink-0 text-amber-500" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            {t('ai.vision.unsupportedModelWarning').replace('{model}', activeVisionModelId || modelLabel)}
+          </span>
+          {hasModelPicker && !lockTurnConfiguration && (
+            <button
+              type="button"
+              onClick={openModelPickerPopover}
+              className="shrink-0 rounded px-1.5 py-0.5 text-[11px] font-medium text-amber-700 underline-offset-2 transition-colors hover:bg-amber-500/15 hover:underline cursor-pointer dark:text-amber-300"
+            >
+              {t('ai.vision.switchModel')}
+            </button>
+          )}
+        </div>
+      )}
+      {showQuickPromptChips && (
+        <div
+          data-testid="ai-remote-screen-quick-prompts"
+          className="mb-1.5 flex flex-wrap items-center gap-1.5"
+        >
+          {REMOTE_DESKTOP_QUICK_PROMPTS.map((chip) => {
+            const label = t(chip.labelKey);
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                onClick={() => handleQuickPromptClick(label)}
+                className="inline-flex h-6 items-center gap-1 rounded-full border border-border/60 bg-muted/30 px-2.5 text-[11px] text-foreground/82 transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-foreground cursor-pointer"
+              >
+                <Sparkles size={10} className="shrink-0 text-primary/70" aria-hidden="true" />
+                <span>{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
       <div
         ref={inputShellRef}
         className="relative"
@@ -1041,6 +1314,14 @@ const ChatInput: React.FC<ChatInputProps> = ({
               >
                 {file.terminalSelection ? (
                   <SquareTerminal size={12} className="text-muted-foreground/70 shrink-0" />
+                ) : file.vaultNoteId ? (
+                  <BookOpen size={11} className="text-muted-foreground/60 shrink-0" />
+                ) : file.mediaType.startsWith('image/') && file.dataUrl ? (
+                  <img
+                    src={file.dataUrl}
+                    alt={file.filename}
+                    className="h-4 w-4 rounded-[3px] object-cover shrink-0 border border-border/40"
+                  />
                 ) : file.mediaType.startsWith('image/') ? (
                   <ImageIcon size={11} className="text-muted-foreground/60 shrink-0" />
                 ) : (
@@ -1051,6 +1332,12 @@ const ChatInput: React.FC<ChatInputProps> = ({
                     <span className="block truncate max-w-[210px] text-foreground/82">
                       {t('ai.chat.terminalSelectionAttachment')}
                       {file.lineCount ? ` · ${t('ai.chat.terminalSelectionLines').replace('{count}', String(file.lineCount))}` : ''}
+                    </span>
+                  </span>
+                ) : file.vaultNoteId ? (
+                  <span className="min-w-0">
+                    <span className="block truncate max-w-[210px] text-foreground/82">
+                      {file.vaultNoteTitle || file.filename}
                     </span>
                   </span>
                 ) : (
@@ -1139,7 +1426,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
               setAiComposerComposing(false);
               handleInputChange(e.currentTarget.value);
             }}
-            onBlur={() => commitComposerText(readComposerText())}
+            onBlur={syncUncommittedComposerText}
             onKeyDown={handleTextareaKeyDown}
             placeholder={placeholder || (isStreaming && canSteer ? t('ai.codex.steer.placeholder') : defaultPlaceholder)}
             disabled={composerDisabled}
@@ -1203,6 +1490,76 @@ const ChatInput: React.FC<ChatInputProps> = ({
                   );
                   }}
                 />
+              </div>
+            </div>
+          </>,
+          document.body,
+        )}
+
+        {/* Mention Note popover */}
+        {showNoteMention && inputPanelPos && createPortal(
+          <>
+            <div className="fixed inset-0 z-[999]" onClick={closeAllMenus} />
+            <div
+              className="fixed z-[1000] overflow-hidden rounded-lg border border-border/50 bg-popover shadow-lg"
+              style={{ left: inputPanelPos.left, bottom: inputPanelPos.bottom, width: 'auto', minWidth: Math.min(240, inputPanelPos.width), maxWidth: inputPanelPos.width }}
+            >
+              <div className="p-1.5 border-b border-border/40">
+                <input
+                  ref={noteSearchInputRef}
+                  role="combobox"
+                  aria-label={t('ai.chat.menuMentionNote')}
+                  aria-expanded={true}
+                  aria-controls={noteListId}
+                  aria-autocomplete="list"
+                  aria-activedescendant={noteMentionItems[activeMenuIndex] ? `${noteListId}-${activeMenuIndex}` : undefined}
+                  type="text"
+                  value={noteQuery}
+                  onChange={(e) => setNoteQuery(e.target.value)}
+                  onKeyDown={handleNoteMentionKeyDown}
+                  placeholder={t('ai.chat.mentionNoteSearch')}
+                  className="w-full h-6 rounded-md bg-muted/40 px-2 text-[12px] text-foreground outline-none placeholder:text-muted-foreground/50"
+                />
+              </div>
+              <div id={noteListId} role="listbox" aria-label={t('ai.chat.menuMentionNote')}>
+              {noteMentionItems.length === 0 ? (
+                <div className="px-3 py-2 text-[11px] text-muted-foreground/60">{t('ai.chat.mentionNoteEmpty')}</div>
+              ) : (
+                <div className="max-h-[280px]" style={{ height: Math.min(280, 8 + noteMentionItems.reduce((total, note) => total + (note.group ? 52 : 36), 0)) }}>
+                  <VariableSizeVirtualList
+                    ref={atMentionListRef}
+                    items={noteMentionItems}
+                    getItemHeight={(note) => note.group ? 52 : 36}
+                    getItemKey={(note) => note.id}
+                    className="h-full"
+                    contentClassName="p-1"
+                    renderItem={(note, idx) => {
+                      const isActive = idx === activeMenuIndex;
+                      return (
+                        <button
+                          id={`${noteListId}-${idx}`}
+                          type="button"
+                          role="option"
+                          aria-selected={isActive}
+                          onMouseEnter={() => setActiveMenuIndex(idx)}
+                          onClick={() => handleSelectNoteMention(note)}
+                          className={`h-full w-full rounded-md px-2 py-1 text-left transition-colors cursor-pointer ${isActive ? 'bg-muted/40' : 'hover:bg-muted/30'}`}
+                        >
+                          <div className="flex items-center gap-2 text-[12px] text-foreground/90">
+                            <BookOpen size={11} className="text-muted-foreground/50 shrink-0" />
+                            <span className="truncate">{note.title || t('ai.chat.untitledNote')}</span>
+                          </div>
+                          {note.group ? (
+                            <div className="pl-5 text-[10px] text-muted-foreground/60 truncate">
+                              {note.group}
+                            </div>
+                          ) : null}
+                        </button>
+                      );
+                    }}
+                  />
+                </div>
+              )}
               </div>
             </div>
           </>,
@@ -1314,6 +1671,19 @@ const ChatInput: React.FC<ChatInputProps> = ({
                   <button
                     type="button"
                     role="menuitem"
+                    aria-label={t('ai.chat.menuMentionNote')}
+                    disabled={!onMentionNote}
+                    title={!onMentionNote ? t('ai.chat.mentionNoteUnavailable') : undefined}
+                    onClick={() => openInputPanelMenu('noteMention')}
+                    className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-[12px] hover:bg-muted/30 transition-colors cursor-pointer whitespace-nowrap disabled:opacity-40 disabled:cursor-not-allowed"
+                  >
+                    <BookOpen size={13} className="text-muted-foreground/60" />
+                    <span className="flex-1 text-foreground/85">{t('ai.chat.menuMentionNote')}</span>
+                    {notes.length > 0 && <ChevronRight size={10} className="text-muted-foreground/50" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
                     aria-label="Mention host"
                     onClick={() => openInputPanelMenu('atMention')}
                     className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-[12px] hover:bg-muted/30 transition-colors cursor-pointer whitespace-nowrap"
@@ -1322,6 +1692,22 @@ const ChatInput: React.FC<ChatInputProps> = ({
                     <span className="flex-1 text-foreground/85">{t('ai.chat.menuMentionHost')}</span>
                     {hosts.length > 0 && <ChevronRight size={10} className="text-muted-foreground/50" />}
                   </button>
+                  {onSendWithGrokMode && (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={composerDisabled || isStreaming || (!hasTextStore.get() && !hasTerminalSelectionAttachment && !hasImageAttachment)}
+                      onClick={() => {
+                        const text = readComposerText();
+                        closeAllMenus();
+                        onSendWithGrokMode(text);
+                      }}
+                      className="w-full flex items-center gap-2.5 px-3 py-1.5 text-left text-[12px] hover:bg-muted/30 cursor-pointer whitespace-nowrap disabled:opacity-40"
+                    >
+                      <MessageSquare size={13} className="text-muted-foreground/60" />
+                      {t('ai.grok.chooseModeAndSend')}
+                    </button>
+                  )}
                   <button
                     type="button"
                     role="menuitem"
@@ -1352,6 +1738,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
                     setMenuPos({ left, bottom: window.innerHeight - rect.top + 6 });
                   }
                   setActiveMenu('model');
+                  if (!hasProviderSwitcher) onModelPickerOpen?.();
                 } else {
                   closeAllMenus();
                 }
@@ -1366,7 +1753,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
               ) : (
                 <Cpu size={11} className="text-muted-foreground/64" />
               )}
-              <span className={`truncate min-w-0 ${modelChipMaxWidth}`}>{modelLabel}</span>
+              <span className={`truncate min-w-0 ${modelChipMaxWidth}`} title={modelLabel}>{modelLabel}</span>
               {hasModelPicker && <ChevronDown size={9} className="text-muted-foreground/50" />}
             </button>
             {contextUsage && (
@@ -1425,19 +1812,28 @@ const ChatInput: React.FC<ChatInputProps> = ({
                     selectedProviderId={providerSwitcher?.selectedProviderId}
                     selectedModelId={hasProviderSwitcher ? providerSwitcher?.selectedModelId : selectedBaseModelId}
                     modelPresets={hasProviderSwitcher ? undefined : modelPresets}
+                    loading={!hasProviderSwitcher ? modelCatalogLoading : undefined}
+                    catalogSource={!hasProviderSwitcher ? modelCatalogSource : undefined}
+                    catalogFetchedAt={!hasProviderSwitcher ? modelCatalogFetchedAt : undefined}
+                    catalogWarning={!hasProviderSwitcher ? modelCatalogWarning : undefined}
+                    onRefreshCatalog={!hasProviderSwitcher ? onRefreshModelCatalog : undefined}
+                    allowCustomEntry={allowCustomModelEntry}
                     prefs={modelPrefs}
+                    onContextWindow={providerSwitcher?.onContextWindow}
                     onSelectProviderModel={(providerId, modelId, contextWindow) => {
                       providerSwitcher?.onSelect(providerId, modelId, contextWindow);
                       setModelPrefs(rememberComposerRecentModel(pickerScope, { providerId, modelId }));
                       closeAllMenus();
                     }}
-                    onSelectModel={(modelId) => {
+                    onSelectModel={(modelId, options) => {
                       const preset = modelPresets.find((item) => item.id === modelId);
                       const nextId = preset
                         ? resolveModelSelectionWithThinking(preset, selectedPresetThinking)
                         : modelId;
                       onModelSelect?.(nextId);
-                      setModelPrefs(rememberComposerRecentModel(pickerScope, { modelId }));
+                      setModelPrefs(rememberComposerRecentModel(pickerScope, options?.custom
+                        ? { modelId, custom: true }
+                        : { modelId }));
                       closeAllMenus();
                     }}
                     onTogglePinned={(entry) => {
@@ -1452,6 +1848,7 @@ const ChatInput: React.FC<ChatInputProps> = ({
               <ComposerThinkingChip
                 levels={thinkingLevels}
                 selectedLevel={visibleThinking}
+                allowDefault={hasProviderSwitcher && !!onThinkingLevelChange}
                 disabled={lockTurnConfiguration}
                 open={showThinkingPicker}
                 menuPos={showThinkingPicker ? menuPos : null}
@@ -1608,15 +2005,15 @@ function contextUsageEqual(
   if (!prev || !next) return false;
   return (
     prev.sessionId === next.sessionId
-    && prev.inputTokens === next.inputTokens
+    && prev.usedTokens === next.usedTokens
     && prev.contextWindow === next.contextWindow
-    && prev.estimated === next.estimated
   );
 }
 
 function chatInputPropsAreEqual(prev: ChatInputProps, next: ChatInputProps): boolean {
   return (
     prev.value === next.value
+    && prev.valueRevision === next.valueRevision
     && prev.onChange === next.onChange
     && prev.onSend === next.onSend
     && prev.onCompact === next.onCompact
@@ -1634,12 +2031,25 @@ function chatInputPropsAreEqual(prev: ChatInputProps, next: ChatInputProps): boo
     && prev.agentName === next.agentName
     && prev.placeholder === next.placeholder
     && prev.modelPresets === next.modelPresets
+    && prev.modelCatalogLoading === next.modelCatalogLoading
+    && prev.modelCatalogSource === next.modelCatalogSource
+    && prev.modelCatalogFetchedAt === next.modelCatalogFetchedAt
+    && prev.modelCatalogWarning === next.modelCatalogWarning
+    && prev.onRefreshModelCatalog === next.onRefreshModelCatalog
+    && prev.onModelPickerOpen === next.onModelPickerOpen
+    && prev.allowCustomModelEntry === next.allowCustomModelEntry
     && prev.selectedModelId === next.selectedModelId
     && prev.onModelSelect === next.onModelSelect
     && prev.files === next.files
     && prev.onAddFiles === next.onAddFiles
     && prev.onRemoveFile === next.onRemoveFile
     && prev.hosts === next.hosts
+    && prev.isRemoteDesktopContext === next.isRemoteDesktopContext
+    && prev.onSendWithGrokMode === next.onSendWithGrokMode
+    && prev.onSendQuickPrompt === next.onSendQuickPrompt
+    && prev.showRemoteScreenQuickPrompts === next.showRemoteScreenQuickPrompts
+    && prev.notes === next.notes
+    && prev.onMentionNote === next.onMentionNote
     && prev.selectedUserSkills === next.selectedUserSkills
     && prev.userSkills === next.userSkills
     && prev.quickMessages === next.quickMessages

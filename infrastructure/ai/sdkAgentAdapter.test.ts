@@ -135,6 +135,7 @@ test('runSdkAgentTurn forwards configured SDK agent environment', async () => {
     {
       ...sdkConfig,
       env: { CLAUDE_CODE_EXECUTABLE: '/opt/homebrew/bin/claude' },
+      allowNativeUserQuestions: true,
     },
     'hello',
     createCallbacks([]),
@@ -144,6 +145,8 @@ test('runSdkAgentTurn forwards configured SDK agent environment', async () => {
     CLAUDE_CODE_EXECUTABLE: '/opt/homebrew/bin/claude',
   });
   assert.equal(streamArgs[2], 'codex');
+  assert.equal(streamArgs[18], undefined, 'native questions do not request a Grok mode change');
+  assert.equal(streamArgs[19], true);
 });
 
 test('runSdkAgentTurn forwards the configured agent command path', async () => {
@@ -580,4 +583,40 @@ test('runSdkAgentTurn forwards CodeBuddy options, hooks, and elicitation events'
     { notification: { elicitationId: 'el-1' } },
   ]);
   assert.deepEqual(errors, []);
+});
+
+test('runSdkAgentTurn strips unsupported CodeBuddy session persistence', async () => {
+  let streamArgs: unknown[] = [];
+  const bridge: Record<string, (...args: unknown[]) => unknown> = {
+    aiSdkAgentStream: async (...args: unknown[]) => {
+      streamArgs = args;
+      return { ok: true };
+    },
+    aiSdkAgentCancel: async () => ({ ok: true }),
+    onAiSdkAgentEvent: () => () => {},
+    onAiSdkAgentDone: (_requestId: unknown, callback: unknown) => {
+      queueMicrotask(callback as () => void);
+      return () => {};
+    },
+    onAiSdkAgentError: () => () => {},
+  };
+
+  await runSdkAgentTurn(
+    bridge,
+    'request-codebuddy-old',
+    'chat-codebuddy-old',
+    {
+      id: 'codebuddy-old',
+      name: 'CodeBuddy',
+      command: 'codebuddy',
+      enabled: true,
+      sdkBackend: 'codebuddy',
+      cliVersion: '2.125.0',
+      codebuddyOptions: { persistSession: false },
+    },
+    'hello',
+    createCallbacks([]),
+  );
+
+  assert.equal(streamArgs[17], undefined);
 });

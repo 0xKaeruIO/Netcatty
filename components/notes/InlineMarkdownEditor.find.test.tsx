@@ -123,7 +123,9 @@ const renderEditor = async (
   };
 };
 
-const dispatchFindHotkey = (window: Window, target: Element) => {
+type TestWindow = JSDOM["window"];
+
+const dispatchFindHotkey = (window: TestWindow, target: Element) => {
   target.dispatchEvent(new window.KeyboardEvent("keydown", {
     key: "f",
     ctrlKey: true,
@@ -133,7 +135,7 @@ const dispatchFindHotkey = (window: Window, target: Element) => {
 };
 
 const setFindInputValue = (
-  window: Window,
+  window: TestWindow,
   input: HTMLInputElement,
   value: string,
 ) => {

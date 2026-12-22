@@ -1,13 +1,34 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildModelDiscoveryHeaders, resolveModelsDiscoveryEndpoint } from "./modelDiscoveryHeaders";
+import {
+  buildModelDiscoveryHeaders,
+  isCustomAnthropicBaseURL,
+  resolveModelsDiscoveryEndpoint,
+} from "./modelDiscoveryHeaders";
 
-test("buildModelDiscoveryHeaders uses x-api-key+anthropic-version for the anthropic family", () => {
-  assert.deepEqual(buildModelDiscoveryHeaders("anthropic", "sk-test"), {
-    "x-api-key": "sk-test",
-    "anthropic-version": "2023-06-01",
-  });
+test("buildModelDiscoveryHeaders uses x-api-key+anthropic-version only on official anthropic host", () => {
+  for (const baseURL of [undefined, "", "https://api.anthropic.com", "https://api.anthropic.com/v1"]) {
+    assert.deepEqual(buildModelDiscoveryHeaders("anthropic", "sk-test", {}, baseURL), {
+      "x-api-key": "sk-test",
+      "anthropic-version": "2023-06-01",
+    });
+    assert.equal(isCustomAnthropicBaseURL(baseURL), false);
+  }
+});
+
+test("buildModelDiscoveryHeaders sends both x-api-key and Bearer auth on custom anthropic bases", () => {
+  for (const baseURL of [
+    "https://ark.cn-beijing.volces.com/api/plan",
+    "https://gateway.example/v1",
+  ]) {
+    assert.equal(isCustomAnthropicBaseURL(baseURL), true);
+    assert.deepEqual(buildModelDiscoveryHeaders("anthropic", "sk-test", {}, baseURL), {
+      "x-api-key": "sk-test",
+      Authorization: "Bearer sk-test",
+      "anthropic-version": "2023-06-01",
+    });
+  }
 });
 
 test("buildModelDiscoveryHeaders uses Bearer auth for the openai-compatible family", () => {
@@ -56,4 +77,25 @@ test("resolveModelsDiscoveryEndpoint falls back to the preset path only when the
   // google has no STYLE_DEFAULT — preserve whatever the caller passed.
   assert.equal(resolveModelsDiscoveryEndpoint("google", "/custom/list"), "/custom/list");
   assert.equal(resolveModelsDiscoveryEndpoint("google", undefined), undefined);
+});
+
+test('custom discovery headers override default auth regardless of case', () => {
+  for (const [style, name] of [['openai', 'authorization'], ['anthropic', 'X-API-Key'], ['google', 'X-Goog-Api-Key']] as const) {
+    const headers = buildModelDiscoveryHeaders(style, 'default-key', { [name]: 'custom-key', 'X-Tenant': 'tenant' });
+    assert.equal(headers[name], 'custom-key');
+    assert.equal(Object.keys(headers).filter(key => key.toLowerCase() === name.toLowerCase()).length, 1);
+    assert.equal(headers['X-Tenant'], 'tenant');
+  }
+
+  const customAnthropicAuth = buildModelDiscoveryHeaders(
+    'anthropic',
+    'default-key',
+    { authorization: 'Bearer custom-token' },
+    'https://ark.cn-beijing.volces.com/api/plan',
+  );
+  assert.deepEqual(customAnthropicAuth, {
+    'x-api-key': 'default-key',
+    'anthropic-version': '2023-06-01',
+    authorization: 'Bearer custom-token',
+  });
 });

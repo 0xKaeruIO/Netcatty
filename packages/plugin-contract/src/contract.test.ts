@@ -333,6 +333,7 @@ test("required resource-scoped permissions declare activation-time bounds", () =
   const validate = validator("PluginManifest");
   const resourceScoped = [
     ["network", "https://example.com"],
+    ["network.stream", "tls://example.com:443"],
     ["filesystem.read", "/tmp/plugin-read"],
     ["filesystem.write", "/tmp/plugin-write"],
     ["companion.execute", "com.example.contract-test.helper"],
@@ -365,6 +366,10 @@ test("required resource-scoped permissions declare activation-time bounds", () =
     assert.equal(validate({
       ...validManifest,
       permissions: { optional: [permission] },
+    }), true, `${permission}: ${JSON.stringify(validate.errors)}`);
+    assert.equal(validate({
+      ...validManifest,
+      permissions: { optional: [{ permission, resources: [resource] }] },
     }), true, JSON.stringify(validate.errors));
   }
 });
@@ -902,7 +907,7 @@ test("UI contribution shapes cover conditional menus, icons, and platform keybin
     id: "com.example.contract-test.panel",
     title: "Panel",
     location: "panel",
-    entry: "dist/panel.html",
+
     icon: { kind: "package", light: "assets/panel.svg" },
     order: 20,
   }), true, JSON.stringify(view.errors));
@@ -1149,7 +1154,7 @@ test("semantic namespacing covers every contribution registry and near-prefix co
       id: "com.example.contract-test.panel",
       title: "Panel",
       location: "panel",
-      entry: "dist/panel.html",
+
     }],
     providers: [{
       id: "com.example.contract-test.completion",
@@ -1215,7 +1220,7 @@ test("contribution IDs are globally unique across registry kinds", async () => {
         id: sharedId,
         title: "Shared view",
         location: "panel",
-        entry: "dist/shared.html",
+
       }],
       providers: validManifest.contributes.providers,
     },
@@ -1331,7 +1336,7 @@ test("planned phase consumers are representable without private application type
           id: "com.example.contract-test.panel",
           title: "Panel",
           location: "panel",
-          entry: "dist/panel.html",
+
         }],
       },
     },
@@ -1470,5 +1475,192 @@ test("planned phase consumers are representable without private application type
   for (const manifest of manifests) {
     const result = validateManifestValue(manifest);
     assert.equal(result.valid, true, result.errors.join("\n"));
+  }
+});
+
+
+test("settings accept host-owned groups but reject custom rendering and settings view placement", () => {
+  const validate = validator("SettingContribution");
+  const setting = { id: "com.example.contract-test.name", label: "Name", group: { en: "General", "zh-CN": "常规" }, control: "text", scope: "application", default: "" };
+  assert.equal(validate(setting), true, JSON.stringify(validate.errors));
+  for (const field of ["html", "css", "render", "entry"]) {
+    assert.equal(validate({ ...setting, [field]: "plugin controlled" }), false, field);
+  }
+  const view = validator("ViewContribution");
+  assert.equal(view({ id: "com.example.contract-test.view", title: "Custom", location: "settings" }), false);
+  for (const location of ["vault-page", "terminal-sidebar", "tab", "aside", "panel", "modal"]) {
+    assert.equal(view({ id: "com.example.contract-test.view", title: "Custom", location }), true, JSON.stringify(view.errors));
+  }
+});
+
+test("HostDrawnViewEvent accepts pointer and wheel fields while rejecting out-of-range or unknown fields", () => {
+  const validate = validator("HostDrawnViewEvent");
+  for (const valid of [
+    { nodeId: "stage", type: "pointerdown", x: 120, y: 80, pointerId: 1, button: 0, buttons: 1, pointerType: "mouse" },
+    { nodeId: "stage", type: "pointermove", x: -12, y: 240, pointerId: 1, button: -1, buttons: 1, shiftKey: true },
+    { nodeId: "stage", type: "pointerup", x: 140, y: 90, pointerId: 1, button: 0, buttons: 0, pointerType: "touch" },
+    { nodeId: "stage", type: "pointercancel", x: 140, y: 90, pointerId: 2, button: -1, buttons: 0, pointerType: "pen" },
+    { nodeId: "stage", type: "wheel", x: 200, y: 150, deltaX: 12.5, deltaY: -120, deltaMode: 0, ctrlKey: true },
+  ]) {
+    assert.equal(validate(valid), true, JSON.stringify(validate.errors));
+  }
+  for (const invalid of [
+    { nodeId: "stage", type: "pointerdown", pointerId: 1.5 },
+    { nodeId: "stage", type: "pointerdown", button: -2 },
+    { nodeId: "stage", type: "pointerdown", buttons: 70000 },
+    { nodeId: "stage", type: "pointerdown", pointerType: "unknown" },
+    { nodeId: "stage", type: "wheel", deltaMode: 3 },
+    { nodeId: "stage", type: "wheel", deltaY: -100, extra: 1 },
+  ]) {
+    assert.equal(validate(invalid), false, JSON.stringify(invalid));
+  }
+});
+
+test("ViewOpenParams, ViewOpenResult, and HostDrawnViewMessage host-ui.activate schemas enforce bounds and reject unknown keys", async () => {
+  const { PLUGIN_VIEW_OPEN_MAX_PARAMS_BYTES, serializeJsonValue } = await import("./index.ts");
+  assert.equal(PLUGIN_VIEW_OPEN_MAX_PARAMS_BYTES, 16384);
+
+  const validateOpenParams = validator("ViewOpenParams");
+  for (const valid of [
+    { viewId: "com.example.db.workbench" },
+    { viewId: "com.example.db.workbench", params: { connectionId: "conn-1", focus: true } },
+    { viewId: "com.example.db.workbench", params: null },
+  ]) {
+    assert.equal(validateOpenParams(valid), true, JSON.stringify(validateOpenParams.errors));
+  }
+  for (const invalid of [
+    {},
+    { viewId: "" },
+    { viewId: "bad" },
+    { viewId: "com.example.db.workbench", extra: true },
+    { viewId: "com.example.db.workbench", context: { "netcatty.surface": "vault-page" } },
+  ]) {
+    assert.equal(validateOpenParams(invalid), false, JSON.stringify(invalid));
+  }
+  const atLimit = { payload: "a".repeat(PLUGIN_VIEW_OPEN_MAX_PARAMS_BYTES - 14) };
+  assert.equal(Buffer.byteLength(serializeJsonValue(atLimit), "utf8"), PLUGIN_VIEW_OPEN_MAX_PARAMS_BYTES);
+  const overLimit = { payload: "a".repeat(PLUGIN_VIEW_OPEN_MAX_PARAMS_BYTES) };
+  assert.ok(Buffer.byteLength(serializeJsonValue(overLimit), "utf8") > PLUGIN_VIEW_OPEN_MAX_PARAMS_BYTES);
+
+  const validateOpenResult = validator("ViewOpenResult");
+  for (const valid of [
+    { opened: true, focused: true },
+    { opened: true, focused: true, location: "vault-page" },
+    { opened: true, focused: true, location: "terminal-sidebar" },
+    { opened: true, focused: true, location: "modal" },
+  ]) {
+    assert.equal(validateOpenResult(valid), true, JSON.stringify(validateOpenResult.errors));
+  }
+  for (const invalid of [
+    { opened: true },
+    { focused: true },
+    { opened: true, focused: true, location: "settings" },
+    { opened: true, focused: true, location: "vault-page", extra: 1 },
+  ]) {
+    assert.equal(validateOpenResult(invalid), false, JSON.stringify(invalid));
+  }
+
+  const validateViewMessage = validator("HostDrawnViewMessage");
+  for (const valid of [
+    { kind: "host-ui.open", instanceId: "inst-1" },
+    { kind: "host-ui.open", instanceId: "inst-1", stateScope: "scope-hash" },
+    { kind: "host-ui.open", instanceId: "inst-1", stateScope: "scope-hash", supportsOptionalCss: true },
+    { kind: "host-ui.update", instanceId: "inst-1", sequence: 1, css: ".a{color:red}", mutations: [] },
+    { kind: "host-ui.update", instanceId: "inst-1", sequence: 2, mutations: [] },
+    { kind: "host-ui.activate", instanceId: "inst-1" },
+    { kind: "host-ui.activate", instanceId: "inst-1", params: { connectionId: "conn-1" } },
+    { kind: "host-ui.activate", instanceId: "inst-1", params: null },
+  ]) {
+    assert.equal(validateViewMessage(valid), true, JSON.stringify(validateViewMessage.errors));
+  }
+  for (const invalid of [
+    { kind: "host-ui.activate" },
+    { kind: "host-ui.activate", instanceId: "" },
+    { kind: "host-ui.activate", instanceId: "inst-1", extra: true },
+    { kind: "host-ui.open", instanceId: "inst-1", extra: true },
+  ]) {
+    assert.equal(validateViewMessage(invalid), false, JSON.stringify(invalid));
+  }
+});
+
+test("host-ui.visibility targets a single instance and accepts booleans only", () => {
+  const validate = validator("HostDrawnViewMessage");
+  const msg = { kind: "host-ui.visibility", instanceId: "a" };
+  for (const visible of [true, false]) assert.equal(validate({ ...msg, visible }), true);
+  for (const invalid of [
+    msg, { ...msg, visible: 0 }, { ...msg, visible: "false" }, { ...msg, visible: false, instanceId: "" },
+    { ...msg, visible: true, instanceId: "x".repeat(129) }, { ...msg, visible: true, extra: true },
+  ]) assert.equal(validate(invalid), false);
+});
+
+test("a textarea can retain find alongside its other editing keys but no arbitrary shortcuts", () => {
+  const validate = validator("SemanticTextareaProps");
+  const retainedKeys = ["enter", "tab", "arrowup", "arrowdown", "ctrl+space", "mod+enter",
+    "mod+shift+f", "alt+shift+f", "mod+t", "mod+w", "mod+f"];
+  assert.equal(validate({ value: "", retainedKeys }), true);
+  assert.equal(validate({ value: "", retainedKeys: [...retainedKeys, "mod+f"] }), false);
+  assert.equal(validate({ value: "", retainedKeys: ["mod+c"] }), false);
+  assert.equal(validator("SemanticInputProps")({ value: "", retainedKeys: ["mod+f"] }), false);
+});
+
+test("host-ui.v2.update admits semantic operations only", () => {
+  const validate = validator("HostDrawnViewMessage");
+  const node = { id: "a", kind: "Button", props: { variant: "ghost", layout: { width: "50%" } },
+    events: ["click"], children: [{ id: "b", kind: "text", text: "OK" }] };
+  const insert = { op: "insert", parentId: "~", index: 0, node };
+  const batch = { kind: "host-ui.v2.update", instanceId: "view", sequence: 1, ops: [insert,
+    { op: "setText", nodeId: "b", text: "OK!" },
+    { op: "replaceProps", nodeId: "a", props: { disabled: true } },
+    { op: "remove", parentId: "~", index: 0 }] };
+  assert.equal(validate(batch), true, JSON.stringify(validate.errors));
+  for (const invalid of [
+    { ...batch, css: "body{}" }, { ...batch, sequence: 0 },
+    { ...batch, ops: Array(4097).fill(batch.ops[3]) },
+    ...[{ kind: "div" }, { props: { style: "color:red" } }, { props: { layout: { width: "100.1%" } } },
+      { props: { layout: { margin: "auto" } } }, { props: { layout: { opacity: 1.01 } } },
+      { events: ["input"] }, { events: ["click", "click"] },
+      { kind: "Image", props: { src: "asset:img/../test.png" }, events: [] },
+      { kind: "Image", props: { src: "https://example.com/" }, events: [] },
+    ].map(extra => ({ ...batch, ops: [{ ...insert, node: { ...node, ...extra } }] })),
+  ]) assert.equal(validate(invalid), false);
+});
+
+test("box outlines are bounded paint instructions only", () => {
+  const valid = validator("LayoutProps");
+  const ring = { width: 2, offset: -1, radiusPx: 3, colorRgba: 0xffffffff };
+  assert.equal(valid({ outlines: [ring, { ...ring, offset: 1.5 }] }), true);
+  for (const outlines of [[], [ring, ring, ring], [{}], [{ ...ring, width: 0 }],
+    [{ ...ring, offset: -17 }], [{ ...ring, radiusPx: 1025 }],
+    [{ ...ring, colorRgba: -1 }], [{ ...ring, url: "remote" }]]) {
+    assert.equal(valid({ outlines }), false);
+  }
+});
+
+test("workbench chrome is optional and cannot carry arbitrary settings or shortcuts", () => {
+  const valid = validator("LayoutProps");
+  assert.equal(valid({}), true);
+  assert.equal(valid({ pageChrome: "full-bleed" }), true);
+  for (const pageChrome of [true, null, "fullscreen", "full-bleed ", { key: "cmd-k" }]) {
+    assert.equal(valid({ pageChrome }), false);
+  }
+});
+
+test("semantic accessibility metadata cannot request arbitrary roles, actions or labels", () => {
+  const valid = validator("LayoutProps");
+  for (let headingLevel = 1; headingLevel <= 6; headingLevel++) {
+    assert.equal(valid({ role: "heading", headingLevel }), true);
+  }
+  for (const role of schema.$defs.LayoutProps.properties.role.enum) {
+    assert.equal(valid({ role, ariaLabel: "🍵".repeat(512), ariaSelected: false,
+      ariaExpanded: true, ariaPressed: "mixed" }), true, role);
+  }
+  for (const value of [
+    { role: "window" }, { role: "menu item" }, { role: { name: "tab" } },
+    { headingLevel: 0 }, { headingLevel: 7 }, { headingLevel: 1.5 }, { headingLevel: "1" },
+    { ariaLabel: "" }, { ariaLabel: "a\u0000b" }, { ariaLabel: "🍵".repeat(513) },
+    { ariaExpanded: "false" }, { ariaPressed: "unknown" }, { ariaSelected: 0 },
+    { ariaActions: ["click"] },
+  ]) {
+    assert.equal(valid(value), false, JSON.stringify(value));
   }
 });

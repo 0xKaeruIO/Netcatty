@@ -11,6 +11,7 @@ import type {
 } from '../../types';
 import type { ExecutorContext } from '../../cattyAgent/executor';
 import type { AgentBackend, AgentEvent, AgentEventListener } from '../types';
+import type { MeasuredRequest } from '../contextBudget';
 import type { ToolOutputStore } from '../toolOutputStore';
 import type { ToolResultDedup } from '../toolResultDedup';
 import type { SessionStateStore } from '../sessionState';
@@ -49,13 +50,19 @@ export interface TurnUiCallbacks {
     sessionId: string,
     compaction: import('../../types').AISessionContextCompaction,
   ) => void;
+  translate?: (key: string) => string;
 }
 
 export interface CattyTurnContext {
   activeProvider: ProviderConfig | undefined;
   activeModelId: string;
   reasoningEffort?: string;
-  scopeType: 'terminal' | 'workspace';
+  scopeType: 'terminal' | 'workspace' | 'global';
+  agentKind?: import('../../agentKinds').AgentKind;
+  /** Trusted host only: tools still pass the main source-bound dispatcher. */
+  delegated?: boolean;
+  delegationTag?: string;
+  allowedCapabilityIds?: readonly string[];
   scopeTargetId?: string;
   scopeLabel?: string;
   globalPermissionMode: AIPermissionMode;
@@ -63,6 +70,7 @@ export interface CattyTurnContext {
   commandBlocklist?: string[];
   commandTimeout?: number;
   responseIdleTimeout?: number;
+  toolOutputMaxChars?: number;
   terminalSessions: TerminalSessionInfo[];
   webSearchConfig?: WebSearchConfig | null;
   getExecutorContext?: () => ExecutorContext;
@@ -70,9 +78,13 @@ export interface CattyTurnContext {
   titleText?: string;
   selectedUserSkillSlugs?: string[];
   forceCompaction?: boolean;
+  pluginContext?: import('../../pluginAiSidebarTypes').PluginAISidebarTurnContext | null;
 }
 
 export interface ExternalTurnContext {
+  scopeType?: 'terminal' | 'workspace' | 'global';
+  scopeTargetId?: string;
+  delegationTag?: string;
   existingSessionId?: string;
   updateExternalSessionId?: (sessionId: string, externalSessionId: string | undefined) => void;
   historyMessages?: Array<{ role: 'user' | 'assistant'; content: string }>;
@@ -80,6 +92,7 @@ export interface ExternalTurnContext {
   defaultTargetSession?: DefaultTargetSessionHint;
   providers: ProviderConfig[];
   selectedAgentModel?: string;
+  chooseGrokMode?: boolean;
   toolIntegrationMode: AIToolIntegrationMode;
   selectedUserSkillSlugs?: string[];
   permissionMode: AIPermissionMode;
@@ -179,9 +192,11 @@ export interface PrepareStepContextInput {
   modelId?: string | null;
   contextWindow?: number;
   reservedTokens?: number;
+  previousRequest?: MeasuredRequest;
   maxOutputTokens?: number;
   protectRecentMessages?: number;
   toolOutputStore?: ToolOutputStore;
+  toolOutputMaxChars?: number;
   runtimeContext: import('../cattyRuntimeContext').CattyRuntimeContext;
   onEvent?: AgentEventListener;
 }

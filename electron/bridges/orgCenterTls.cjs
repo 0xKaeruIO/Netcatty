@@ -1,3 +1,4 @@
+/* global WebSocket */
 /**
  * TLS helpers for organization-center HTTP and WebSocket calls.
  * Self-signed / internal HTTPS centers can opt out of certificate verification.

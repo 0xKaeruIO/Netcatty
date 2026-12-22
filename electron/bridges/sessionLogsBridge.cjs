@@ -6,7 +6,7 @@
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
-const { dialog } = require("electron");
+const { dialog, shell } = require("electron");
 const {
   terminalDataToHtmlContent,
   terminalDataToPlainText,
@@ -77,7 +77,41 @@ function terminalPlainTextToHtml(plainText, hostLabel, timestamp) {
   return wrapTerminalHtmlContent(htmlContent, hostLabel, timestamp);
 }
 
+function buildExtendedForegroundPalette(htmlContent) {
+  const colors = new Set(Array.from(
+    htmlContent.matchAll(/var\(--term-custom-([a-f0-9]{6}), #[a-f0-9]{6}\)/g),
+    (match) => match[1],
+  ));
+  const light = [];
+  const dark = [];
+  for (const hex of colors) {
+    const channels = hex.match(/../g).map((channel) => parseInt(channel, 16));
+    const linearChannels = channels.map((channel) => {
+      const value = channel / 255;
+      return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+    });
+    const luminance = linearChannels[0] * 0.2126 + linearChannels[1] * 0.7152 + linearChannels[2] * 0.0722;
+    const maxLuminance = 1.05 / 4.5 - 0.05;
+    let adjusted = channels;
+    // A single linear-light scaling reaches the contrast target without an
+    // iterative search for every color on each streaming snapshot.
+    if (luminance > maxLuminance) {
+      const scale = maxLuminance / luminance;
+      adjusted = linearChannels.map((channel) => {
+        const value = channel * scale;
+        const srgb = value <= 0.0031308 ? value * 12.92 : 1.055 * value ** (1 / 2.4) - 0.055;
+        return Math.floor(srgb * 255);
+      });
+    }
+    const lightHex = adjusted.map((channel) => channel.toString(16).padStart(2, "0")).join("");
+    light.push(`--term-custom-${hex}: #${lightHex};`);
+    dark.push(`--term-custom-${hex}: #${hex};`);
+  }
+  return { light: light.join("\n      "), dark: dark.join("\n        ") };
+}
+
 function wrapTerminalHtmlContent(htmlContent, hostLabel, timestamp) {
+  const extendedPalette = buildExtendedForegroundPalette(htmlContent);
   const dateStr = new Date(timestamp).toLocaleString();
   const safeHostLabel = escapeHtml(hostLabel || "Unknown");
   const safeDateStr = escapeHtml(dateStr);
@@ -86,23 +120,76 @@ function wrapTerminalHtmlContent(htmlContent, hostLabel, timestamp) {
 <html>
 <head>
   <meta charset="utf-8">
+  <meta name="color-scheme" content="light dark">
   <title>Session Log - ${safeHostLabel}</title>
   <style>
+    :root {
+      color-scheme: light dark;
+      /* Day palette (default): readable on light browser/OS themes. */
+      --term-default-bg: #ffffff;
+      --term-default-fg: #24292f;
+      --term-header-fg: #6a737d;
+      --term-border: #d0d7de;
+      /* ANSI palette (basic 0-7, bright 8-15) tuned for the light background. */
+      --ansi-0: #000000;
+      --ansi-1: #cd3131;
+      --ansi-2: #008000;
+      --ansi-3: #747700;
+      --ansi-4: #0451a5;
+      --ansi-5: #bc05bc;
+      --ansi-6: #007c9b;
+      --ansi-7: #555555;
+      --ansi-8: #666666;
+      --ansi-9: #cd3131;
+      --ansi-10: #008500;
+      --ansi-11: #797600;
+      --ansi-12: #0451a5;
+      --ansi-13: #bc05bc;
+      --ansi-14: #007c9b;
+      --ansi-15: #767676;
+      ${extendedPalette.light}
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --term-default-bg: #1e1e1e;
+        --term-default-fg: #d4d4d4;
+        --term-header-fg: #888888;
+        --term-border: #444444;
+        --ansi-0: #000000;
+        --ansi-1: #cd3131;
+        --ansi-2: #0dbc79;
+        --ansi-3: #e5e510;
+        --ansi-4: #2472c8;
+        --ansi-5: #bc3fbc;
+        --ansi-6: #11a8cd;
+        --ansi-7: #e5e5e5;
+        --ansi-8: #666666;
+        --ansi-9: #f14c4c;
+        --ansi-10: #23d18b;
+        --ansi-11: #f5f543;
+        --ansi-12: #3b8eea;
+        --ansi-13: #d670d6;
+        --ansi-14: #29b8db;
+        --ansi-15: #ffffff;
+        ${extendedPalette.dark}
+      }
+    }
     body {
-      background: #1e1e1e;
-      color: #d4d4d4;
-      font-family: 'JetBrains Mono', 'SF Mono', Monaco, Menlo, monospace;
+      background: var(--term-default-bg);
+      color: var(--term-default-fg);
+      font-family: ui-monospace, 'Cascadia Mono', 'JetBrains Mono', 'SF Mono',
+        Consolas, Monaco, Menlo, monospace;
       font-size: 13px;
-      line-height: 1.4;
+      line-height: 1.5;
       padding: 20px;
       white-space: pre-wrap;
       word-wrap: break-word;
     }
     .header {
-      border-bottom: 1px solid #444;
+      border-bottom: 1px solid var(--term-border);
       padding-bottom: 10px;
       margin-bottom: 20px;
-      color: #888;
+      color: var(--term-header-fg);
     }
   </style>
 </head>
@@ -130,7 +217,7 @@ function terminalDataToHtml(terminalData, hostLabel, timestamp) {
 async function exportSessionLog(event, payload) {
   const { terminalData, hostLabel, hostname, startTime, format } = payload;
 
-  if (!terminalData) {
+  if (!terminalData && !(payload.plainText === true && terminalData === "")) {
     throw new Error("No terminal data to export");
   }
 
@@ -161,13 +248,15 @@ async function exportSessionLog(event, payload) {
   const actualFormat = path.extname(result.filePath).slice(1) || format;
 
   if (actualFormat === "html") {
-    content = terminalDataToHtml(terminalData, hostLabel, startTime);
+    content = payload.plainText === true
+      ? terminalPlainTextToHtml(terminalData, hostLabel, startTime)
+      : terminalDataToHtml(terminalData, hostLabel, startTime);
   } else if (actualFormat === "log" || actualFormat === "raw") {
     // Raw format preserves ANSI codes
     content = terminalData;
   } else {
     // Plain text - apply terminal text controls and remove escape sequences
-    content = terminalDataToPlainText(terminalData);
+    content = payload.plainText === true ? terminalData : terminalDataToPlainText(terminalData);
   }
 
   await fs.promises.writeFile(result.filePath, content, "utf8");
@@ -693,13 +782,83 @@ async function stopManualSessionLog(event, payload = {}) {
   }
 }
 
-async function getManualSessionLogStatus(event, payload = {}) {
-  const sessionLogStreamManager = require("./sessionLogStreamManager.cjs");
+async function getManualSessionLogStatus(event, payload = {}, terminalWorkerManager = null) {
+  const manager = require("./sessionLogStreamManager.cjs");
   const { sessionId } = payload;
-  if (!sessionId) {
-    return { success: false, isLogging: false, error: "Missing sessionId" };
+  if (!validSessionLogId(sessionId)) {
+    return { success: false, isLogging: false, hasSessionLog: false, error: "Missing sessionId" };
   }
-  return { success: true, isLogging: sessionLogStreamManager.hasStream(sessionId) };
+  // Keep the recording toggle main-owned. Automatic logs may live in the
+  // worker, and stopped logs remain available independently of active streams.
+  const isLogging = manager.hasStream(sessionId);
+  let hasSessionLog = manager.hasSessionLog(sessionId);
+  if (!hasSessionLog && isTerminalWorkerRunning(terminalWorkerManager)) {
+    try {
+      const result = await terminalWorkerManager.request(
+        "netcatty:sessionLog:statusLocal", { sessionId }, {},
+      );
+      hasSessionLog = result?.success === true && result.hasSessionLog === true;
+    } catch {
+      // An unavailable worker must not manufacture an openable log target.
+    }
+  }
+  return { success: true, isLogging, hasSessionLog };
+}
+
+function validSessionLogId(sessionId) {
+  return typeof sessionId === "string" && sessionId.trim().length > 0;
+}
+
+async function prepareLocalSessionLog(_event, payload = {}) {
+  if (!validSessionLogId(payload?.sessionId)) {
+    return { success: false, error: "Missing sessionId" };
+  }
+  try {
+    const filePath = await require("./sessionLogStreamManager.cjs").prepareSessionLog(payload.sessionId);
+    return filePath
+      ? { success: true, filePath }
+      : { success: false, error: "No saved log is available for this session" };
+  } catch (err) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+/** Resolve only a main/worker-owned session target. Renderer paths, host labels
+ * and configured directories are deliberately not part of this operation.
+ */
+async function prepareSessionLog(event, payload = {}, terminalWorkerManager = null) {
+  const sessionId = payload?.sessionId;
+  if (!validSessionLogId(sessionId)) {
+    return { success: false, error: "Missing sessionId" };
+  }
+  const manager = require("./sessionLogStreamManager.cjs");
+  if (manager.hasSessionLog(sessionId)) {
+    return prepareLocalSessionLog(event, { sessionId });
+  }
+  if (!isTerminalWorkerRunning(terminalWorkerManager)) {
+    return { success: false, error: "No saved log is available for this session" };
+  }
+  try {
+    const result = await terminalWorkerManager.request(
+      "netcatty:sessionLog:prepareLocal", { sessionId }, {},
+    );
+    return result?.success && typeof result.filePath === "string" && result.filePath
+      ? { success: true, filePath: result.filePath }
+      : { success: false, error: result?.error || "No saved log is available for this session" };
+  } catch (err) {
+    return { success: false, error: err?.message || String(err) };
+  }
+}
+
+async function revealSessionLog(event, payload = {}, terminalWorkerManager = null) {
+  const result = await prepareSessionLog(event, payload, terminalWorkerManager);
+  if (!result.success) return result;
+  try {
+    shell.showItemInFolder(result.filePath);
+    return result;
+  } catch (err) {
+    return { success: false, error: err?.message || String(err) };
+  }
 }
 
 /**
@@ -708,6 +867,11 @@ async function getManualSessionLogStatus(event, payload = {}) {
  */
 function registerWorkerHandlers(ipcMain) {
   ipcMain.handle("netcatty:sessionLogs:getActivePaths", async () => getLocalActiveLogPaths());
+  ipcMain.handle("netcatty:sessionLog:prepareLocal", prepareLocalSessionLog);
+  ipcMain.handle("netcatty:sessionLog:statusLocal", async (_event, payload = {}) => ({
+    success: true,
+    hasSessionLog: require("./sessionLogStreamManager.cjs").hasSessionLog(payload.sessionId),
+  }));
 }
 
 /**
@@ -729,7 +893,34 @@ function registerHandlers(ipcMain, options = {}) {
   ipcMain.handle("netcatty:sessionLog:manualChoosePath", chooseManualSessionLogPath);
   ipcMain.handle("netcatty:sessionLog:manualStart", startManualSessionLog);
   ipcMain.handle("netcatty:sessionLog:manualStop", stopManualSessionLog);
-  ipcMain.handle("netcatty:sessionLog:manualStatus", getManualSessionLogStatus);
+  ipcMain.handle("netcatty:sessionLog:manualStatus", (event, payload) => (
+    getManualSessionLogStatus(event, payload, terminalWorkerManager)
+  ));
+  ipcMain.handle("netcatty:sessionLog:prepare", (event, payload) => (
+    prepareSessionLog(event, payload, terminalWorkerManager)
+  ));
+  ipcMain.handle("netcatty:sessionLog:reveal", (event, payload) => (
+    revealSessionLog(event, payload, terminalWorkerManager)
+  ));
+
+  // Disconnected tabs may still open their last manual log. Once that session
+  // reconnects, it must not mask the new worker-owned automatic log instead.
+  const disconnectedSessions = new Set();
+  terminalWorkerManager?.onSessionClosed?.(({ sessionId, explicit }) => {
+    if (explicit) {
+      disconnectedSessions.delete(sessionId);
+      const manager = require("./sessionLogStreamManager.cjs");
+      if (!manager.hasStream(sessionId)) manager.forgetSessionLog(sessionId);
+    } else {
+      disconnectedSessions.add(sessionId);
+    }
+  });
+  terminalWorkerManager?.onSessionOwned?.(({ sessionId }) => {
+    if (!disconnectedSessions.delete(sessionId)) return;
+    const manager = require("./sessionLogStreamManager.cjs");
+    // Continuous manual recording intentionally survives terminal reconnects.
+    if (!manager.hasStream(sessionId)) manager.forgetSessionLog(sessionId);
+  });
 
   // In the default terminal-worker runtime, sessions run in a utilityProcess
   // and call appendData() on the worker's own sessionLogStreamManager module
@@ -761,6 +952,9 @@ module.exports = {
   startManualSessionLog,
   stopManualSessionLog,
   getManualSessionLogStatus,
+  prepareLocalSessionLog,
+  prepareSessionLog,
+  revealSessionLog,
   toLocalISOString,
   terminalDataToHtml,
   terminalPlainTextToHtml,

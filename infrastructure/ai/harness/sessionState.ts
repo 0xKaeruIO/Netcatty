@@ -1,7 +1,30 @@
 import { redactSecretsForModel } from './modelSecretRedaction';
+import { sliceHead } from '../textBoundaries';
 
 const MAX_DECISIONS = 15;
 const MAX_BLOCKERS = 10;
+const DEFAULT_MAX_SESSIONS = 64;
+
+const CONTINUATION_LABELS = new Set(['继续', '繼續', 'continue', 'continuar', 'продолжить', 'متابعة']);
+const CHINESE_CONTINUATION = /^(?:继续(?:写|输出|生成|下面|后面(?:的(?:内容)?)?)?|接着(?:来|写|说|输出)?|(?:继续|接着)?往下(?:写|说)?|(?:继续)?下一?(?:部分|章|节|步|段|个))(?:吧|啊|呀|哦|呢)?$/;
+const ENGLISH_CONTINUATION = /^(?:continue|cont|go on|keep going|keep writing|go ahead|proceed|carry on|resume|more|next(?: part| section| chapter| step)?)$/;
+
+/** 各语言的“继续”按钮及简短的续写请求沿用当前目标。 */
+export function isTrivialContinuationPrompt(text: string | undefined): boolean {
+  if (!text) return false;
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > 48) return false;
+  const normalized = trimmed
+    .toLowerCase()
+    .replace(/^[\s\p{P}~～]+|[\s\p{P}~～]+$/gu, '')
+    .replace(/\s+/g, ' ');
+  if (CONTINUATION_LABELS.has(normalized)) return true;
+  const zh = normalized.replace(/^(?:(?:好的|好吧|好|行|嗯|可以|没问题|麻烦|请)[，,\s]*)+/, '');
+  const en = normalized
+    .replace(/^(?:(?:ok|okay|yes|yeah|yep|sure|great|thanks|thank you|please|pls)[,\s]+)+/, '')
+    .replace(/[,\s]+(?:please|pls)$/, '');
+  return CHINESE_CONTINUATION.test(zh) || ENGLISH_CONTINUATION.test(en);
+}
 
 export interface ActiveTerminalJobState {
   sessionId?: string;
@@ -68,9 +91,28 @@ function terminalJobDefinitelyGone(result: Record<string, unknown> | undefined, 
 
 export class SessionStateStore {
   private readonly bySession = new Map<string, CattySessionState>();
+  private readonly maxSessions: number;
+
+  constructor(maxSessions = DEFAULT_MAX_SESSIONS) {
+    this.maxSessions = Math.max(1, Math.floor(maxSessions));
+  }
+
+  private setSessionState(chatSessionId: string, state: CattySessionState): void {
+    this.bySession.delete(chatSessionId);
+    this.bySession.set(chatSessionId, state);
+    while (this.bySession.size > this.maxSessions) {
+      const oldestKey = this.bySession.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.bySession.delete(oldestKey);
+    }
+  }
 
   get(chatSessionId: string): CattySessionState {
-    return this.bySession.get(chatSessionId) ?? emptyState();
+    const existing = this.bySession.get(chatSessionId);
+    if (!existing) return emptyState();
+    this.bySession.delete(chatSessionId);
+    this.bySession.set(chatSessionId, existing);
+    return existing;
   }
 
   clear(chatSessionId: string): void {
@@ -78,11 +120,13 @@ export class SessionStateStore {
   }
 
   mergeFromUserGoal(chatSessionId: string, goal: string | undefined): void {
-    if (!goal?.trim()) return;
+    const trimmed = goal?.trim();
+    if (!trimmed) return;
+    if (isTrivialContinuationPrompt(trimmed)) return;
     const state = { ...this.get(chatSessionId) };
-    state.userGoal = goal.trim().slice(0, 500);
+    state.userGoal = sliceHead(trimmed, 500);
     state.updatedAt = Date.now();
-    this.bySession.set(chatSessionId, state);
+    this.setSessionState(chatSessionId, state);
   }
 
   mergeFromAssistantContent(chatSessionId: string, content: string): void {
@@ -102,7 +146,7 @@ export class SessionStateStore {
         };
       }
     }
-    this.bySession.set(chatSessionId, state);
+    this.setSessionState(chatSessionId, state);
   }
 
   mergeFileChanges(chatSessionId: string, paths: string[]): void {
@@ -112,17 +156,17 @@ export class SessionStateStore {
       state.editedFiles,
     );
     state.updatedAt = Date.now();
-    this.bySession.set(chatSessionId, state);
+    this.setSessionState(chatSessionId, state);
   }
 
   mergePlan(chatSessionId: string, items: Array<{ text: string; completed: boolean }>): void {
     const state = { ...this.get(chatSessionId) };
     state.planItems = items.slice(-30).map(item => ({
-      text: item.text.slice(0, 300),
+      text: sliceHead(item.text, 300),
       completed: item.completed,
     }));
     state.updatedAt = Date.now();
-    this.bySession.set(chatSessionId, state);
+    this.setSessionState(chatSessionId, state);
   }
 
   updateFromToolResult(
@@ -241,20 +285,20 @@ export class SessionStateStore {
     }
 
     if (isError) {
-      const preview = resultText.slice(0, 160).replace(/\s+/g, ' ').trim();
+      const preview = sliceHead(resultText, 160).replace(/\s+/g, ' ').trim();
       if (preview) {
         state.blockers = pushUnique(state.blockers, `${toolName}: ${preview}`, MAX_BLOCKERS);
       }
     }
 
     state.updatedAt = Date.now();
-    this.bySession.set(chatSessionId, state);
+    this.setSessionState(chatSessionId, state);
   }
 
-  toReinjectionText(chatSessionId: string): string | undefined {
+  toReinjectionText(chatSessionId: string, { includeUserGoal = true } = {}): string | undefined {
     const state = this.get(chatSessionId);
     const lines: string[] = [];
-    if (state.userGoal) lines.push(`User goal: ${state.userGoal}`);
+    if (includeUserGoal && state.userGoal) lines.push(`User goal: ${state.userGoal}`);
     if (state.decisions.length) {
       lines.push(`Decisions: ${state.decisions.slice(-5).join('; ')}`);
     }
@@ -262,14 +306,14 @@ export class SessionStateStore {
     if (hosts.length) {
       const hostSummary = hosts
         .slice(-5)
-        .map(([id, host]) => `${id}${host.lastCommand ? ` (last: ${redactSecretsForModel(host.lastCommand)})` : ''}`)
+        .map(([id, host]) => `${id}${host.lastCommand ? ` (last: ${redactSecretsForModel(host.lastCommand, chatSessionId)})` : ''}`)
         .join(', ');
       lines.push(`Active hosts: ${hostSummary}`);
     }
     const jobs = Object.entries(state.activeJobs);
     if (jobs.length) {
       const jobSummary = jobs.slice(-5).map(([jobId, job]) => (
-        `${jobId} (status=${job.status}, offset=${job.nextOffset}${job.sessionId ? `, session=${job.sessionId}` : ''}${job.command ? `, command=${redactSecretsForModel(job.command)}` : ''})`
+        `${jobId} (status=${job.status}, offset=${job.nextOffset}${job.sessionId ? `, session=${job.sessionId}` : ''}${job.command ? `, command=${redactSecretsForModel(job.command, chatSessionId)}` : ''})`
       )).join('; ');
       lines.push(`Remembered terminal jobs (status is unverified after compaction): ${jobSummary}. Poll the existing job from its saved offset to verify current status; do not restart its command.`);
     }
@@ -290,5 +334,3 @@ export class SessionStateStore {
     return lines.join('\n');
   }
 }
-
-export const globalSessionStateStore = new SessionStateStore();

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createMockTerminalBackend } from "./testSupport/starterHarness";
 
 import {
   createTerminalSessionStarters,
@@ -357,6 +358,34 @@ test("startPluginConnection displays status diagnostics when a Provider exits wi
   ]);
 });
 
+test("startSSH forwards a saved ChaCha20-only host setting to the transport", async () => {
+  const host = JSON.parse(JSON.stringify({
+    id: "host-chacha",
+    label: "Synthetic ChaCha20 server",
+    hostname: "127.0.0.1",
+    username: "synthetic",
+    algorithms: { cipher: ["chacha20-poly1305@openssh.com"] },
+  }));
+  let captured: Record<string, unknown> | undefined;
+  const ctx = createStarterContext({
+    host,
+    terminalBackend: {
+      backendAvailable: () => true,
+      startSSHSession: async (options: Record<string, unknown>) => {
+        captured = options;
+        return "ssh-session";
+      },
+      onSessionData: () => noop,
+      onSessionExit: () => noop,
+      onChainProgress: () => noop,
+      writeToSession: noop,
+      resizeSession: noop,
+    },
+  });
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  assert.deepEqual(captured?.algorithmOverrides, host.algorithms);
+});
+
 test("startSSH forwards imported system agent authentication settings", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
   const terminalBackend = {
@@ -426,6 +455,13 @@ test("startSSH tells the bridge to skip shell discovery for network devices", as
   };
   const ctx = createStarterContext({
     isNetworkDevice: true,
+    host: {
+      id: "host-1",
+      label: "Target",
+      hostname: "target.example.test",
+      username: "alice",
+      deviceType: "network",
+    },
     reuseConnectionFromSessionIdRef: { current: "source-session" },
     terminalBackend,
   });
@@ -434,6 +470,39 @@ test("startSSH tells the bridge to skip shell discovery for network devices", as
 
   assert.equal(capturedOptions?.sourceSessionId, "source-session");
   assert.equal(capturedOptions?.skipShellPidDiscovery, true);
+  assert.equal(capturedOptions?.singleChannelSsh, undefined);
+});
+
+test("startSSH ignores a legacy single-channel host field when copying a tab", async () => {
+  let capturedOptions: Record<string, unknown> | null = null;
+  const terminalBackend = {
+    backendAvailable: () => true,
+    startSSHSession: async (options: Record<string, unknown>) => {
+      capturedOptions = options;
+      return "ssh-session";
+    },
+    onSessionData: () => noop,
+    onSessionExit: () => noop,
+    onChainProgress: () => noop,
+    writeToSession: noop,
+    resizeSession: noop,
+  };
+  const ctx = createStarterContext({
+    host: {
+      id: "host-1",
+      label: "Target",
+      hostname: "target.example.test",
+      username: "alice",
+      singleChannelSsh: true,
+    },
+    reuseConnectionFromSessionIdRef: { current: "source-session" },
+    terminalBackend,
+  });
+
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+
+  assert.equal(capturedOptions?.sourceSessionId, "source-session");
+  assert.equal(capturedOptions?.singleChannelSsh, undefined);
 });
 
 test("startSSH requests a fresh transport for ordinary opens with connection automation", async () => {
@@ -481,9 +550,9 @@ test("startSSH requests a fresh transport for ordinary opens with connection aut
   assert.equal(captured[0].sourceSessionId, "source-session");
   assert.equal(captured[1].reuseTransport, false);
   assert.equal(captured[1].sourceSessionId, undefined);
-  assert.equal(captured[2].reuseTransport, undefined);
+  assert.equal(captured[2].reuseTransport, false);
   assert.equal(captured[2].sourceSessionId, undefined);
-  assert.equal(captured[3].reuseTransport, undefined);
+  assert.equal(captured[3].reuseTransport, false);
   assert.deepEqual(reuseAttempts, ["source-session", undefined, undefined]);
 });
 
@@ -502,9 +571,7 @@ test("startSSH requests a fresh transport for Duplicate Session clones", async (
     resizeSession: noop,
   };
 
-  // Without the marker an ordinary open stays eligible for general endpoint
-  // reuse; with it, every attempt (including reconnects) dials fresh instead
-  // of borrowing the source's live authenticated transport.
+  // Ordinary opens and Duplicate Session both require a new login.
   await createTerminalSessionStarters(createStarterContext({
     shouldUseFreshSshConnection: () => false,
     terminalBackend,
@@ -522,10 +589,63 @@ test("startSSH requests a fresh transport for Duplicate Session clones", async (
   await duplicateStarters.startSSH(createTermStub() as never);
   await duplicateStarters.startSSH(createTermStub() as never);
 
-  assert.equal(captured[0].reuseTransport, undefined);
+  assert.equal(captured[0].reuseTransport, false);
   assert.equal(captured[0].sourceSessionId, undefined);
   assert.equal(captured[1].reuseTransport, false);
   assert.equal(captured[2].reuseTransport, false);
+});
+
+test("startSSH dials a fresh transport once a pane has reconnected (#3293)", async () => {
+  const captured: Record<string, unknown>[] = [];
+  const terminalBackend = {
+    backendAvailable: () => true,
+    startSSHSession: async (options: Record<string, unknown>) => {
+      captured.push(options);
+      return `ssh-session-${captured.length}`;
+    },
+    onSessionData: () => noop,
+    onSessionExit: () => noop,
+    onChainProgress: () => noop,
+    writeToSession: noop,
+    resizeSession: noop,
+  };
+
+  // An ordinary new tab must refresh groups even before its first reconnect.
+  await createTerminalSessionStarters(createStarterContext({
+    shouldUseFreshSshConnection: () => false,
+    requireFreshConnectionOnReconnectRef: { current: false },
+    terminalBackend,
+  }) as never).startSSH(createTermStub() as never);
+  assert.equal(captured[0].reuseTransport, false);
+
+  // After a reconnect (manual retry / auto-reconnect) every attempt must dial
+  // a brand-new connection so the server performs a fresh login and picks up
+  // remote supplementary-group changes (e.g. `usermod -aG`).
+  const reconnectedStarters = createTerminalSessionStarters(createStarterContext({
+    shouldUseFreshSshConnection: () => false,
+    requireFreshConnectionOnReconnectRef: { current: true },
+    terminalBackend,
+  }) as never);
+  await reconnectedStarters.startSSH(createTermStub() as never);
+  await reconnectedStarters.startSSH(createTermStub() as never);
+  assert.equal(captured[1].reuseTransport, false);
+  assert.equal(captured[2].reuseTransport, false);
+
+  // Copy/Split may still have an unconsumed source while credentials load.
+  // A reconnect must discard that intent before the next backend attempt.
+  const pendingSource = { current: "source-session" as string | undefined };
+  const reuseAttempts: (string | undefined)[] = [];
+  await createTerminalSessionStarters(createStarterContext({
+    shouldUseFreshSshConnection: () => false,
+    requireFreshConnectionOnReconnectRef: { current: true },
+    reuseConnectionFromSessionIdRef: pendingSource,
+    setConnectionReuseAttemptSourceId: (id: string | undefined) => reuseAttempts.push(id),
+    terminalBackend,
+  }) as never).startSSH(createTermStub() as never);
+  assert.equal(captured[3].reuseTransport, false);
+  assert.equal(captured[3].sourceSessionId, undefined);
+  assert.equal(pendingSource.current, undefined);
+  assert.deepEqual(reuseAttempts, [undefined]);
 });
 
 test("startSSH commits an empty automation snapshot only after the backend session succeeds", async () => {
@@ -605,7 +725,7 @@ test("startSSH rechecks the live automation policy before password fallback", as
   await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
 
   assert.equal(captured.length, 2);
-  assert.equal(captured[0].reuseTransport, undefined);
+  assert.equal(captured[0].reuseTransport, false);
   assert.equal(captured[1].reuseTransport, false);
   assert.equal(commitCount, 0);
 });
@@ -1544,28 +1664,12 @@ test("ET keeps automatic jump discovery available with an unreadable saved passw
 
 test("startSSH forwards custom ProxyCommand to the SSH bridge", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = {
     host: {
       id: "host-1",
@@ -1626,28 +1730,12 @@ test("startSSH forwards custom ProxyCommand to the SSH bridge", async () => {
 
 test("startSSH resolves target proxy credentials from an identity", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -1685,28 +1773,12 @@ test("startSSH resolves target proxy credentials from an identity", async () => 
 
 test("startSSH resolves jump host proxy credentials from an identity", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -1760,35 +1832,99 @@ test("startSSH resolves jump host proxy credentials from an identity", async () 
   assert.equal(jumpHosts[0]?.sshAuthReadyTimeoutMs, 360_000);
 });
 
+test("startSSH prefills the saved host password on target auth failure without retrying automatically", async () => {
+  let password = "";
+  let needsAuth = false;
+  let retryMessage: string | null = null;
+  let error: string | null = "previous error";
+  let status = "";
+  const attempts: Record<string, unknown>[] = [];
+  const ctx = createStarterContext({
+    host: {
+      id: "host-1",
+      label: "JMS",
+      hostname: "jms.example.test",
+      port: 2222,
+      username: "alice",
+      authMethod: "password",
+      requiresMfa: false,
+      savePassword: true,
+      password: "saved-secret",
+    },
+    terminalBackend: createMockTerminalBackend({
+      startSSHSession: async (options: Record<string, unknown>) => {
+        attempts.push(options);
+        throw new Error("All configured authentication methods failed");
+      },
+    }),
+    setNeedsAuth: (value: boolean) => { needsAuth = value; },
+    setAuthPassword: (value: string) => { password = value; },
+    setAuthRetryMessage: (value: string | null) => { retryMessage = value; },
+    setError: (value: string | null) => { error = value; },
+    setStatus: (value: string) => { status = value; },
+  });
+
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+
+  assert.equal(attempts.length, 1);
+  assert.equal(attempts[0].username, "alice");
+  assert.equal(attempts[0].password, "saved-secret");
+  assert.equal(attempts[0].requiresMfa, false);
+  assert.equal(needsAuth, true);
+  assert.equal(password, "saved-secret");
+  assert.equal(retryMessage, "Authentication failed. Please check your credentials and try again.");
+  assert.equal(error, null);
+  assert.equal(status, "connecting");
+});
+
+test("startSSH auth retry only prefills a usable saved direct host password", async (t) => {
+  const cases = [
+    { name: "no saved password", host: {}, expected: "" },
+    { name: "saving disabled", host: { password: "unsaved-secret", savePassword: false }, expected: "" },
+    { name: "unreadable password", host: { password: ENCRYPTED_CREDENTIAL_PLACEHOLDER, savePassword: true }, expected: "" },
+    { name: "legacy default save setting", host: { password: "legacy-secret" }, expected: "legacy-secret" },
+    { name: "whitespace password", host: { password: " ", savePassword: true }, expected: " " },
+    { name: "identity password only", host: { identityId: "identity-1", savePassword: true }, expected: "" },
+  ];
+  for (const item of cases) {
+    await t.test(item.name, async () => {
+      let password = "previous-value";
+      const ctx = createStarterContext({
+        host: {
+          id: "host-1", label: "Target", hostname: "target.example.test", username: "alice",
+          ...item.host,
+        },
+        identities: [{
+          id: "identity-1", label: "Saved identity", username: "alice",
+          authMethod: "password", password: "identity-secret", created: 0,
+        }],
+        terminalBackend: createMockTerminalBackend({
+          startSSHSession: async () => { throw new Error("Authentication failed"); },
+        }),
+        setAuthPassword: (value: string) => { password = value; },
+      });
+
+      await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+
+      assert.equal(password, item.expected);
+    });
+  }
+});
+
 test("startSSH shows jump-host auth failures without opening target auth retry", async () => {
   let error = "";
   let needsAuth = false;
   let retryMessage: string | null = "previous retry";
   let status = "";
+  let password = "previous-value";
   const progressLogs: string[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       const err = new Error('Jump host authentication failed for "Bastion": All configured authentication methods failed');
       (err as Error & { isJumpHostAuthError?: boolean }).isJumpHostAuthError = true;
       throw err;
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -1797,6 +1933,8 @@ test("startSSH shows jump-host auth failures without opening target auth retry",
       hostname: "target.example.test",
       username: "alice",
       hostChain: { hostIds: ["jump-1"] },
+      password: "target-secret",
+      savePassword: true,
     },
     resolvedChainHosts: [{
       id: "jump-1",
@@ -1807,6 +1945,7 @@ test("startSSH shows jump-host auth failures without opening target auth retry",
     }],
     setError: (message: string) => { error = message; },
     setNeedsAuth: (value: boolean) => { needsAuth = value; },
+    setAuthPassword: (value: string) => { password = value; },
     setAuthRetryMessage: (message: string | null) => { retryMessage = message; },
     setStatus: (next: string) => { status = next; },
     updateStatus: (next: string) => { status = next; },
@@ -1823,6 +1962,7 @@ test("startSSH shows jump-host auth failures without opening target auth retry",
 
   assert.equal(needsAuth, false);
   assert.equal(retryMessage, null);
+  assert.equal(password, "");
   assert.equal(status, "disconnected");
   assert.match(error, /Jump host authentication failed for "Bastion"/);
   assert.equal(progressLogs.some((line) => /Authentication failed\. Please try again/.test(line)), false);
@@ -1831,29 +1971,13 @@ test("startSSH shows jump-host auth failures without opening target auth retry",
 test("startSSH recognizes Electron-prefixed jump-host auth failures", async () => {
   let error = "";
   let needsAuth = false;
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       throw new Error(
         'Error invoking remote method "netcatty:start": Error: Jump host authentication failed for "Bastion": All configured authentication methods failed',
       );
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     setNeedsAuth: (value: boolean) => { needsAuth = value; },
@@ -1871,28 +1995,12 @@ test("startSSH does not open auth retry for socket errors mentioning auth in hos
   let needsAuth = false;
   let retryMessage: string | null = "previous retry";
   let status = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       const err = new Error("Connection reset by auth-bastion.example.com");
       throw err;
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -1927,27 +2035,11 @@ test("startSSH does not open auth retry for socket errors mentioning auth in hos
 test("startSSH does not open auth retry for non-login permission denied errors", async () => {
   let needsAuth = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       throw new Error("Permission denied opening channel to auth-bastion.example.com");
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     setNeedsAuth: (value: boolean) => { needsAuth = value; },
@@ -1963,28 +2055,12 @@ test("startSSH does not open auth retry for non-login permission denied errors",
 test("startSSH rejects missing saved proxy profiles before connecting", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2006,28 +2082,12 @@ test("startSSH rejects missing saved proxy profiles before connecting", async ()
 test("startSSH rejects missing saved proxy profiles on jump hosts before connecting", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2056,28 +2116,12 @@ test("startSSH rejects missing saved proxy profiles on jump hosts before connect
 test("startSSH rejects missing proxy identities before connecting", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2105,28 +2149,12 @@ test("startSSH rejects missing proxy identities before connecting", async () => 
 test("startSSH rejects incomplete proxy identities before connecting", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2161,28 +2189,12 @@ test("startSSH rejects incomplete proxy identities before connecting", async () 
 test("startSSH rejects proxy identities with blank usernames even when passwords are encrypted", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2218,28 +2230,12 @@ test("startSSH rejects proxy identities with blank usernames even when passwords
 test("startSSH rejects target proxy identity passwords that cannot be decrypted", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2274,28 +2270,12 @@ test("startSSH rejects target proxy identity passwords that cannot be decrypted"
 test("startSSH rejects missing jump host proxy identities before connecting", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2330,28 +2310,12 @@ test("startSSH rejects missing jump host proxy identities before connecting", as
 test("startSSH rejects incomplete jump host proxy identities before connecting", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2395,28 +2359,12 @@ test("startSSH rejects incomplete jump host proxy identities before connecting",
 test("startSSH rejects jump host proxy identity passwords that cannot be decrypted", async () => {
   let started = false;
   let error = "";
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       started = true;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     terminalBackend,
     host: {
@@ -2459,29 +2407,13 @@ test("startSSH rejects jump host proxy identity passwords that cannot be decrypt
 test("startSSH sends key and password together in one connection for publickey+password MFA hosts", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
   let startCalls = 0;
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       startCalls += 1;
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = {
     host: {
       id: "host-1",
@@ -2545,13 +2477,7 @@ test("startSSH resets the TCP dial timeout state before password fallback", asyn
   let startCalls = 0;
   const startOptions: Record<string, unknown>[] = [];
   const tcpDialState: boolean[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       startCalls += 1;
       startOptions.push(options);
@@ -2561,20 +2487,11 @@ test("startSSH resets the TCP dial timeout state before password fallback", asyn
       }
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
     onChainProgress: (listener: typeof chainProgressListener) => {
       chainProgressListener = listener;
       return noop;
     },
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2618,33 +2535,18 @@ test("startSSH resets the TCP dial timeout state when a jump host starts forward
     error?: string,
   ) => void = noop;
   const tcpDialState: boolean[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async () => {
       chainProgressListener("session-1", 1, 2, "bastion.example.test", "tcp-connected");
       chainProgressListener("session-1", 1, 2, "bastion.example.test", "forwarding");
       chainProgressListener("session-1", 2, 2, "target.example.test", "tcp-connected");
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
     onChainProgress: (listener: typeof chainProgressListener) => {
       chainProgressListener = listener;
       return noop;
     },
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2674,28 +2576,12 @@ test("startSSH resets the TCP dial timeout state when a jump host starts forward
 
 test("startSSH forwards the saved sudo autofill password to the SSH bridge", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2716,28 +2602,13 @@ test("startSSH forwards the saved sudo autofill password to the SSH bridge", asy
 test("startSSH enables sudo autofill only with the host saved password", async () => {
   let onData: ((data: string) => void) | null = null;
   const sent: string[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
     writeToSession: (_id: string, data: string) => sent.push(data),
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2760,28 +2631,15 @@ test("startSSH enables sudo autofill only with the host saved password", async (
 test("startSSH does not use unsaved retry passwords for sudo autofill", async () => {
   let onData: ((data: string) => void) | null = null;
   const sent: string[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  let captured: NetcattySSHOptions | undefined;
+  const terminalBackend = createMockTerminalBackend({
+    startSSHSession: async (options: NetcattySSHOptions) => { captured = options; return "ssh-session"; },
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
     writeToSession: (_id: string, data: string) => sent.push(data),
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2805,33 +2663,89 @@ test("startSSH does not use unsaved retry passwords for sudo autofill", async ()
   onData?.("[sudo] password for alice: ");
 
   assert.deepEqual(sent, []);
+  assert.equal(captured?.password, "temporary-secret");
+  assert.equal(captured?.sftpReuseOptions?.hostId, "host-1");
+  assert.equal(captured?.sftpReuseOptions?.password, undefined);
+  assert.equal(JSON.stringify(captured?.sftpReuseOptions).includes("temporary-secret"), false);
+  assert.equal("password" in ctx.host, false);
+
+  // An unreadable saved credential must not block a manual password override.
+  Object.assign(ctx.host, { password: ENCRYPTED_CREDENTIAL_PLACEHOLDER });
+  captured = undefined;
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  assert.equal(captured?.password, "temporary-secret");
+  assert.equal(captured?.sftpReuseOptions, undefined);
+
+  // A different login user must never alias the original profile to SFTP.
+  Object.assign(ctx.host, { password: undefined });
+  ctx.pendingAuthRef.current.username = "deploy";
+  captured = undefined;
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  assert.equal(captured?.username, "deploy");
+  assert.equal(captured?.sftpReuseOptions, undefined);
+});
+
+test("startSSH sends saved-profile sftpReuseOptions for unsaved key prompt auth only", async () => {
+  let captured: NetcattySSHOptions | undefined;
+  const terminalBackend = createMockTerminalBackend({
+    startSSHSession: async (options: NetcattySSHOptions) => {
+      captured = options;
+      return "ssh-session";
+    },
+  });
+  const ctx = createStarterContext({
+    host: {
+      id: "host-1",
+      label: "Target",
+      hostname: "target.example.test",
+      username: "alice",
+      authMethod: "auto",
+    },
+    keys: [{
+      id: "key-1",
+      name: "Key",
+      privateKey: "plain-private-key",
+      publicKey: "",
+      source: "embedded",
+    }],
+    pendingAuthRef: {
+      current: {
+        authMethod: "key",
+        username: "alice",
+        keyId: "key-1",
+        savedToHost: false,
+      },
+    },
+    terminalBackend,
+  });
+
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  assert.equal(captured?.authMethod, "key");
+  assert.equal(captured?.keyId, "key-1");
+  assert.equal(captured?.sftpReuseOptions?.hostId, "host-1");
+  assert.equal(captured?.sftpReuseOptions?.authMethod, "auto");
+
+  ctx.pendingAuthRef.current = {
+    authMethod: "key",
+    username: "alice",
+    keyId: "key-1",
+    savedToHost: true,
+  };
+  captured = undefined;
+  await createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  assert.equal(captured?.sftpReuseOptions, undefined);
 });
 
 test("startSSH uses pending saved auth for sudo autofill on the first saved connection", async () => {
   let onData: ((data: string) => void) | null = null;
   const sent: string[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
     writeToSession: (_id: string, data: string) => sent.push(data),
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2862,28 +2776,13 @@ test("startSSH uses pending saved auth for sudo autofill on the first saved conn
 test("startSSH does not use merged group default passwords for sudo autofill", async () => {
   let onData: ((data: string) => void) | null = null;
   const sent: string[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
     writeToSession: (_id: string, data: string) => sent.push(data),
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2905,28 +2804,13 @@ test("startSSH does not use merged group default passwords for sudo autofill", a
 test("startSSH uses the provided sudo autofill password", async () => {
   let onData: ((data: string) => void) | null = null;
   const sent: string[] = [];
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
     writeToSession: (_id: string, data: string) => sent.push(data),
-    resizeSession: noop,
-  };
+  });
   const ctx = createStarterContext({
     host: {
       id: "host-1",
@@ -2949,25 +2833,7 @@ test("startSerial captures direct connected banner in terminal log data", async 
   const capturedLogData: string[] = [];
   const writtenData: string[] = [];
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  const terminalBackend = createMockTerminalBackend();
 
   const ctx = {
     host: {
@@ -3035,28 +2901,12 @@ test("local session captures paste cleanup writes in terminal log data", async (
   const writes: string[] = [];
   let onData: ((data: string) => void) | null = null;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -3161,27 +3011,11 @@ test("local session runs startup command after attaching", async () => {
   const sessionWrites: Array<{ id: string; data: string; automated?: boolean }> = [];
   const attached: string[] = [];
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
+  const terminalBackend = createMockTerminalBackend({
     writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
       sessionWrites.push({ id, data, automated: options?.automated });
     },
-    resizeSession: noop,
-  };
+  });
 
   const ctx = createStarterContext({
     host: {
@@ -3478,27 +3312,11 @@ test("startup command suppression is consumed only when scheduling", () => {
 test("restored local reconnect runs the host startup command while automatic retry suppresses it", async () => {
   const sessionWrites: Array<{ id: string; data: string; automated?: boolean }> = [];
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
+  const terminalBackend = createMockTerminalBackend({
     writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
       sessionWrites.push({ id, data, automated: options?.automated });
     },
-    resizeSession: noop,
-  };
+  });
 
   const ctx = createStarterContext({
     host: {
@@ -3541,30 +3359,221 @@ test("restored local reconnect runs the host startup command while automatic ret
   assert.deepEqual(sessionWrites, []);
 });
 
-test("local session start uses per-session directory before global default", async () => {
-  let capturedOptions: Record<string, unknown> | null = null;
+test("restored SSH attach runs the live host startup command when the boot snapshot predates vault hydration", async () => {
+  const sessionWrites: Array<{ id: string; data: string; automated?: boolean }> = [];
+  // Session restore mounts the pane before the vault host (and group defaults)
+  // replace the fallback snapshot. The dial can still succeed from that
+  // snapshot; the startup command is only known on the effective host by the
+  // time the shell is attached.
+  const bootHost = {
+    id: "host-1",
+    label: "Target",
+    hostname: "target.example.test",
+    username: "alice",
+    port: 22,
+    protocol: "ssh" as const,
+    password: "secret",
+  };
+  const effectiveHost = {
+    ...bootHost,
+    startupCommand: "echo restored-startup",
+    startupCommandRunMode: "paste" as const,
+  };
+  const hostRef = { current: bootHost };
+  let releaseDial: (() => void) | undefined;
+  const dialStarted = new Promise<void>((resolve) => {
+    releaseDial = resolve;
+  });
   const terminalBackend = {
     backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
+    startSSHSession: async () => {
+      await dialStarted;
+      return "ssh-session";
+    },
+    onSessionData: () => noop,
+    onSessionExit: () => noop,
+    onChainProgress: () => noop,
+    writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
+      sessionWrites.push({ id, data, automated: options?.automated });
+    },
+    resizeSession: noop,
+    closeSession: noop,
+  };
+  const ctx = createStarterContext({
+    host: bootHost,
+    hostRef,
+    terminalSettings: { startupCommandDelayMs: 0 },
+    terminalBackend,
+    startupCommand: undefined,
+    suppressHostStartupCommandRef: {
+      current: shouldSuppressHostStartupCommandOnReconnect("restored"),
+    },
+    promptLineBreakStateRef: undefined,
+  });
+
+  const started = createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  hostRef.current = effectiveHost;
+  releaseDial?.();
+  await started;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.deepEqual(sessionWrites, [
+    { id: "ssh-session", data: "echo restored-startup\r", automated: true },
+  ]);
+
+  sessionWrites.length = 0;
+  hostRef.current = effectiveHost;
+  const automaticCtx = createStarterContext({
+    ...ctx,
+    sessionRef: { current: null },
+    hasRunStartupCommandRef: { current: false },
+    suppressHostStartupCommandRef: {
+      current: shouldSuppressHostStartupCommandOnReconnect("automatic"),
+    },
+  });
+  await createTerminalSessionStarters(automaticCtx as never).startSSH(createTermStub() as never);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(sessionWrites, []);
+});
+
+test("restored SSH attach ignores a live startup command for a different dial target", async () => {
+  const bootHost = {
+    id: "host-1",
+    label: "Target",
+    hostname: "target.example.test",
+    username: "alice",
+    port: 22,
+    protocol: "ssh" as const,
+    password: "secret",
+  };
+  const mismatches = [
+    { label: "hostname", patch: { hostname: "moved.example.test" } },
+    { label: "port", patch: { port: 2222 } },
+    { label: "username", patch: { username: "bob" } },
+    { label: "protocol", patch: { protocol: "telnet" as const } },
+  ];
+
+  for (const { label, patch } of mismatches) {
+    const sessionWrites: Array<{ id: string; data: string; automated?: boolean }> = [];
+    const hostRef = { current: bootHost };
+    let releaseDial: (() => void) | undefined;
+    const dialStarted = new Promise<void>((resolve) => {
+      releaseDial = resolve;
+    });
+    const terminalBackend = {
+      backendAvailable: () => true,
+      startSSHSession: async () => {
+        await dialStarted;
+        return "ssh-session";
+      },
+      onSessionData: () => noop,
+      onSessionExit: () => noop,
+      onChainProgress: () => noop,
+      writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
+        sessionWrites.push({ id, data, automated: options?.automated });
+      },
+      resizeSession: noop,
+      closeSession: noop,
+    };
+    const ctx = createStarterContext({
+      host: bootHost,
+      hostRef,
+      terminalSettings: { startupCommandDelayMs: 0 },
+      terminalBackend,
+      startupCommand: undefined,
+      suppressHostStartupCommandRef: {
+        current: shouldSuppressHostStartupCommandOnReconnect("restored"),
+      },
+      promptLineBreakStateRef: undefined,
+    });
+
+    const started = createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+    hostRef.current = {
+      ...bootHost,
+      ...patch,
+      startupCommand: "echo moved-startup",
+    };
+    releaseDial?.();
+    await started;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(ctx.hasRunStartupCommandRef.current, false, label);
+    assert.deepEqual(sessionWrites, [], label);
+  }
+});
+
+test("restored SSH attach still runs a hydrated startup command when only the default port is materialized", async () => {
+  const sessionWrites: Array<{ id: string; data: string; automated?: boolean }> = [];
+  const bootHost = {
+    id: "host-1",
+    label: "Target",
+    hostname: "target.example.test",
+    username: "alice",
+    port: 22,
+    protocol: "ssh" as const,
+    password: "secret",
+  };
+  const hostRef = { current: bootHost };
+  let releaseDial: (() => void) | undefined;
+  const dialStarted = new Promise<void>((resolve) => {
+    releaseDial = resolve;
+  });
+  const terminalBackend = {
+    backendAvailable: () => true,
+    startSSHSession: async () => {
+      await dialStarted;
+      return "ssh-session";
+    },
+    onSessionData: () => noop,
+    onSessionExit: () => noop,
+    onChainProgress: () => noop,
+    writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
+      sessionWrites.push({ id, data, automated: options?.automated });
+    },
+    resizeSession: noop,
+    closeSession: noop,
+  };
+  const ctx = createStarterContext({
+    host: bootHost,
+    hostRef,
+    terminalSettings: { startupCommandDelayMs: 0 },
+    terminalBackend,
+    startupCommand: undefined,
+    suppressHostStartupCommandRef: {
+      current: shouldSuppressHostStartupCommandOnReconnect("restored"),
+    },
+    promptLineBreakStateRef: undefined,
+  });
+
+  const started = createTerminalSessionStarters(ctx as never).startSSH(createTermStub() as never);
+  hostRef.current = {
+    ...bootHost,
+    port: undefined,
+    startupCommand: "echo restored-startup",
+  };
+  releaseDial?.();
+  await started;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+
+  assert.deepEqual(sessionWrites, [
+    { id: "ssh-session", data: "echo restored-startup\r", automated: true },
+  ]);
+});
+
+for (const { name, hostDirectory, globalDirectory, expectedDirectory } of [
+  { name: "uses saved directory before global default", hostDirectory: "/Users/alice/project", globalDirectory: "/Users/alice/default", expectedDirectory: "/Users/alice/project" },
+  { name: "inherits global directory when unset", hostDirectory: undefined, globalDirectory: "/Users/alice/default", expectedDirectory: "/Users/alice/default" },
+  { name: "inherits global directory when cleared", hostDirectory: "", globalDirectory: "/Users/alice/default", expectedDirectory: "/Users/alice/default" },
+  { name: "leaves directory unset for backend home default", hostDirectory: undefined, globalDirectory: undefined, expectedDirectory: undefined },
+]) {
+test(`local session start ${name}`, async () => {
+  let capturedOptions: Record<string, unknown> | null = null;
+  const terminalBackend = createMockTerminalBackend({
     startLocalSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "local-session";
     },
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = createStarterContext({
     host: {
@@ -3573,43 +3582,28 @@ test("local session start uses per-session directory before global default", asy
       hostname: "local",
       username: "",
       protocol: "local",
-      localStartDir: "/Users/alice/project",
+      localStartDir: hostDirectory,
     },
-    terminalSettings: { localStartDir: "/Users/alice/default" },
+    terminalSettings: { localStartDir: globalDirectory },
     terminalBackend,
   });
 
   await createTerminalSessionStarters(ctx as never).startLocal(createTermStub() as never);
 
-  assert.equal(capturedOptions?.cwd, "/Users/alice/project");
+  assert.equal(capturedOptions?.cwd, expectedDirectory);
 });
+}
 
 test("local session restores cwd before startup command after attaching", async () => {
   const sessionWrites: Array<{ id: string; data: string; automated?: boolean }> = [];
   const executedCommands: string[] = [];
   const progressLogs: string[] = [];
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
+  const terminalBackend = createMockTerminalBackend({
     writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
       sessionWrites.push({ id, data, automated: options?.automated });
     },
-    resizeSession: noop,
-  };
+  });
 
   const restoreCwdIntentRef = {
     current: { cwd: "/srv/app dir", command: "cd -- '/srv/app dir'" },
@@ -3653,27 +3647,11 @@ test("ssh session restores cwd before startup command after attaching", async ()
   const progressLogs: string[] = [];
   const restoredCwds: string[] = [];
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
+  const terminalBackend = createMockTerminalBackend({
     writeToSession: (id: string, data: string, options?: { automated?: boolean }) => {
       sessionWrites.push({ id, data, automated: options?.automated });
     },
-    resizeSession: noop,
-  };
+  });
 
   const restoreCwdIntentRef = {
     current: { cwd: "/srv/app dir", command: "cd -- '/srv/app dir'" },
@@ -3708,35 +3686,19 @@ test("ssh session restores cwd before startup command after attaching", async ()
   assert.deepEqual(progressLogs, ["Restoring working directory: /srv/app dir"]);
 });
 
-test("local session resets terminal timestamp state when reusing a terminal", async () => {
+test("local session keeps timestamp anchors for preserved scrollback when reusing a terminal", async () => {
   const writes: string[] = [];
   const markerLines: number[] = [];
   const disposedMarkerLines: number[] = [];
   let onData: ((data: string) => void) | null = null;
   let cursorLine = 0;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -3814,8 +3776,10 @@ test("local session resets terminal timestamp state when reusing a terminal", as
   assert.equal(writes.length, 2);
   assert.equal(writes[0], "unfinished");
   assert.equal(writes[1], "fresh");
+  // Reconnect preserves the buffer, so the pre-restart stamp stays anchored
+  // (not disposed) and the fresh output records its own stamp.
   assert.deepEqual(markerLines, [0, 0]);
-  assert.deepEqual(disposedMarkerLines, [0]);
+  assert.deepEqual(disposedMarkerLines, []);
 });
 
 test("session data waits for prior terminal writes before evaluating prompt line breaks", async () => {
@@ -3825,28 +3789,12 @@ test("session data waits for prior terminal writes before evaluating prompt line
   let cursorX = 0;
   let lineText = "";
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const promptState = createPromptLineBreakState();
   promptState.lastPromptText = "$ ";
@@ -3937,28 +3885,12 @@ test("prompt line break display insertion does not mutate captured session log d
   let cursorX = 0;
   let lineText = "";
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
     },
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const promptState = createPromptLineBreakState();
   promptState.lastPromptText = "$ ";
@@ -4047,19 +3979,7 @@ test("local session exit text waits for pending terminal output writes", async (
   let onData: ((data: string) => void) | null = null;
   let onExit: ((evt: { reason?: "closed" }) => void) | null = null;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
-    startSSHSession: async () => "ssh-session",
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
+  const terminalBackend = createMockTerminalBackend({
     onSessionData: (_id: string, cb: (data: string) => void) => {
       onData = cb;
       return noop;
@@ -4068,10 +3988,7 @@ test("local session exit text waits for pending terminal output writes", async (
       onExit = cb;
       return noop;
     },
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -4136,28 +4053,12 @@ test("startSSH allows jump hosts that use reference key files with unavailable s
   let capturedOptions: Record<string, unknown> | null = null;
   let error = "";
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -4227,28 +4128,12 @@ test("startSSH allows jump hosts that use reference key files with unavailable s
 test("startSSH forwards per-host SSH settings to the native bridge", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -4309,28 +4194,12 @@ test("startSSH forwards per-host SSH settings to the native bridge", async () =>
 test("startSSH omits identity file paths when password auth is selected", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -4393,28 +4262,12 @@ test("startSSH passes known host records to the SSH bridge", async () => {
     discoveredAt: 1,
   }];
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -4470,28 +4323,12 @@ test("startSSH passes known host records to the SSH bridge", async () => {
 test("startSSH omits jump host identity file paths when password auth is selected", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {
@@ -4553,28 +4390,12 @@ test("startSSH omits jump host identity file paths when password auth is selecte
 test("startSSH sends local identity file paths with saved passwords for key auth", async () => {
   let capturedOptions: Record<string, unknown> | null = null;
 
-  const terminalBackend = {
-    backendAvailable: () => true,
-    telnetAvailable: () => true,
-    moshAvailable: () => true,
-    localAvailable: () => true,
-    serialAvailable: () => true,
-    execAvailable: () => true,
+  const terminalBackend = createMockTerminalBackend({
     startSSHSession: async (options: Record<string, unknown>) => {
       capturedOptions = options;
       return "ssh-session";
     },
-    startTelnetSession: async () => "telnet-session",
-    startMoshSession: async () => "mosh-session",
-    startLocalSession: async () => "local-session",
-    startSerialSession: async () => "serial-session",
-    execCommand: async () => ({}),
-    onSessionData: () => noop,
-    onSessionExit: () => noop,
-    onChainProgress: () => noop,
-    writeToSession: noop,
-    resizeSession: noop,
-  };
+  });
 
   const ctx = {
     host: {

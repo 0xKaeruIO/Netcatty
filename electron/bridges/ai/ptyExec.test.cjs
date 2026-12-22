@@ -26,7 +26,7 @@ const {
 class ShellBackedPty extends EventEmitter {
   write(data) {
     if (data === "\x03") return;
-    const script = String(data).replace(/^\x15\x0b/, "");
+    const script = String(data).replace(/^\x0b\x15/, "");
     const result = spawnSync("sh", ["-c", script], { encoding: "utf8" });
     queueMicrotask(() => {
       this.emit("data", Buffer.from(result.stdout));
@@ -151,6 +151,37 @@ test("foreground PTY cancellation returns only a bounded tail", async () => {
   assert.match(result.error, /cancelled/i);
   assert.ok(result.stdout.length <= DEFAULT_FOREGROUND_PTY_CAPTURE_CHARS);
   assert.equal(result.outputTruncated, true);
+});
+
+test("PTY cancellation delivers Ctrl+C as terminal data without a channel signal request", async () => {
+  const calls = [];
+  class SignalSpyPty extends EventEmitter {
+    signal(name) {
+      calls.push(["signal", name]);
+    }
+    write(data) {
+      if (data === "\x03") calls.push(["write", data]);
+      const marker = markerFromWrite(data);
+      if (!marker || this.started) return;
+      this.started = true;
+      queueMicrotask(() => {
+        this.emit("data", Buffer.from(`${marker}_S\n`));
+      });
+    }
+  }
+
+  const pty = new SignalSpyPty();
+  const job = startPtyJob(pty, "cancel-signal-request", {
+    shellKind: "posix",
+    timeoutMs: 1_000,
+    expectedPrompt: "$ ",
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  job.cancel();
+  pty.emit("data", Buffer.from("$ "));
+  const result = await job.resultPromise;
+  assert.equal(result.error, "Cancelled");
+  assert.deepEqual(calls, [["write", "\x03"]]);
 });
 
 test("background PTY jobs preserve output that has no trailing newline", async () => {
@@ -281,6 +312,21 @@ test("recognizes PowerShell on Linux/macOS prompts (`PS /home/alice>`)", () => {
   );
 });
 
+test("recognizes the macOS zsh default prompt without changing PowerShell/cmd detection", () => {
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "hexiao@JosephdeMacBook-Pro-2 ~ % "),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "hexiao@MacBook-Pro ~/git %", { loginShellHint: "powershell" }),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind("posix", "hexiao@MacBook-Pro ~ % echo half-typed"),
+    "posix",
+  );
+});
+
 test("ignores ANSI-coloured PowerShell prompts when detecting the shell", () => {
   assert.equal(
     resolveEffectiveShellKind(undefined, "[32mPS C:\\Users\\alice>[0m"),
@@ -357,6 +403,19 @@ test("loginShellHint selects fish/posix/powershell/cmd without pinning confirmed
     resolveEffectiveShellKind(undefined, "alice@wsl:/mnt/c$", { loginShellHint: "cmd" }),
     "posix",
   );
+  // Nested Kali two-line prompt: the last line alone is a bare `└─$`.
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "┌──(kali㉿kali)-[~]\n\n└─$ ", { loginShellHint: "cmd" }),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "┌──(root㉿kali)-[/tmp]\n\n└─#  1 ⨯", { loginShellHint: "powershell" }),
+    "posix",
+  );
+  assert.equal(
+    resolveEffectiveShellKind(undefined, "random output\n└─$ ", { loginShellHint: "cmd" }),
+    "cmd",
+  );
   // Confirmed shellKind is never overridden by a login hint.
   assert.equal(
     resolveEffectiveShellKind("posix", "user@host:~$", { loginShellHint: "fish" }),
@@ -365,8 +424,8 @@ test("loginShellHint selects fish/posix/powershell/cmd without pinning confirmed
 });
 
 test("pending-input clear prefix covers interactive shells and skips raw devices", () => {
-  assert.equal(buildPendingInputClearPrefix("posix"), "\x15\x0b");
-  assert.equal(buildPendingInputClearPrefix("fish"), "\x15\x0b");
+  assert.equal(buildPendingInputClearPrefix("posix"), "\x0b\x15");
+  assert.equal(buildPendingInputClearPrefix("fish"), "\x0b\x15");
   assert.equal(buildPendingInputClearPrefix("powershell"), "\x1bggd2147483647d\x1br\x1b\x1bi\x08");
   assert.equal(buildPendingInputClearPrefix("cmd"), "\x1b");
   assert.equal(buildPendingInputClearPrefix("raw"), "");
@@ -849,7 +908,7 @@ test("startPtyJob keeps the clear prefix for non-PowerShell sessions", async () 
     expectedPrompt: "$ ",
   });
   assert.equal(writes.length, 1);
-  assert.ok(writes[0].startsWith("\x15\x0b"));
+  assert.ok(writes[0].startsWith("\x0b\x15"));
   assert.match(writes[0], /__NCMCP_/);
   job.cancel();
   pty.emit("data", Buffer.from("$ "));
@@ -872,6 +931,13 @@ test("execViaRawPty does not prepend a line-clear before device commands", async
   abort.abort();
   const result = await resultPromise;
   assert.equal(result.ok, false);
+});
+
+test("powershell wrapper submits with CR only", () => {
+  const wrapped = buildWrappedCommand("Get-Location", "powershell", "__NCMCP_TEST__");
+  assert.ok(wrapped.endsWith("\r"));
+  assert.ok(!wrapped.endsWith("\r\n"));
+  assert.ok(buildWrappedCommand("echo test", "cmd", "__NCMCP_TEST__").endsWith("\r\n"));
 });
 
 test("cmd wrapper uses interactive cmd variable expansion", () => {
@@ -902,16 +968,15 @@ test("posix wrapper isolates set -e failures from the active shell", () => {
   assert.doesNotMatch(result.stdout, /SHOULD_NOT_PRINT/);
 });
 
-test("posix wrapper types multi-line commands as one physical line (no PS2 leak) and preserves semantics", () => {
+test("posix wrapper marks every continuation and preserves multi-line command semantics", () => {
   const marker = "__NCMCP_TEST__";
   const wrapped = buildWrappedCommand(
     "echo first\necho \"it's quoted\"\n\necho last",
     "posix",
     marker,
   );
-  // A single physical line: the interactive shell must never show PS2
-  // ("> ") continuation echoes, which would leak past the preload filter.
-  assert.equal(wrapped.indexOf("\n"), wrapped.length - 1);
+  // Every continuation carries the marker so its PS2 echo stays hidden.
+  assert.ok(wrapped.trimEnd().split("\n").every(line => line.includes(marker)));
 
   const result = spawnSync("sh", ["-c", wrapped], { encoding: "utf8" });
   assert.equal(result.error, undefined);
@@ -919,6 +984,17 @@ test("posix wrapper types multi-line commands as one physical line (no PS2 leak)
   assert.match(result.stdout, /it's quoted\n/);
   assert.match(result.stdout, /last\n/);
   assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+});
+
+test("long POSIX assignments preserve quotes, Unicode, and heredoc newlines on bounded input lines", () => {
+  const marker = "__NCMCP_LONG_LITERAL_TEST__";
+  const literal = "quote' \\ $HOME `false` " + "\u4e2d\u6587\ud83d\ude42".repeat(600);
+  const command = `cat <<'SMOKE_END'\n${literal}\n\nsecond line\nSMOKE_END\nprintf tail`;
+  const wrapped = buildWrappedCommand(command, "posix", marker, true);
+  assert.ok(wrapped.split('\n').every(line => Buffer.byteLength(line, 'utf8') <= 480));
+  const result = spawnSync('sh', ['-c', wrapped], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, `\n${marker}_I\n\n${marker}_S\n${literal}\n\nsecond line\ntail${marker}_E:0\n`);
 });
 
 test("posix wrapper isolates explicit exit from the active shell and reports its code", () => {
@@ -955,6 +1031,79 @@ test("posix wrapper keeps cd contained in the subshell (documented trade-off)", 
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+// A cancelled paced delivery may execute only the first physical line.
+// Neither partial delivery nor a complete command may change user shell hooks.
+for (const [partial, hasPS0] of [[true, true], [false, true], [true, false], [false, false]]) {
+  test(`posix ${partial ? "partial" : "complete"} wrapper preserves ${hasPS0 ? "set" : "unset"} PS0 and existing shell state`, () => {
+    const marker = "__NCMCP_TEST__";
+    const wrapped = buildWrappedCommand("echo HOOK_STATE_TEST", "posix", marker);
+    const script = partial ? wrapped.slice(0, wrapped.indexOf("\n") + 1) : wrapped;
+    const result = spawnSync("bash", ["--norc", "-c",
+      (hasPS0 ? 'PS0="[hook] "; ' : 'unset PS0; ') + '__NCMCP_PS0=user_value\n' + script
+        + 'printf "HOOK_STATE=<%s> SCRATCH=<%s>\\n" "$PS0" "$__NCMCP_PS0"',
+    ], { encoding: "utf8" });
+
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(result.stdout.includes(`HOOK_STATE=<${hasPS0 ? "[hook] " : ""}> SCRATCH=<user_value>`), result.stdout);
+    if (!partial) assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+  });
+}
+
+// Issue #3265: with plain HISTCONTROL the wrapper line is recorded in bash
+// history; arrow-up recall then redraws the marker text, the preload __NCMCP_
+// filter suppresses the redraw fragments containing it, and readline's row
+// accounting desyncs from the rendered screen — leaving AI command residue
+// when the user navigates history. The wrapper must delete its own entry.
+test("posix wrapper removes its own entry from bash history", () => {
+  const marker = "__NCMCP_TEST__";
+  const wrapped = buildWrappedCommand("echo HISTORY_PROBE", "posix", marker);
+  const result = spawnSync(
+    "bash",
+    ["--norc", "-c", 'set -o history; HISTCONTROL=; HISTFILE=/dev/null; history -s "echo user_old"; ' + wrapped + "history"],
+    { encoding: "utf8" },
+  );
+
+  assert.equal(result.error, undefined);
+  assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+  assert.match(result.stdout, /HISTORY_PROBE/);
+  // The user's own entry survives...
+  assert.match(result.stdout, /echo user_old/);
+  // ...and the wrapper entry is gone (deletion happens in the same line).
+  const historyListing = result.stdout.split("\n").filter((line) => /^\s*\d+\s/.test(line));
+  assert.ok(historyListing.length > 0, "expected a history listing");
+  assert.ok(
+    historyListing.every((line) => !line.includes(marker)),
+    `wrapper entry still in history: ${historyListing.join(" | ")}`,
+  );
+  // The cleanup is silent: no stderr leakage into the terminal.
+  assert.equal(result.stderr, "");
+});
+
+test("posix wrapper history cleanup never deletes the user's previous entry", () => {
+  // HISTCONTROL=ignorespace suppresses the leading-space wrapper entry, so
+  // $HISTCMD points at the user's previous command. The marker match must
+  // fail and leave that entry alone.
+  const marker = "__NCMCP_TEST__";
+  const wrapped = buildWrappedCommand("echo HISTORY_PROBE", "posix", marker);
+  const result = spawnSync(
+    "bash",
+    ["--norc", "-c", 'set -o history; HISTCONTROL=ignorespace; HISTFILE=/dev/null; history -s "echo user_old"; ' + wrapped + "history"],
+    { encoding: "utf8" },
+  );
+
+  assert.equal(result.error, undefined);
+  assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+  assert.match(result.stdout, /echo user_old/);
+  const historyListing = result.stdout.split("\n").filter((line) => /^\s*\d+\s/.test(line));
+  assert.ok(historyListing.length > 0, "expected a history listing");
+  assert.ok(
+    historyListing.every((line) => !line.includes(marker)),
+    `wrapper entry still in history: ${historyListing.join(" | ")}`,
+  );
+  assert.equal(result.stderr, "");
 });
 
 test("execViaChannel registers a pending-cancel marker before the SSH channel opens", () => {
@@ -1239,4 +1388,217 @@ test("execViaChannel cancellation never exposes an incomplete UTF-8 character", 
   assert.equal(result.stdout, "");
   assert.doesNotMatch(result.stdout, /�/u);
   assert.equal(result.error, "Cancelled");
+});
+
+for (const customization of [":", "HISTCONTROL=ignorespace", "alias history='history 10'", 'history() { builtin history "$@" | cat; }', "history() { :; }", "alias command=':'", "command() { :; }", "readonly __nc_h=USER", "readonly __nc_d=USER"]) {
+  test(`posix wrapper bypasses history customization: ${customization}`, () => {
+    const marker = "__NCMCP_CUSTOM_HISTORY__";
+    const wrapped = buildWrappedCommand("echo HISTORY_PROBE", "posix", marker);
+    const result = spawnSync("bash", ["--noprofile", "--norc", "-i"], {
+      input: `HISTFILE=/dev/null; HISTCONTROL=; PS1=; PS2=
+${customization}
+builtin history -c
+echo user_old
+${wrapped}builtin history
+exit
+`,
+      encoding: "utf8",
+      env: { ...process.env, TERM: "dumb" },
+    });
+    assert.equal(result.status, 0);
+    assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+    const entries = result.stdout.split("\n").filter((line) => /^\s*\d+\s/.test(line));
+    assert.ok(entries.some((line) => line.includes("echo user_old")));
+    assert.ok(entries.every((line) => !line.includes(marker)), entries.join("\n"));
+  });
+}
+
+test("cancelled live probe resets display once without injecting a command", async () => {
+  for (const callbackThrows of [false, true]) {
+    const pty = new EventEmitter();
+    const writes = [];
+    const resets = [];
+    pty.write = (data) => writes.push(data);
+    const job = startPtyJob(pty, "touch should-not-run", {
+      shellKind: "posix",
+      probeLiveShell: true,
+      expectedPrompt: "user@host:~$ ",
+      timeoutMs: 1000,
+      onProbeAborted: (marker) => {
+        resets.push(marker);
+        if (callbackThrows) throw new Error("Renderer closed");
+      },
+    });
+    job.cancel();
+    pty.emit("data", "\r\nuser@host:~$ ");
+    const result = await job.resultPromise;
+    assert.equal(result.error, "Cancelled");
+    assert.deepEqual(resets, [job.marker]);
+    pty.emit("data", `${job.marker}_P:fish\n${job.marker}_Q`);
+    job.cancel();
+    assert.deepEqual(resets, [job.marker]);
+    assert.ok(writes.every((data) => !data.includes("touch should-not-run")));
+    assert.ok(writes.every((data) => !data.includes(`${job.marker}_R`)));
+  }
+});
+
+test("posix wrapper avoids history expansion in interactive zsh", (t) => {
+  const marker = "__NCMCP_ZSH_HISTORY__";
+  const wrapped = buildWrappedCommand("echo HISTORY_PROBE", "posix", marker);
+  const result = spawnSync("zsh", ["-f", "-i"], {
+    input: `${wrapped}exit\n`,
+    encoding: "utf8",
+    env: { ...process.env, TERM: "dumb" },
+  });
+  if (result.error?.code === "ENOENT") {
+    t.skip("zsh is not installed");
+    return;
+  }
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, new RegExp(`${marker}_E:0`));
+  assert.match(result.stdout, /HISTORY_PROBE/);
+  assert.doesNotMatch(result.stderr, /event not found/);
+});
+
+
+test("cancelled POSIX input without a live probe resets display suppression", async () => {
+  const pty = new EventEmitter();
+  const resets = [];
+  pty.write = () => {};
+  const job = startPtyJob(pty, "echo should-not-start", {
+    shellKind: "posix", probeLiveShell: false, timeoutMs: 1000,
+    expectedPrompt: "ready$ ", onProbeAborted: marker => resets.push(marker),
+  });
+  pty.emit("data", `${job.marker}_I\nCUSTOM> `);
+  job.cancel();
+  pty.emit("data", "\nready$ ");
+  assert.equal((await job.resultPromise).error, "Cancelled");
+  assert.deepEqual(resets, [job.marker]);
+});
+
+test("startPtyJob types the wrapper one code point per write for strict bastions (#3146)", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const writes = [];
+  class CapturePty extends EventEmitter {
+    write(data) {
+      writes.push(String(data));
+    }
+  }
+  const pty = new CapturePty();
+  const job = startPtyJob(pty, "echo test", {
+    shellKind: "posix",
+    bastionKeystrokes: true,
+    timeoutMs: 50,
+    expectedPrompt: "$ ",
+  });
+  const wrapped = buildWrappedCommand("echo test", "posix", job.marker);
+  const expected = Array.from(`${buildPendingInputClearPrefix("posix")}${wrapped}`);
+  while (writes.length < expected.length) t.mock.timers.tick(30);
+  assert.deepEqual(writes, expected, "one write per code point");
+  for (const chunk of writes) {
+    assert.equal(Array.from(chunk).length, 1, "each write is a single code point");
+  }
+  job.cancel();
+  pty.emit("data", Buffer.from("$ "));
+  const result = await job.resultPromise;
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "Cancelled");
+});
+
+test("echo suppression prime is delivered before the first typed input (#3384)", async () => {
+  for (const probeLiveShell of [false, true]) {
+    const pty = new EventEmitter();
+    const events = [];
+    pty.write = (data) => {
+      if (data === "\x03") return;
+      events.push(`write:${data}`);
+    };
+    const job = startPtyJob(pty, "echo prime-order", {
+      shellKind: "posix",
+      probeLiveShell,
+      timeoutMs: 1000,
+      onEchoSuppressionPrime: (marker) => events.push(`prime:${marker}`),
+    });
+    assert.equal(events[0], `prime:${job.marker}`, "prime precedes every typed byte");
+    assert.ok((events[1] || "").startsWith("write:"), "first write follows the prime");
+    assert.equal(events.filter((event) => event.startsWith("prime:")).length, 1);
+    if (probeLiveShell) {
+      pty.emit("data", `${job.marker}_P:sh\n${job.marker}_Q`);
+    }
+    pty.emit("data", `${job.marker}_S\ndone\n${job.marker}_E:0\n`);
+    const result = await job.resultPromise;
+    assert.equal(result.ok, true, JSON.stringify(result));
+  }
+});
+
+test("a throwing echo suppression prime callback still types the command (#3384)", () => {
+  const writes = [];
+  const pty = new EventEmitter();
+  pty.write = (data) => writes.push(String(data));
+  const job = startPtyJob(pty, "echo resilient", {
+    shellKind: "posix",
+    timeoutMs: 1000,
+    onEchoSuppressionPrime: () => {
+      throw new Error("Renderer closed");
+    },
+  });
+  assert.ok(writes.some((data) => data.includes("echo resilient")));
+  job.cancel();
+});
+
+test("skipPendingInputClear does not send line-kill keys", async () => {
+  const writes = [];
+  const pty = new EventEmitter();
+  pty.write = (data) => {
+    writes.push(String(data));
+    return true;
+  };
+  const job = startPtyJob(pty, "echo hi", {
+    shellKind: "posix",
+    probeLiveShell: false,
+    skipPendingInputClear: true,
+    timeoutMs: 300,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 30));
+  const input = writes.join("");
+  assert.equal(input.includes("\u0015"), false);
+  assert.equal(input.includes("\u000b"), false);
+  assert.match(input, /echo hi/);
+  job.cancel();
+});
+
+
+test("execViaRawPty reports when it stopped collecting output at its cap", async () => {
+  const port = new EventEmitter();
+  port.write = () => {};
+  const resultPromise = execViaRawPty(port, "show log", { timeoutMs: 2_000, idleMs: 30 });
+  const chunk = "x".repeat(300 * 1024);
+  port.emit("data", chunk);
+  port.emit("data", chunk); // reaches the 512 KB cap
+  port.emit("data", "dropped-after-cap");
+  const capped = await resultPromise;
+  assert.equal(capped.outputTruncated, true);
+  assert.ok(!capped.stdout.includes("dropped-after-cap"));
+
+  const small = new EventEmitter();
+  small.write = () => {};
+  const pending = execViaRawPty(small, "show version", { timeoutMs: 2_000, idleMs: 30 });
+  small.emit("data", "short output");
+  const result = await pending;
+  assert.equal("outputTruncated" in result, false, "uncapped results are unchanged");
+});
+
+test("execViaChannel marks the result truncated when output exceeds its byte limit", async () => {
+  const stream = new EventEmitter();
+  stream.stderr = new EventEmitter();
+  stream.close = () => {};
+  const fakeClient = { exec(_command, callback) { callback(null, stream); } };
+  const pending = execViaChannel(fakeClient, "cat huge", { timeoutMs: 2_000, maxOutputBytes: 64 });
+  await new Promise((resolve) => setImmediate(resolve));
+  stream.emit("data", Buffer.from("a".repeat(200)));
+  const result = await pending;
+  assert.equal(result.ok, false);
+  assert.match(result.error, /exceeded the 64 byte limit/);
+  assert.equal(result.outputTruncated, true);
 });

@@ -20,7 +20,7 @@ function TerminalBackgroundLayerInner({
 }: {
   settings: TerminalBackgroundImageSettings;
   imageUrl: string;
-  top: number;
+  top: number | string;
   left: number;
   right: number;
   bottom: number;

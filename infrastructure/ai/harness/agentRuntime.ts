@@ -12,8 +12,11 @@ import type {
   TurnSteerResult,
 } from './turnDrivers/types';
 import { globalTwoPassCompactionCache } from './twoPassCompaction';
-import { redactSecretsForModel, redactSecretsInValueForModel } from './modelSecretRedaction';
+import { redactSecretsForModel, redactSecretsInValueForModel, setReversibleModelPrivacy } from './modelSecretRedaction';
 import { globalTerminalMonitorGuard } from './terminalMonitorGuard';
+import { netcattyBridge } from '../../services/netcattyBridge';
+import type { AISessionScope } from '../types';
+import { SHELL_READINESS_UNKNOWN_CODE } from '../aiChatStreamingSupport';
 
 let turnCounter = 0;
 
@@ -25,6 +28,11 @@ function nextTurnId(): string {
 function isFailedToolResult(result: string): boolean {
   try {
     const parsed = JSON.parse(result) as Record<string, unknown>;
+    // #4198 (round 2): an unrecognized prompt on a live shell is an actionable,
+    // non-terminal state. Honour the preserved `code` so it is never stored as
+    // an open-session blocker, even if an `error` field is present. All other
+    // error codes keep the exact existing classification.
+    if (parsed?.code === SHELL_READINESS_UNKNOWN_CODE) return false;
     return parsed?.ok === false || typeof parsed?.error === 'string';
   } catch {
     return false;
@@ -35,6 +43,7 @@ interface ActiveTurn {
   turnId: string;
   backend: AgentBackend;
   driver: TurnDriver;
+  scope?: AISessionScope;
 }
 
 export interface AgentRuntimeOptions {
@@ -69,12 +78,25 @@ export class AgentRuntime {
     return this.sessionStateStore;
   }
 
-  clearChatSession(chatSessionId: string): void {
-    this.toolOutputStore.prune(chatSessionId);
+  getActiveScope(chatSessionId: string): AISessionScope | undefined {
+    const scope = this.activeTurns.get(chatSessionId)?.scope;
+    return scope ? { ...scope } : undefined;
+  }
+
+  clearChatTranscriptContext(chatSessionId: string): void {
     this.sessionStateStore.clear(chatSessionId);
     this.traceStore.clear(chatSessionId);
     globalTwoPassCompactionCache.clear(chatSessionId);
     globalTerminalMonitorGuard.clearPrefix(`${chatSessionId}:`);
+  }
+
+  clearChatSession(chatSessionId: string): void {
+    setReversibleModelPrivacy(chatSessionId, false);
+    void netcattyBridge.get()?.aiPrivacyClearSession?.(chatSessionId).catch(() => {});
+    // Pruning retires the ID permanently. A transcript replacement keeps
+    // this chat alive and must retain access to its archived output handles.
+    this.toolOutputStore.prune(chatSessionId);
+    this.clearChatTranscriptContext(chatSessionId);
   }
 
   clearTerminalSession(terminalSessionId: string): void {
@@ -132,6 +154,12 @@ export class AgentRuntime {
       turnId,
       backend: input.backend,
       driver,
+      // History may be resumed in a different panel without changing its
+      // saved binding. Keep the invoking scope stable for this entire turn.
+      scope: input.context.scopeType ? {
+        type: input.context.scopeType,
+        targetId: input.context.scopeTargetId,
+      } : undefined,
     });
 
     const toolCallMeta = new Map<string, { toolName: string; args: Record<string, unknown> }>();
@@ -154,14 +182,14 @@ export class AgentRuntime {
       if (event.type === 'tool_result') {
         event = {
           ...event,
-          result: redactSecretsForModel(event.result),
+          result: redactSecretsForModel(event.result, input.backend === 'catty' ? chatSessionId : undefined),
         };
       }
 
       if (event.type === 'tool_call') {
         event = {
           ...event,
-          args: redactSecretsInValueForModel(event.args),
+          args: redactSecretsInValueForModel(event.args, input.backend === 'catty' ? chatSessionId : undefined),
         };
         toolCallMeta.set(event.toolCallId, {
           toolName: event.toolName,
@@ -173,6 +201,9 @@ export class AgentRuntime {
         const meta = toolCallMeta.get(event.toolCallId);
         const toolName = event.toolName ?? meta?.toolName;
         if (toolName) {
+          // SDKs such as Claude omit names on results. Publish the same
+          // per-turn correlation used below to downstream event consumers.
+          event = { ...event, toolName };
           sessionStateStore.updateFromToolResult(
             chatSessionId,
             toolName,

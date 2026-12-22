@@ -1,5 +1,6 @@
 import type { GroupConfig, Host, HostProtocol, Identity, ManagedSource, ProxyProfile } from './models';
 import { sanitizeHost } from './host';
+import type { HostOsSelection } from './models/connection';
 import {
   orgCenterHostMoveBlockReason,
   type OrgCenterConnection,
@@ -10,8 +11,12 @@ import {
   findVaultGroupConfigJumpReference,
 } from './vaultJumpGraph';
 
+import { sanitizeRdpConfig, sanitizeVncConfig } from './remoteDesktop';
+
 const DEFAULT_SSH_PORT = 22;
 const DEFAULT_TELNET_PORT = 23;
+const DEFAULT_RDP_PORT = 3389;
+const DEFAULT_VNC_PORT = 5900;
 const UNSAFE_SSH_CONFIG_VALUE = /[\r\n\0]/;
 const HOSTNAME_WHITESPACE = /\s/;
 const UNSAFE_SSH_JUMP_HOSTNAME = /[\s,@#]/;
@@ -46,6 +51,8 @@ export interface VaultHostDraft {
   notes?: unknown;
   protocol?: unknown;
   os?: unknown;
+  rdpConfig?: unknown;
+  vncConfig?: unknown;
 }
 
 export interface VaultHostUpdatePatch extends VaultHostDraft {
@@ -97,12 +104,15 @@ const normalizeProtocol = (raw: unknown): VaultHostDraftProtocol | undefined => 
   if (value === 'ssh' || value === 'ssh2') return 'ssh';
   if (value === 'telnet') return 'telnet';
   if (value === 'local') return 'local';
+  if (value === 'rdp') return 'rdp';
+  if (value === 'vnc') return 'vnc';
   return undefined;
 };
 
-const normalizeOs = (raw: unknown): Host['os'] | undefined => {
+const normalizeOs = (raw: unknown): HostOsSelection | undefined => {
   if (typeof raw !== 'string') return undefined;
   const value = raw.trim().toLowerCase();
+  if (value === 'auto' || value === 'freebsd' || value === 'unknown') return value;
   if (value === 'linux') return 'linux';
   if (value === 'windows' || value === 'win') return 'windows';
   if (value === 'macos' || value === 'mac' || value === 'osx' || value === 'darwin') return 'macos';
@@ -120,8 +130,12 @@ const parsePort = (raw: unknown): number | undefined => {
   return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined;
 };
 
-const defaultPortForProtocol = (protocol: HostProtocol | undefined): number =>
-  protocol === 'telnet' ? DEFAULT_TELNET_PORT : DEFAULT_SSH_PORT;
+const defaultPortForProtocol = (protocol: HostProtocol | undefined): number => {
+  if (protocol === 'telnet') return DEFAULT_TELNET_PORT;
+  if (protocol === 'rdp') return DEFAULT_RDP_PORT;
+  if (protocol === 'vnc') return DEFAULT_VNC_PORT;
+  return DEFAULT_SSH_PORT;
+};
 
 const supportsSshJump = (host: Host): boolean =>
   host.protocol === undefined || host.protocol === 'ssh';
@@ -190,19 +204,36 @@ const parseKeyPath = (draft: VaultHostDraft): string | undefined => {
 export const buildVaultHostEndpointKey = (
   host: Pick<Host, 'hostname' | 'port' | 'username' | 'protocol'>,
 ): string =>
-  `${(host.protocol ?? 'ssh').toLowerCase()}|${host.hostname.toLowerCase()}|${host.port}|${(host.username ?? '').toLowerCase()}`;
+  // Local-shell hosts created by the vault editor omit `port`, but CSV
+  // export/import round-trips store the effective default (22). Normalize so
+  // a local entry keeps a stable dedupe identity in both forms.
+  `${(host.protocol ?? 'ssh').toLowerCase()}|${host.hostname.toLowerCase()}|${host.protocol === 'local' ? (host.port ?? DEFAULT_SSH_PORT) : host.port}|${(host.username ?? '').toLowerCase()}`;
 
 /**
  * Session identity for vault import/create dedupe.
  * Same endpoint in a different group is a distinct connection (e.g. direct vs proxy copy).
+ * Local-shell entries all share an endpoint key (local|localhost|22|<group>), so
+ * their shell identity (shell, args, name, start dir, OS) is part of the key:
+ * CMD and PowerShell entries in the same group must not collapse or skip each
+ * other during any import dedupe stage.
  */
 export const buildVaultHostMergeKey = (
-  host: Pick<Host, 'hostname' | 'port' | 'username' | 'protocol' | 'group'>,
+  host: Pick<Host, 'hostname' | 'port' | 'username' | 'protocol' | 'group'>
+    & Partial<Pick<Host, 'os' | 'localShell' | 'localShellArgs' | 'localShellName' | 'localStartDir'>>,
 ): string => {
   // Keep normalized group spelling (do not case-fold). Vault group paths are
   // compared exactly elsewhere, so Prod vs prod are distinct sessions.
   const group = normalizeGroupPath(host.group) ?? '';
-  return `${buildVaultHostEndpointKey(host)}|${group}`;
+  const endpointGroupKey = `${buildVaultHostEndpointKey(host)}|${group}`;
+  if (host.protocol !== 'local') return endpointGroupKey;
+  const shellIdentity = [
+    host.os ?? '',
+    host.localShell ?? '',
+    host.localShellName ?? '',
+    host.localShellArgs ? JSON.stringify(host.localShellArgs) : '',
+    host.localStartDir ?? '',
+  ].join('|');
+  return `${endpointGroupKey}|${shellIdentity}`;
 };
 
 export function buildVaultHostFromDraft(
@@ -228,7 +259,7 @@ export function buildVaultHostFromDraft(
     && draft.protocol !== null
     && !(typeof draft.protocol === 'string' && !draft.protocol.trim());
   if (hasProtocolInput && parsedProtocol === undefined) {
-    return { ok: false, error: 'protocol must be ssh, telnet, or local.' };
+    return { ok: false, error: 'protocol must be ssh, telnet, local, rdp, or vnc.' };
   }
   const protocol = parsedProtocol ?? 'ssh';
   const parsedOs = normalizeOs(draft.os);
@@ -236,9 +267,11 @@ export function buildVaultHostFromDraft(
     && draft.os !== null
     && !(typeof draft.os === 'string' && !draft.os.trim());
   if (hasOsInput && parsedOs === undefined) {
-    return { ok: false, error: 'os must be linux, windows, or macos.' };
+    return { ok: false, error: 'os must be auto, linux, windows, macos, freebsd, or unknown.' };
   }
-  const os = parsedOs ?? 'linux';
+  const os = parsedOs === 'windows' || parsedOs === 'macos'
+    ? parsedOs
+    : (!parsedOs && protocol === 'rdp' ? 'windows' : 'linux');
   const parsedPort = parsePort(draft.port);
   const hasPortInput = draft.port !== undefined
     && draft.port !== null
@@ -300,7 +333,10 @@ export function buildVaultHostFromDraft(
     return { ok: false, error: 'notes must be a string.' };
   }
   const notes = typeof draft.notes === 'string' && draft.notes.trim() ? draft.notes.trim() : undefined;
+  const rdpConfig = sanitizeRdpConfig(draft.rdpConfig);
+  const vncConfig = sanitizeVncConfig(draft.vncConfig);
   const now = Date.now();
+  const isRemoteDesktop = protocol === 'rdp' || protocol === 'vnc';
 
   return {
     ok: true,
@@ -315,7 +351,9 @@ export function buildVaultHostFromDraft(
       group: normalizeGroupPath(draft.group),
       tags: tags.tags,
       os,
+      osOverride: parsedOs ?? (protocol === 'rdp' ? 'windows' : 'auto'),
       protocol,
+      sshInputCompatibility: false,
       createdAt: now,
       ...(keyPath
         ? {
@@ -324,7 +362,14 @@ export function buildVaultHostFromDraft(
           authPolicyVersion: 1 as const,
           useSshAgent: false,
         }
-        : {}),
+        : isRemoteDesktop && password
+          ? {
+            authMethod: 'password' as const,
+            authPolicyVersion: 1 as const,
+          }
+          : {}),
+      ...(rdpConfig ? { rdpConfig } : {}),
+      ...(vncConfig ? { vncConfig } : {}),
       ...(notes ? { notes } : {}),
     },
   };
@@ -370,9 +415,11 @@ export function applyVaultHostUpdate(
   const etEnabled = firstProvided(source, ['etEnabled']);
   const etPort = firstProvided(source, ['etPort']);
   const serialConfig = firstProvided(source, ['serialConfig']);
+  const rdpConfig = firstProvided(source, ['rdpConfig']);
+  const vncConfig = firstProvided(source, ['vncConfig']);
   const provided = [label, hostname, port, username, password, savePassword, keyPath, group, tags, notes, protocol, os,
     identityId, jumpHostIds, proxyProfileId, startupCommand, startupCommandRunMode, startupCommandRules, environmentVariables,
-    moshEnabled, moshServerPath, etEnabled, etPort, serialConfig]
+    moshEnabled, moshServerPath, etEnabled, etPort, serialConfig, rdpConfig, vncConfig]
     .some((entry) => entry.provided);
   if (!provided) return { ok: false, error: 'At least one host field is required.' };
 
@@ -431,7 +478,7 @@ export function applyVaultHostUpdate(
     const rawProtocol = typeof protocol.value === 'string' ? protocol.value.trim().toLowerCase() : '';
     const nextProtocol = rawProtocol === 'serial' ? 'serial' : normalizeProtocol(protocol.value);
     if (!nextProtocol) {
-      return { ok: false, error: 'protocol must be ssh, telnet, local, or serial.' };
+      return { ok: false, error: 'protocol must be ssh, telnet, local, serial, rdp, or vnc.' };
     }
     if (current.protocol === 'serial' && nextProtocol !== 'serial' && !hostname.provided) {
       return { ok: false, error: 'hostname is required when changing a serial host to a network protocol.' };
@@ -457,9 +504,10 @@ export function applyVaultHostUpdate(
   if (os.provided) {
     const nextOs = normalizeOs(os.value);
     if (!nextOs) {
-      return { ok: false, error: 'os must be linux, windows, or macos.' };
+      return { ok: false, error: 'os must be auto, linux, windows, macos, freebsd, or unknown.' };
     }
-    updated.os = nextOs;
+    updated.osOverride = nextOs;
+    updated.os = nextOs === 'windows' || nextOs === 'macos' ? nextOs : 'linux';
   }
 
   if (identityId.provided) {
@@ -511,8 +559,12 @@ export function applyVaultHostUpdate(
     if (nextProxyProfileId && !options.proxyProfiles?.some((profile) => profile.id === nextProxyProfileId)) {
       return { ok: false, error: `Proxy profile "${nextProxyProfileId}" was not found.` };
     }
-    updated.proxyProfileId = nextProxyProfileId;
+    // Mirror the Host Details proxy panel: a selected profile replaces any
+    // one-off proxy and the explicit direct choice; an empty value removes
+    // every host proxy setting so the group and global default apply again.
+    updated.proxyProfileId = nextProxyProfileId || undefined;
     updated.proxyConfig = undefined;
+    updated.directProxy = undefined;
   }
   if (startupCommand.provided) {
     if (typeof startupCommand.value !== 'string') return { ok: false, error: 'startupCommand must be a string.' };
@@ -607,6 +659,12 @@ export function applyVaultHostUpdate(
     if (backspaceBehavior !== undefined && !['default', 'ctrl-h'].includes(backspaceBehavior)) {
       return { ok: false, error: 'serialConfig.backspaceBehavior must be default or ctrl-h.' };
     }
+    const byteOrientedBackspace = config.byteOrientedBackspace === undefined
+      ? updated.serialConfig?.byteOrientedBackspace
+      : parseBoolean(config.byteOrientedBackspace);
+    if (config.byteOrientedBackspace !== undefined && byteOrientedBackspace === undefined) {
+      return { ok: false, error: 'serialConfig.byteOrientedBackspace must be true or false.' };
+    }
     updated.serialConfig = {
       path,
       baudRate,
@@ -617,7 +675,14 @@ export function applyVaultHostUpdate(
       ...(localEcho !== undefined ? { localEcho } : {}),
       ...(lineMode !== undefined ? { lineMode } : {}),
       ...(backspaceBehavior !== undefined ? { backspaceBehavior: backspaceBehavior as 'default' | 'ctrl-h' } : {}),
+      ...(byteOrientedBackspace !== undefined ? { byteOrientedBackspace } : {}),
     };
+  }
+  if (rdpConfig.provided) {
+    updated.rdpConfig = sanitizeRdpConfig(rdpConfig.value);
+  }
+  if (vncConfig.provided) {
+    updated.vncConfig = sanitizeVncConfig(vncConfig.value);
   }
   if (updated.protocol === 'serial' && updated.serialConfig) {
     if (serialConfig.provided && hostname.provided && updated.hostname !== updated.serialConfig.path) {

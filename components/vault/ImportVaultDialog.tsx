@@ -11,6 +11,7 @@ import {
   LoaderCircle,
   Plug,
 } from "lucide-react";
+import { RdpFileBadgeIcon } from "../icons/RemoteDesktopIcons";
 import { useI18n } from "../../application/i18n/I18nProvider";
 import type { VaultImportFileEncoding } from "../../application/state/vaultImportFile";
 import type { VaultImportOptions } from "../../application/state/vaultImportOptions";
@@ -41,7 +42,7 @@ import {
 type ImportOption = {
   format: VaultImportFormat;
   label: string;
-  iconSrc: string;
+  iconSrc?: string;
   accept: string;
 };
 
@@ -71,6 +72,11 @@ const OPTIONS: ImportOption[] = [
     accept: ".json,application/json",
   },
   {
+    format: "rdp",
+    label: "RDP (.rdp)",
+    accept: ".rdp",
+  },
+  {
     format: "securecrt",
     label: "SecureCRT",
     iconSrc: "/import/securecrt.png",
@@ -81,6 +87,12 @@ const OPTIONS: ImportOption[] = [
     label: "Xshell",
     iconSrc: "/import/xshell.svg",
     accept: ".xsh",
+  },
+  {
+    format: "finalshell",
+    label: "FinalShell",
+    iconSrc: "/import/file.png",
+    accept: ".json",
   },
   {
     format: "ssh_config",
@@ -113,7 +125,7 @@ export type ImportVaultDialogProps = {
 };
 
 type Translate = (key: string, values?: Record<string, unknown>) => string;
-type SessionFolderImportFormat = Extract<VaultImportFormat, "securecrt" | "xshell">;
+type SessionFolderImportFormat = Extract<VaultImportFormat, "securecrt" | "xshell" | "finalshell">;
 type ImportDialogStep =
   | "format"
   | "destination"
@@ -480,11 +492,11 @@ export const ImportVaultDialog: React.FC<ImportVaultDialogProps> = ({
       format: VaultImportFormat,
       accept: string,
       options?: ImportOptions,
-      sessionSource: "folder" | "file" = "folder",
+      source: "folder" | "file" = "folder",
     ) => {
       const input = fileInputRef.current;
       if (!input || !destination) return;
-      const pickerMode = getVaultImportPickerMode(format, sessionSource);
+      const pickerMode = getVaultImportPickerMode(format, source);
       pendingFormatRef.current = format;
       pendingOptionsRef.current = { ...options, destination };
       input.accept = accept;
@@ -508,7 +520,7 @@ export const ImportVaultDialog: React.FC<ImportVaultDialogProps> = ({
         setStep("ssh-mode");
       } else if (opt.format === "mobaxterm") {
         setStep("moba-encoding");
-      } else if (vaultImportKeepsDistinctSessionFiles(opt.format)) {
+      } else if (vaultImportKeepsDistinctSessionFiles(opt.format) || opt.format === "finalshell") {
         setSessionSourceFormat(opt.format as SessionFolderImportFormat);
         setStep("session-source");
       } else {
@@ -542,7 +554,11 @@ export const ImportVaultDialog: React.FC<ImportVaultDialogProps> = ({
       setStep("format");
       pickFile(
         sessionSourceFormat,
-        sessionSourceFormat === "xshell" ? ".xsh" : ".ini",
+        sessionSourceFormat === "xshell"
+          ? ".xsh"
+          : sessionSourceFormat === "finalshell"
+            ? ".json"
+            : ".ini",
         undefined,
         source,
       );
@@ -605,7 +621,13 @@ export const ImportVaultDialog: React.FC<ImportVaultDialogProps> = ({
               ) : step === "session-source" ? (
                 <div className="mx-auto flex h-14 w-14 items-center justify-center">
                   <img
-                    src={sessionSourceFormat === "xshell" ? "/import/xshell.svg" : "/import/securecrt.png"}
+                    src={
+                      sessionSourceFormat === "xshell"
+                        ? "/import/xshell.svg"
+                        : sessionSourceFormat === "securecrt"
+                          ? "/import/securecrt.png"
+                          : "/import/file.png"
+                    }
                     alt=""
                     className="h-10 w-10 object-contain"
                   />
@@ -904,6 +926,7 @@ export const ImportVaultDialog: React.FC<ImportVaultDialogProps> = ({
                   <div
                     className="grid grid-cols-2 gap-3"
                     data-import-session-source-prompt="true"
+                    data-import-source-prompt={sessionSourceFormat}
                     data-import-securecrt-prompt={sessionSourceFormat === "securecrt" ? "true" : undefined}
                   >
                     <button
@@ -1026,21 +1049,31 @@ export const ImportVaultDialog: React.FC<ImportVaultDialogProps> = ({
                         onClick={() => handleFormatClick(opt)}
                       >
                         <div className="h-16 flex items-center justify-center">
-                          <img
-                            src={opt.iconSrc}
-                            alt=""
-                            className={cn(
-                              "max-h-12 w-14 object-contain",
-                              opt.format === "mobaxterm" && "w-16",
-                            )}
-                          />
+                          {opt.format === "rdp" ? (
+                            <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-blue-500/8 ring-1 ring-blue-500/15 transition-transform duration-150 group-hover:scale-105">
+                              <RdpFileBadgeIcon size={44} />
+                            </div>
+                          ) : (
+                            <img
+                              src={opt.iconSrc}
+                              alt=""
+                              className={cn(
+                                "max-h-12 w-14 object-contain",
+                                opt.format === "mobaxterm" && "w-16",
+                              )}
+                            />
+                          )}
                         </div>
                         <div className="text-sm font-medium text-foreground">
-                          {opt.label}
+                          {opt.format === "rdp" ? t("vault.import.rdp.label") : opt.label}
                         </div>
                       </button>
                     ))}
                   </div>
+
+                  <p className="text-center text-xs text-muted-foreground">
+                    {t("vault.import.remoteDesktopTip")}
+                  </p>
 
                   {pluginImporter.pluginProviders.length > 0 && (
                     <>

@@ -18,13 +18,22 @@ import {
   shouldResetInitialFollowTerminalCwdSync,
   shouldStartFollowTerminalCwdSync,
   type SftpFollowTerminalCwdBlock,
+  resolveTerminalCwdForSftp,
+  isSftpFollowTargetPath,
+  fallbackFollowPathForUntrackedSession,
 } from "../../../domain/sftpFollowTerminalCwd";
 import type { Host } from "../../../types";
+import {
+  getWslDistributionName,
+  resolveWslLinuxCwdForLocalWindowsSftp,
+  type WslLocalShell,
+} from "../../../domain/sftpWslLocalPath";
 import type { SftpNavigateOptions, SftpNavigateResult } from "./useSftpPaneActions";
 
 type FollowConnection = {
   id: string;
   currentPath?: string | null;
+  homeDir?: string | null;
   status: string;
   isLocal?: boolean;
 };
@@ -47,14 +56,39 @@ type GetTerminalCwd = (options?: {
   requireActiveShellCwd?: boolean;
 }) => Promise<string | null>;
 
+const isFollowConnectionReady = (
+  connection: FollowConnection | null | undefined,
+  wslLocalHost?: WslLocalShell | null,
+): boolean => Boolean(connection && (!connection.isLocal || wslLocalHost) && connection.status === "connected");
+
+const resolveFollowTargetPath = (
+  cwd: string,
+  connection: FollowConnection,
+  wslLocalHost?: WslLocalShell | null,
+): string => {
+  if (!connection.isLocal || !wslLocalHost) {
+    return resolveTerminalCwdForSftp(cwd, connection.homeDir, connection.currentPath);
+  }
+  const distroName = getWslDistributionName(wslLocalHost);
+  const root = resolveWslLinuxCwdForLocalWindowsSftp("/", distroName);
+  // Recover the Linux path hint for the existing prompt-tilde expansion.
+  const linuxPath = root && connection.currentPath?.startsWith(`${root}\\`)
+    ? connection.currentPath.slice(root.length).replace(/\\/g, "/")
+    : null;
+  const expanded = resolveTerminalCwdForSftp(cwd, null, linuxPath);
+  return resolveWslLinuxCwdForLocalWindowsSftp(expanded, distroName) ?? "";
+};
+
 type InitialFollowConnection = {
   id: string;
   currentPath?: string | null;
+  homeDir?: string | null;
   status: string;
   isLocal?: boolean;
 };
 
 type InitialFollowSyncOptions = {
+  wslLocalHost?: WslLocalShell | null;
   expectedConnectionId: string;
   staleTerminalCwd?: string | null;
   getFreshTerminalCwd: () => Promise<string | null | undefined>;
@@ -70,6 +104,7 @@ type InitialFollowSyncOptions = {
 
 /** Run one guarded first-open sync. False means the caller may retry. */
 const runInitialFollowTerminalCwdSync = async ({
+  wslLocalHost,
   expectedConnectionId,
   staleTerminalCwd,
   getFreshTerminalCwd,
@@ -83,24 +118,34 @@ const runInitialFollowTerminalCwdSync = async ({
   if (!cwd || !isEligible()) return false;
 
   const live = getConnection();
-  if (!live || live.id !== expectedConnectionId || live.status !== "connected" || live.isLocal) {
+  if (!live || live.id !== expectedConnectionId || !isFollowConnectionReady(live, wslLocalHost)) {
     return false;
   }
 
-  setHandled({
-    connectionId: expectedConnectionId,
-    terminalCwd: staleTerminalCwd && staleTerminalCwd !== cwd ? staleTerminalCwd : cwd,
-  });
-  if (live.currentPath === cwd) return true;
+  const targetPath = resolveFollowTargetPath(cwd, live, wslLocalHost);
+  if (!isSftpFollowTargetPath(targetPath)) {
+    // Prompt-only shortcuts such as `~` are not a real SFTP path yet. Stay on
+    // the connection's landing directory instead of listing `/~`.
+    setHandled({ connectionId: expectedConnectionId, terminalCwd: cwd });
+    return true;
+  }
 
-  const navigateResult = await navigate(cwd, isEligible);
+  const handledCwd = staleTerminalCwd && live.isLocal && wslLocalHost
+    ? resolveFollowTargetPath(staleTerminalCwd, live, wslLocalHost) : staleTerminalCwd;
+  setHandled({ connectionId: expectedConnectionId, terminalCwd: handledCwd || targetPath });
+  if (live.currentPath === targetPath) return true;
+
+  const navigateResult = await navigate(targetPath, isEligible);
   if (!isEligible()) return false;
   const current = getConnection();
   if (!current || current.id !== expectedConnectionId || current.status !== "connected") {
     return false;
   }
   if (navigateResult === "failed") {
-    setBlocked({ connectionId: expectedConnectionId, terminalCwd: cwd });
+    setBlocked({
+      connectionId: expectedConnectionId,
+      terminalCwd: live.isLocal && wslLocalHost ? targetPath : cwd,
+    });
     return true;
   }
   if (navigateResult === "reached") {
@@ -111,6 +156,8 @@ const runInitialFollowTerminalCwdSync = async ({
 };
 
 type UseSftpFollowTerminalCwdOptions = {
+  /** Set only for a Windows local pane linked to a WSL terminal. */
+  wslLocalHost?: WslLocalShell | null;
   activeSessionId?: string | null;
   /** Focused terminal including Mosh/ET, used when SSH reuse id is absent. */
   focusedSessionId?: string | null;
@@ -143,6 +190,7 @@ const INITIAL_FOLLOW_RETRY_DELAY_MS = 250;
 
 /** Owns terminal-cwd follow state so the SFTP view remains presentation-only. */
 export function useSftpFollowTerminalCwd({
+  wslLocalHost,
   activeSessionId,
   focusedSessionId = null,
   activeTerminalCwd,
@@ -176,6 +224,7 @@ export function useSftpFollowTerminalCwd({
   const ownerPanelOpenRef = useRef(ownerPanelOpen);
   const hasActiveWorkRef = useRef(hasActiveWork);
   const initialFollowReadyConnectionRef = useRef<string | null>(null);
+  const lastFollowOriginIdRef = useRef<string | null>(null);
 
   effectiveFollowTerminalCwdRef.current = effectiveFollowTerminalCwd;
   canFollowTerminalCwdRef.current = canFollowTerminalCwd;
@@ -259,14 +308,20 @@ export function useSftpFollowTerminalCwd({
     });
     if (!cwd) return;
     if (!shouldApply()) return;
-    const navigateResult = await sftpRef.current.navigateTo("left", cwd, { shouldApply });
+    const connection = sftpRef.current.leftPane.connection;
+    if (!connection) return;
+    const targetPath = resolveFollowTargetPath(cwd, connection, wslLocalHost);
+    if (!isSftpFollowTargetPath(targetPath)) return;
+    const navigateResult = await sftpRef.current.navigateTo("left", targetPath, { shouldApply });
     if (navigateResult !== "reached" || !shouldApply()) return;
     blockedFollowRef.current = null;
-    const connection = sftpRef.current.leftPane.connection;
     if (connection?.id) {
-      handledFollowRef.current = { connectionId: connection.id, terminalCwd: cwd };
+      handledFollowRef.current = {
+        connectionId: connection.id,
+        terminalCwd: connection.isLocal && wslLocalHost ? targetPath : cwd,
+      };
     }
-  }, [onGetTerminalCwd, sftpRef]);
+  }, [onGetTerminalCwd, sftpRef, wslLocalHost]);
 
   const syncFollowToTerminalCwd = useCallback(async () => {
     if (!onGetTerminalCwd || !effectiveFollowTerminalCwd || !canFollowTerminalCwd) return;
@@ -278,13 +333,27 @@ export function useSftpFollowTerminalCwd({
     const syncGeneration = followSyncGenerationRef.current;
     const expectedSessionId = focusedSessionIdRef.current ?? activeSessionIdRef.current ?? null;
     const expectedConnectionIdAtStart = connectionIdRef.current ?? liveConnectionId;
+    const previousOriginId = lastFollowOriginIdRef.current;
+    const originChanged = Boolean(
+      previousOriginId
+      && expectedSessionId
+      && previousOriginId !== expectedSessionId,
+    );
+    if (expectedSessionId) lastFollowOriginIdRef.current = expectedSessionId;
+    // Auto-follow must wait for a trusted live cwd (OSC 7, post-command
+    // backend-strict probe, or inferred). Polling preferFreshBackend here while
+    // cwd is null/untrusted races that probe: navigate starts, the probe then
+    // invalidates the sync generation, abort restores the previous path, and
+    // without a connectionPath effect dependency the panel stays put (#3588).
+    // Manual "Go to terminal directory" and first-open sync still probe.
     const usesLiveTerminalCwd = Boolean(activeTerminalCwd && activeTerminalCwdTrusted);
     let terminalCwd = usesLiveTerminalCwd ? activeTerminalCwd : null;
-    if (!terminalCwd) {
-      terminalCwd = await onGetTerminalCwd({
-        preferFreshBackend: true,
-        allowRendererFallback: false,
-        requireActiveShellCwd: true,
+    if (!terminalCwd && originChanged) {
+      // Do not reuse an in-flight probe from the pane we just left.
+      terminalCwd = fallbackFollowPathForUntrackedSession({
+        originChanged,
+        homeDir: sftpRef.current.leftPane.connection?.homeDir,
+        currentPath: sftpRef.current.leftPane.connection?.currentPath,
       });
     }
     if (!terminalCwd) return;
@@ -301,23 +370,37 @@ export function useSftpFollowTerminalCwd({
     })) return;
 
     const connection = sftpRef.current.leftPane.connection;
+    if (!connection) return;
+    const targetPath = resolveFollowTargetPath(terminalCwd, connection, wslLocalHost);
+    if (!isSftpFollowTargetPath(targetPath)) return;
+    const followCwd = connection.isLocal && wslLocalHost ? targetPath : terminalCwd;
     if (!shouldFollowTerminalCwdNavigate({
       followEnabled: effectiveFollowTerminalCwdRef.current,
       isVisible,
-      terminalCwd,
+      terminalCwd: followCwd,
       currentPath: connection?.currentPath,
       connectionId: connection?.id,
       hasActiveWork,
-      isConnected: Boolean(connection && !connection.isLocal && connection.status === "connected"),
+      isConnected: isFollowConnectionReady(connection, wslLocalHost),
       blockedFollow: blockedFollowRef.current,
       handledFollow: handledFollowRef.current,
     })) {
-      if (connection?.id && shouldLatchFollowTerminalCwdAsReached({
-        connection,
-        terminalCwd,
-        loading: sftpRef.current.leftPane.loading,
-      })) {
-        handledFollowRef.current = { connectionId: connection.id, terminalCwd };
+      if (
+        connection?.id
+        && (
+          shouldLatchFollowTerminalCwdAsReached({
+            connection,
+            terminalCwd: followCwd,
+            loading: sftpRef.current.leftPane.loading,
+          })
+          || (
+            !sftpRef.current.leftPane.loading
+            && isFollowConnectionReady(connection, wslLocalHost)
+            && connection.currentPath === followCwd
+          )
+        )
+      ) {
+        handledFollowRef.current = { connectionId: connection.id, terminalCwd: followCwd };
       }
       return;
     }
@@ -337,20 +420,21 @@ export function useSftpFollowTerminalCwd({
       liveTerminalCwd: activeTerminalCwdRef.current,
       requireLiveTerminalCwd: usesLiveTerminalCwd,
     });
-    const navigateResult = await sftpRef.current.navigateTo("left", terminalCwd, {
+    const navigateResult = await sftpRef.current.navigateTo("left", targetPath, {
       shouldApply: shouldApplyCurrentFollowSync,
+      quiet: true,
     });
     if (!shouldApplyCurrentFollowSync()) return;
 
     const currentConnection = sftpRef.current.leftPane.connection;
     if (!currentConnection || currentConnection.id !== connection?.id) return;
     if (navigateResult === "failed") {
-      blockedFollowRef.current = { connectionId: currentConnection.id, terminalCwd };
+      blockedFollowRef.current = { connectionId: currentConnection.id, terminalCwd: targetPath };
     } else if (navigateResult === "superseded") {
-      handledFollowRef.current = { connectionId: currentConnection.id, terminalCwd };
+      handledFollowRef.current = { connectionId: currentConnection.id, terminalCwd: targetPath };
     } else if (navigateResult === "reached") {
       blockedFollowRef.current = null;
-      handledFollowRef.current = { connectionId: currentConnection.id, terminalCwd };
+      handledFollowRef.current = { connectionId: currentConnection.id, terminalCwd: targetPath };
     }
   }, [
     activeTerminalCwd,
@@ -361,6 +445,7 @@ export function useSftpFollowTerminalCwd({
     isVisible,
     onGetTerminalCwd,
     sftpRef,
+    wslLocalHost,
   ]);
 
   const handleToggleFollowTerminalCwd = useCallback(() => {
@@ -382,13 +467,16 @@ export function useSftpFollowTerminalCwd({
     if (!effectiveFollowTerminalCwd || !canFollowTerminalCwd || !isVisible || hasActiveWork) return;
     void syncFollowToTerminalCwd();
   }, [
+    activeSessionId,
     activeTerminalCwd,
     activeTerminalCwdTrusted,
     canFollowTerminalCwd,
     connectionId,
     connectionIsLocal,
+    connectionPath,
     connectionStatus,
     effectiveFollowTerminalCwd,
+    focusedSessionId,
     hasActiveWork,
     isVisible,
     syncFollowToTerminalCwd,
@@ -449,7 +537,7 @@ export function useSftpFollowTerminalCwd({
   useEffect(() => {
     if (!effectiveFollowTerminalCwd || !canFollowTerminalCwd || !isVisible || hasActiveWork) return;
     const connection = sftpRef.current.leftPane.connection;
-    if (!connection || connection.isLocal || connection.status !== "connected" || !connection.id) return;
+    if (!connection || !isFollowConnectionReady(connection, wslLocalHost) || !connection.id) return;
     if (initialFollowSyncedConnRef.current === connection.id) return;
     if (initialFollowRetryRef.current.connectionId !== connection.id) {
       initialFollowRetryRef.current = { connectionId: connection.id, attempts: 0 };
@@ -479,8 +567,7 @@ export function useSftpFollowTerminalCwd({
         navigationStarted
         || (sftpRef.current.leftPane.connection?.currentPath ?? null) === expectedPanePath
       )
-      && !sftpRef.current.leftPane.connection?.isLocal
-      && sftpRef.current.leftPane.connection?.status === "connected"
+      && isFollowConnectionReady(sftpRef.current.leftPane.connection, wslLocalHost)
     );
     const followStillEligible = () => (
       syncGeneration === followSyncGenerationRef.current
@@ -524,6 +611,7 @@ export function useSftpFollowTerminalCwd({
     const probeAttempt = initialFollowProbeSeqRef.current;
     initialFollowProbeAttemptRef.current = probeAttempt;
     void runInitialFollowTerminalCwdSync({
+      wslLocalHost,
       expectedConnectionId,
       staleTerminalCwd,
       getFreshTerminalCwd: () => onGetTerminalCwd?.({
@@ -535,7 +623,7 @@ export function useSftpFollowTerminalCwd({
       getConnection: () => sftpRef.current.leftPane.connection,
       navigate: (cwd, shouldApply) => {
         navigationStarted = true;
-        return sftpRef.current.navigateTo("left", cwd, { shouldApply });
+        return sftpRef.current.navigateTo("left", cwd, { shouldApply, quiet: true });
       },
       setHandled: (value) => { handledFollowRef.current = value; },
       setBlocked: (value) => { blockedFollowRef.current = value; },
@@ -561,6 +649,7 @@ export function useSftpFollowTerminalCwd({
     isVisible,
     onGetTerminalCwd,
     sftpRef,
+    wslLocalHost,
   ]);
 
   return { handleGoToTerminalCwd, handleToggleFollowTerminalCwd };

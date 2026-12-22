@@ -73,6 +73,52 @@ export type AuthenticationResult = ({
 
 export type BoundedPermissionResource = string;
 
+export type ByteStreamAttachResult = {
+  attached: true;
+};
+
+export type ByteStreamConnectionDescriptor = {
+  handleId: string;
+  endpoint: ByteStreamEndpoint;
+  inputStreamId: StreamId;
+  outputStreamId: StreamId;
+  windowBytes: 65536;
+  hostBindingToken?: string;
+};
+
+export type ByteStreamConnectRequest = {
+  endpoint: ByteStreamEndpoint;
+  allowLocal?: boolean;
+  allowSelfSigned?: boolean;
+  caPem?: string;
+  servername?: string;
+};
+
+export type ByteStreamEndpoint = string;
+
+export type ByteStreamFeature = "network.byte-streams";
+
+export type ByteStreamHandleRequest = {
+  handleId: string;
+};
+
+export type ByteStreamLimits = {"connectionsPerRuntime":24,"connectionsTotal":128,"chunkBytes":65536,"bufferBytes":65536,"connectionBytes":536870912,"connectMs":10000,"idleMs":1800000,"lifetimeMs":28800000};
+
+export type ByteStreamUpgradeTlsRequest = {
+  handleId: string;
+  servername?: string;
+  allowSelfSigned?: boolean;
+  caPem?: string;
+};
+
+export type ByteStreamUpgradeTlsResult = {
+  upgraded: true;
+  authorized: boolean;
+  protocol?: string;
+  fingerprint256?: string;
+  subject?: string;
+};
+
 export type CommandContribution = {
   id: ContributionId;
   title: LocalizedText;
@@ -80,6 +126,7 @@ export type CommandContribution = {
   description?: LocalizedText;
   icon?: IconReference;
   enablement?: ContextKeyExpression;
+  interactive?: boolean;
 };
 
 export type CompanionExecutable = {
@@ -166,6 +213,346 @@ export type CredentialRef = {
 };
 
 export type FeatureId = string;
+
+export type FilesystemDirectoryEnumerationFeature = "filesystem.directory-enumeration";
+
+export type HostByteStreamConfirmRequest = {
+  kind: "network.stream.confirm";
+  endpoint: ByteStreamEndpoint;
+  host: string;
+  port: number;
+  transport: "tcp" | "tls";
+  isLocal: boolean;
+};
+
+export type HostByteStreamConnectRequest = ({
+  target: VaultHostRef;
+  expectedRevision: string;
+  endpoint: ByteStreamEndpoint;
+  durable?: boolean;
+}) | ({
+  hostBindingToken: string;
+  endpoint: ByteStreamEndpoint;
+});
+
+export type HostByteStreamFeature = "network.host-byte-streams";
+
+export type HostByteStreamLimits = {"connectionsPerRuntime":24,"connectionsTotal":128,"chunkBytes":65536,"bufferBytes":65536,"connectionBytes":536870912,"connectMs":120000,"idleMs":1800000,"lifetimeMs":28800000};
+
+export type HostByteStreamTlsConfirmRequest = {
+  kind: "network.stream.tlsConfirm";
+  endpoint: ByteStreamEndpoint;
+  servername?: string;
+  fingerprint256: string;
+  subject: string;
+  issuer: string;
+  validTo: string;
+  reason: string;
+};
+
+export type HostClipboardReadRequest = {
+  kind: "clipboard.read";
+  title: string;
+};
+
+export type HostClipboardWriteRequest = {
+  kind: "clipboard.write";
+  title: string;
+  text: string;
+};
+
+export type HostConfirmRequest = {
+  kind: "confirm";
+  title: string;
+  message?: string;
+  confirmLabel?: string;
+  cancelLabel?: string;
+  destructive?: boolean;
+};
+
+export type HostDrawnViewEvent = {
+  nodeId: string;
+  type: "click" | "input" | "change" | "keydown" | "keyup" | "focusin" | "focusout" | "compositionstart" | "compositionupdate" | "compositionend" | "select" | "dismiss" | "submit" | "reset" | "dblclick" | "contextmenu" | "pointerdown" | "pointermove" | "pointerup" | "pointercancel" | "wheel" | "scroll" | "widget" | "measure" | "mouseenter" | "mouseleave";
+  measurements?: Array<{
+    nodeId: string;
+    left: number;
+    top: number;
+    width: number;
+    height: number;
+  }>;
+  value?: string;
+  checked?: boolean;
+  eventId?: number;
+  data?: string;
+  key?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+  values?: Array<string>;
+  x?: number;
+  y?: number;
+  pointerId?: number;
+  button?: number;
+  buttons?: number;
+  pointerType?: "mouse" | "pen" | "touch";
+  deltaX?: number;
+  deltaY?: number;
+  deltaMode?: number;
+  scrollTop?: number;
+  scrollLeft?: number;
+  targetLeft?: number;
+  targetTop?: number;
+  clientHeight?: number;
+  clientWidth?: number;
+  selectionStart?: number;
+  selectionEnd?: number;
+  widgetEvent?: string;
+  detail?: JsonValue;
+  parentX?: number;
+  parentY?: number;
+  parentWidth?: number;
+  parentHeight?: number;
+  repeat?: boolean;
+  focusVisible?: boolean;
+  isComposing?: boolean;
+};
+
+export type HostDrawnViewMessage = ({
+  kind: "host-ui.open";
+  instanceId: string;
+  params?: JsonValue;
+  stateScope?: string;
+  supportsOptionalCss?: boolean;
+}) | ({
+  kind: "host-ui.visibility";
+  instanceId: string;
+  visible: boolean;
+}) | ({
+  kind: "host-ui.viewport";
+  instanceId: string;
+  width: number;
+  height: number;
+}) | ({
+  kind: "host-ui.close";
+  instanceId: string;
+}) | ({
+  kind: "host-ui.update";
+  instanceId: string;
+  sequence: number;
+  acknowledgedEvent?: number;
+  mutations: Array<JsonValue>;
+  css?: string;
+}) | ({
+  kind: "host-ui.event";
+  instanceId: string;
+  event: HostDrawnViewEvent;
+}) | ({
+  kind: "host-ui.activate";
+  instanceId: string;
+  params?: JsonValue;
+}) | (HostUiUpdateV2);
+
+export type HostDrawnViewOpenRequest = {
+  viewId: string;
+  instanceId: string;
+  scopeId: string;
+  context?: { [key: string]: string | number | boolean | null };
+};
+
+export type HostDrawnViewsFeature = "views.host-drawn";
+
+export type HostFileDialogFilter = {
+  name: string;
+  extensions: Array<string>;
+};
+
+export type HostFileHandleBindRequest = {
+  handleId: string;
+};
+
+export type HostFileHandleCloseRequest = {
+  handleId: string;
+};
+
+export type HostFileHandleReadRequest = {
+  handleId: string;
+  offset?: number;
+  length?: number;
+  encoding?: "base64" | "utf8";
+};
+
+export type HostFileHandleReopenRequest = {
+  bindingToken: string;
+  readAs?: "bytes" | "utf8";
+  maxBytes?: number;
+};
+
+export type HostFileHandleRevokeRequest = {
+  bindingToken: string;
+};
+
+export type HostFileHandleWriteRequest = {
+  handleId: string;
+  data: string;
+  encoding?: "base64" | "utf8";
+  mode?: "replace" | "append";
+  commit?: boolean;
+};
+
+export type HostInputRequest = {
+  kind: "input";
+  title: string;
+  initialValue?: HostSingleLineInputText;
+};
+
+export type HostInteractionClosed = {
+  requestId: string;
+  closed: true;
+};
+
+export type HostInteractionEvent = (HostInteractionPrompt) | (HostInteractionClosed);
+
+export type HostInteractionFeature = "host.interactions";
+
+export type HostInteractionLimits = {"textBytes":4096,"clipboardBytes":4194304,"requestBytes":4259840,"items":100,"pendingPerRuntime":1,"pendingTotal":8,"requestsPerMinute":60,"timeoutMs":60000,"fileMaxBytes":67108864};
+
+export type HostInteractionPrompt = {
+  permissionMode?: "allow" | "ask" | "deny";
+  requestId: string;
+  actionToken: string;
+  pluginId: PluginId;
+  pluginVersion: SemanticVersion;
+  expiresAt: SafePositiveInteger;
+  phase: "request" | "preview" | "commit";
+  request: (HostInteractionRequest) | (VaultHostActionRequest);
+  previewText?: string;
+  terminalSessionId?: string;
+  terminalRendererId?: string;
+  terminalLabel?: string;
+  vaultTarget?: VaultHostLocalTarget;
+  reviewedDraft?: (VaultHostCreateFields) | (VaultHostEditFields);
+  durableHostId?: string;
+  autoCommit?: boolean;
+};
+
+export type HostInteractionReceipt = (boolean) | ({
+  completionToken: string;
+});
+
+export type HostInteractionRequest = (HostQuickPickRequest) | (HostInputRequest) | (HostClipboardReadRequest) | (HostClipboardWriteRequest) | (HostTerminalSelectionReadRequest) | (HostTerminalInputProposalRequest) | (HostConfirmRequest) | (HostOpenExternalUrlRequest);
+
+export type HostInteractionResponse = {
+  requestId: string;
+  actionToken: string;
+  action: "cancel" | "preview" | "submit" | "commit" | "complete" | "fail";
+  value?: string;
+  resources?: VaultHostSelectedResources;
+  draft?: (VaultHostCreateFields) | (VaultHostEditFields);
+  scriptsRun?: boolean;
+  remember?: boolean;
+};
+
+export type HostInteractionResult = ({
+  cancelled: true;
+}) | ({
+  cancelled: false;
+  value: (string) | (true) | (SharedTerminalSelection);
+}) | (VaultHostSelectedResult) | (VaultHostActionAccepted) | (ByteStreamConnectionDescriptor) | ({
+  cancelled: false;
+  approved: true;
+  remember?: boolean;
+});
+
+export type HostOpenExternalUrlRequest = {
+  kind: "openExternalUrl";
+  url: string;
+  title?: string;
+};
+
+export type HostOpenFileRequest = {
+  title?: string;
+  filters?: Array<HostFileDialogFilter>;
+  readAs?: "bytes" | "utf8";
+  maxBytes?: number;
+};
+
+export type HostPortForwardFeature = "vault.port-forwarding";
+
+export type HostQuickPickItem = {
+  id: string;
+  label: string;
+  description?: string;
+};
+
+export type HostQuickPickRequest = {
+  kind: "quickPick";
+  title: string;
+  items: Array<HostQuickPickItem>;
+};
+
+export type HostSaveFileRequest = {
+  title?: string;
+  defaultName?: string;
+  filters?: Array<HostFileDialogFilter>;
+  data?: string;
+  encoding?: "base64" | "utf8";
+  deferredWrite?: boolean;
+};
+
+export type HostSingleLineInputText = string;
+
+export type HostSnippetsFeature = "vault.snippets";
+
+export type HostTerminalInputProposalRequest = {
+  kind: "terminal.input.propose";
+  title: string;
+  handle: string;
+  text: string;
+};
+
+export type HostTerminalSelectionReadRequest = {
+  kind: "terminal.selection.read";
+  title: string;
+};
+
+export type HostTerminalTarget = (unknown);
+
+export type HostUiOpV2 = ({
+  op: "insert";
+  parentId: (string) | ("~");
+  index: number;
+  node: SemanticNode;
+}) | ({
+  op: "remove";
+  parentId: (string) | ("~");
+  index: number;
+}) | ({
+  op: "replaceProps";
+  nodeId: string;
+  props: { [key: string]: JsonValue };
+  events?: Array<string>;
+}) | ({
+  op: "setText";
+  nodeId: string;
+  text: string;
+});
+
+export type HostUiUpdateV2 = {
+  kind: "host-ui.v2.update";
+  instanceId: string;
+  sequence: number;
+  acknowledgedEvent?: number;
+  ops: Array<HostUiOpV2>;
+};
+
+export type HostVaultExecFeature = "vault.host-exec";
+
+export type HostVaultFeature = "vault.host-actions";
+
+export type HostVaultProbeFeature = "vault.host-probe";
+
+export type HostVaultSftpFeature = "vault.host-sftp";
 
 export type IconReference = (ThemeIcon) | (PackageIcon);
 
@@ -319,6 +706,10 @@ export type ImporterSnippetDraft = {
   description?: string;
 };
 
+export type InteractiveCommandFeature = "commands.interactive";
+
+export type InteractiveCommandLimits = {"timeoutMs":180000};
+
 export type JsonPrimitive = (string) | (number) | (boolean) | (null);
 
 export type JsonRpcStandardErrorCode = -32700 | -32600 | -32601 | -32602 | -32603;
@@ -335,6 +726,108 @@ export type KeybindingContribution = {
   windows?: string;
   when?: ContextKeyExpression;
   args?: JsonValue;
+};
+
+export type LayoutProps = {
+  mt?: (number) | ("auto");
+  mb?: (number) | ("auto");
+  ml?: (number) | ("auto");
+  mr?: (number) | ("auto");
+  left?: number;
+  top?: number;
+  right?: number;
+  bottom?: number;
+  absolute?: boolean;
+  focusScroll?: boolean;
+  clip?: boolean;
+  centerX?: boolean;
+  alignSelf?: "center" | "start" | "end" | "stretch" | "baseline" | "flex-start" | "flex-end";
+  dashed?: boolean;
+  borderWidthPx?: number;
+  spanAllColumns?: boolean;
+  pageChrome?: "full-bleed";
+  role?: "alert" | "alertdialog" | "application" | "button" | "dialog" | "group" | "heading" | "listbox" | "menu" | "menuitem" | "navigation" | "option" | "region" | "status" | "tab" | "tablist";
+  ariaLabel?: string;
+  headingLevel?: number;
+  ariaSelected?: boolean;
+  ariaExpanded?: boolean;
+  ariaPressed?: (boolean) | ("mixed");
+  focusRequest?: number;
+  tooltip?: string;
+  layer?: number;
+  occlude?: boolean;
+  dialog?: boolean;
+  modal?: boolean;
+  monospace?: boolean;
+  easeMs?: {
+    background?: number;
+    border?: number;
+    color?: number;
+    opacity?: number;
+    width?: number;
+    offset?: number;
+    shadow?: number;
+  };
+  shiftX?: number;
+  shiftY?: number;
+  drawing?: Array<{
+    kind: "stroke" | "fill" | "dots";
+    points: Array<number>;
+    colorRgba: number;
+    endColorRgba?: number;
+    dash?: Array<number>;
+    size?: number;
+  }>;
+  polygon?: {
+    points: (Array<number>) | (Array<number>) | (Array<number>) | (Array<number>) | (Array<number>) | (Array<number>);
+    colorRgba: number;
+  };
+  outlines?: Array<{
+    width: number;
+    offset: number;
+    radiusPx: number;
+    colorRgba: number;
+  }>;
+  shadow?: {
+    x: number;
+    y: number;
+    blur: number;
+    spread: number;
+    colorRgba: number;
+  };
+  backgroundRgba?: number;
+  borderRgba?: number;
+  radiusPx?: number;
+  width?: (number) | (string);
+  minWidth?: (number) | (string);
+  maxWidth?: (number) | (string);
+  height?: (number) | (string);
+  minHeight?: (number) | (string);
+  maxHeight?: (number) | (string);
+  flex?: number;
+  flexGrow?: number;
+  flexShrink?: number;
+  p?: number;
+  px?: number;
+  py?: number;
+  pt?: number;
+  pr?: number;
+  pb?: number;
+  pl?: number;
+  m?: number;
+  mx?: number;
+  my?: number;
+  gap?: number;
+  surface?: "transparent" | "background" | "card" | "muted" | "subtle" | "accent" | "primary" | "success" | "warning" | "danger" | "primary-soft" | "danger-soft" | "warning-soft" | "success-soft";
+  border?: "none" | "all" | "top" | "bottom" | "left" | "right";
+  radius?: "none" | "sm" | "md" | "lg" | "full";
+  opacity?: number;
+  cursor?: "default" | "pointer" | "grab" | "grabbing" | "not-allowed" | "col-resize" | "row-resize";
+  tabIndex?: number;
+  autoFocus?: boolean;
+  dragOnly?: boolean;
+  hitSlopX?: number;
+  hitSlopY?: number;
 };
 
 export type LocalizedText = (string) | ({ [key: string]: string });
@@ -355,7 +848,9 @@ export type MenuContribution = {
 
 export type MenuLocation = "commandPalette" | "application" | "host/context" | "terminal/context" | "terminal/toolbar" | "statusBar";
 
-export type NonResourceScopedPermission = "storage" | "runtime.advanced" | "settings.read" | "settings.write" | "commands" | "menus" | "views" | "clipboard.read" | "clipboard.write" | "terminal.metadata" | "terminal.output" | "terminal.input" | "terminal.decorate" | "terminal.complete" | "terminal.intercept.input" | "terminal.intercept.output" | "vault.metadata" | "vault.write" | "vault.credentials" | "sftp.read" | "sftp.write" | "secrets" | "provider.terminal" | "provider.connection" | "provider.authentication" | "provider.sync" | "provider.importer";
+export type NetworkCredentialLeaseFeature = "network.credential-lease";
+
+export type NonResourceScopedPermission = "storage" | "ai.invoke" | "ai.agent.use" | "ai.agent.actions" | "context.selected.list" | "context.selected.read" | "runtime.advanced" | "settings.read" | "settings.write" | "commands" | "menus" | "views" | "ui.interact" | "clipboard.read" | "clipboard.write" | "terminal.metadata" | "terminal.output" | "terminal.input" | "terminal.decorate" | "terminal.complete" | "terminal.intercept.input" | "terminal.intercept.output" | "vault.metadata" | "vault.write" | "vault.credentials" | "vault.hostExec" | "portForward.read" | "portForward.manage" | "snippets.read" | "snippets.write" | "workspace.read" | "workspace.navigate" | "sftp.read" | "sftp.write" | "secrets" | "provider.terminal" | "provider.connection" | "provider.authentication" | "provider.sync" | "provider.importer" | "terminal.selection.read" | "terminal.input.propose" | "network.hostStream";
 
 export type NullableRpcId = (RpcId) | (null);
 
@@ -375,7 +870,7 @@ export type PermissionDecision = ({
   decision: "deny" | "cancel";
 });
 
-export type PermissionDeclaration = (PluginPermission) | (PermissionResourceDeclaration);
+export type PermissionDeclaration = PluginPermission | PermissionResourceDeclaration;
 
 export type PermissionGrantScope = "once" | "session" | "application" | "always";
 
@@ -390,6 +885,19 @@ export type PermissionRequest = {
   permission: PluginPermission;
   resources?: Array<PermissionResource>;
   resourceKinds?: Array<PermissionResourceKind>;
+  displayContext?: {
+    action?: PluginAgentActionPreview;
+    modelLabel?: string;
+    selections?: Array<{
+      title: string;
+      scope: "workspace" | "tab" | "session" | "host" | "note";
+      version: string;
+    }>;
+  };
+  relatedPermissions?: Array<{
+    permission: PluginPermission;
+    resources: Array<PermissionResource>;
+  }>;
   reason: string;
   operationId?: string;
   sessionId?: string;
@@ -411,7 +919,496 @@ export type PermissionSet = {
   optional?: Array<PermissionDeclaration>;
 };
 
+export type PluginAgentActionPreview = {
+  capabilityId: string;
+  text: string;
+};
+
+export type PluginAgentBackend = {
+  backendRef: string;
+  label: string;
+  backend: PluginAgentBackendKind;
+  status: "supported" | "unsupported" | "unavailable";
+  reason: "ready" | "not-configured" | "native-boundary-unverified" | "configuration-unavailable";
+};
+
+export type PluginAgentBackendKind = "catty" | "claude" | "codex" | "copilot" | "cursor" | "codebuddy" | "opencode" | "grok" | "mimo";
+
+export type PluginAgentBackendsResult = {
+  items: Array<PluginAgentBackend>;
+};
+
+export type PluginAgentCapabilities = ["session.environment","terminal.execute","terminal.start","terminal.poll","terminal.stop","harness.terminal.read_context"];
+
+export type PluginAgentChatRef = {
+  chatHandle: string;
+};
+
+export type PluginAgentChatResult = {
+  chatHandle: string;
+  conversationRef: string;
+  backendLabel: string;
+  expiresAt: number;
+};
+
+export type PluginAgentChatsResult = {
+  items: Array<PluginAgentChatSummary>;
+};
+
+export type PluginAgentChatSummary = {
+  conversationRef: string;
+  title: string;
+  backend: PluginAgentBackendKind;
+  updatedAt: number;
+};
+
+export type PluginAgentEvent = ({
+  kind: "text";
+  text: string;
+}) | ({
+  kind: "activity";
+  capabilityId: string;
+  state: "started" | "completed" | "denied";
+}) | ({
+  kind: "usage";
+  inputTokens: number;
+  outputTokens: number;
+}) | ({
+  kind: "end";
+  reason: "completed" | "cancelled" | "unavailable" | "budget-exceeded";
+});
+
+export type PluginAgentFeature = "ai.agent-sessions";
+
+export type PluginAgentHistoryResult = {
+  items: Array<PluginAgentMessage>;
+};
+
+export type PluginAgentHostBackend = {
+  hostHandle: string;
+  label: string;
+  backend: PluginAgentBackendKind;
+  status: "supported" | "unsupported" | "unavailable";
+  reason: "ready" | "not-configured" | "native-boundary-unverified" | "configuration-unavailable";
+};
+
+export type PluginAgentHostRequest = ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.backends";
+  payload: PluginAIEmptyParams;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.targets";
+  payload: PluginAIEmptyParams;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.current";
+  payload: {
+    hostHandle: string;
+  };
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.run";
+  payload: {
+    backendHandle: string;
+    delegationTag: string;
+    session: PluginAgentHostSession;
+    terminalSessions: Array<PluginAgentHostTerminal>;
+    text: string;
+    capabilities: Array<"session.environment" | "terminal.execute" | "terminal.start" | "terminal.poll" | "terminal.stop" | "harness.terminal.read_context">;
+    maxIterations: number;
+  };
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.next";
+  payload: {
+    hostHandle: string;
+  };
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.stop";
+  payload: {
+    hostHandle: string;
+  };
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.release";
+  payload: {
+    hostHandle: string;
+  };
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "request.cancel";
+  payload: {
+    requestId: string;
+  };
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "runtime.release";
+  payload: PluginAIEmptyParams;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "agent.close";
+  payload: {
+    chatSessionId: string;
+  };
+});
+
+export type PluginAgentHostResponse = ({
+  requestId: string;
+  actionToken: string;
+  result: PluginAgentHostResult;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  error: true;
+});
+
+export type PluginAgentHostResult = ({
+  backends: Array<PluginAgentHostBackend>;
+}) | ({
+  targets: Array<PluginAgentHostTerminal>;
+}) | ({
+  current: boolean;
+}) | ({
+  hostHandle: string;
+}) | ({
+  ok: boolean;
+  session?: PluginAgentHostSession;
+}) | ({
+  done: false;
+  event: PluginAgentEvent;
+  session?: PluginAgentHostSession;
+}) | ({
+  done: true;
+  session: PluginAgentHostSession;
+});
+
+export type PluginAgentHostSession = {
+  conversationRef: string;
+  id: string;
+  title: string;
+  agentId: string;
+  scope: {
+    type: "global";
+  };
+  messages: Array<JsonValue>;
+  createdAt: number;
+  updatedAt: number;
+  externalSessionId?: string;
+  contextCompaction?: JsonValue;
+};
+
+export type PluginAgentHostTerminal = {
+  sessionId: string;
+  hostId?: string;
+  hostname: string;
+  label: string;
+  protocol?: string;
+  username?: string;
+  connected: boolean;
+};
+
+export type PluginAgentMessage = {
+  role: "user" | "assistant";
+  text: string;
+};
+
+export type PluginAgentOpenParams = {
+  backendRef: string;
+  selectionHandle: string;
+  conversationRef?: string;
+};
+
+export type PluginAgentSendParams = {
+  chatHandle: string;
+  text: string;
+};
+
+export type PluginAgentTargetsResult = {
+  selectionHandle: string;
+  expiresAt: number;
+  items: Array<PluginAgentTargetSummary>;
+};
+
+export type PluginAgentTargetSummary = {
+  title: string;
+  kind: "terminal";
+};
+
+export type PluginAgentTurnRef = {
+  turnHandle: string;
+};
+
+export type PluginAgentTurnResult = {
+  turnHandle: string;
+  expiresAt: number;
+};
+
+export type PluginAIBooleanResult = {
+  ok: boolean;
+};
+
+export type PluginAIChatRef = {
+  chatHandle: string;
+};
+
+export type PluginAIChatResult = {
+  chatHandle: string;
+  model: string;
+  expiresAt: number;
+};
+
+export type PluginAICloseSidebarParams = {
+  viewId?: ContributionId;
+};
+
+export type PluginAIContextLimits = {"contexts":4,"inputBytes":16384,"chunkBytes":4096,"outputBytes":32768,"outputTokens":2048,"turnMs":60000};
+
+export type PluginAIEmptyParams = Record<string, never>;
+
+export type PluginAIHostContextRef = {
+  hostHandle: string;
+  version: string;
+};
+
+export type PluginAIHostHandleRef = {
+  hostHandle: string;
+};
+
+export type PluginAIHostModelEvent = ({
+  kind: "text";
+  text: string;
+}) | ({
+  kind: "usage";
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+});
+
+export type PluginAIHostModelStart = {
+  hostHandle: string;
+  prompt: string;
+  contexts: Array<string>;
+  maxOutputTokens: number;
+  maxChunkBytes: number;
+};
+
+export type PluginAIHostRequest = ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "model.select";
+  payload: PluginAIEmptyParams;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "model.current";
+  payload: PluginAIHostHandleRef;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "model.start";
+  payload: PluginAIHostModelStart;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "model.next";
+  payload: PluginAIHostHandleRef;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "model.stop";
+  payload: PluginAIHostHandleRef;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "model.release";
+  payload: PluginAIHostHandleRef;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "context.select";
+  payload: PluginAIEmptyParams;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "context.current";
+  payload: PluginAIHostContextRef;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "context.read";
+  payload: PluginAIHostContextRef;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "runtime.release";
+  payload: PluginAIEmptyParams;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  runtimeId: string;
+  kind: "request.cancel";
+  payload: {
+    requestId: string;
+  };
+});
+
+export type PluginAIHostResponse = ({
+  requestId: string;
+  actionToken: string;
+  result: PluginAIHostResult;
+}) | ({
+  requestId: string;
+  actionToken: string;
+  error: true;
+});
+
+export type PluginAIHostResult = ({
+  hostHandle: string;
+  label: string;
+}) | ({
+  hostHandle: string;
+}) | ({
+  current: boolean;
+}) | ({
+  done: true;
+}) | ({
+  done: false;
+  event: PluginAIHostModelEvent;
+}) | ({
+  items: Array<PluginAIHostSelectedSummary>;
+}) | ({
+  text: string;
+}) | ({
+  ok: boolean;
+});
+
+export type PluginAIHostSelectedSummary = {
+  hostHandle: string;
+  scope: "workspace" | "tab" | "session" | "host" | "note";
+  title: string;
+  version: string;
+};
+
+export type PluginAIInvokeToolParams = {
+  toolName: string;
+  args: { [key: string]: JsonValue };
+  viewId?: ContributionId;
+  chatSessionId?: string;
+};
+
+export type PluginAIModelInvocationFeature = "ai.model-invocation";
+
+export type PluginAIOpenSidebarParams = {
+  viewId?: ContributionId;
+  prompt?: string;
+  autoSend?: boolean;
+};
+
+export type PluginAIRegisterToolsParams = {
+  viewId?: ContributionId;
+  tools: Array<PluginAIToolDefinition>;
+};
+
+export type PluginAISetContextParams = {
+  viewId: ContributionId;
+  title?: string;
+  subtitle?: string;
+  summary?: string;
+  suggestedPrompts?: Array<PluginAISuggestedPrompt>;
+};
+
+export type PluginAISidebarToolsFeature = "ai.sidebar-tools";
+
+export type PluginAIStartTurnParams = {
+  chatHandle: string;
+  prompt: string;
+  contexts?: Array<PluginSelectedContextRef>;
+};
+
+export type PluginAIStreamEvent = ({
+  kind: "text";
+  sequence: number;
+  text: string;
+}) | ({
+  kind: "usage";
+  sequence: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  totalTokens?: number;
+}) | ({
+  kind: "end";
+  sequence: number;
+});
+
+export type PluginAISuggestedPrompt = {
+  label: string;
+  prompt: string;
+};
+
+export type PluginAIToolDefinition = {
+  name: string;
+  description: string;
+  inputSchema: { [key: string]: JsonValue };
+  risk?: PluginAIToolRisk;
+  viewId?: ContributionId;
+};
+
+export type PluginAIToolRisk = "read" | "write";
+
+export type PluginAITurnRef = {
+  turnHandle: string;
+};
+
+export type PluginAITurnResult = {
+  turnHandle: string;
+  maxOutputTokens: 2048;
+  reservedTokens: number;
+};
+
+export type PluginAIViewArtifact = {
+  kind: "view";
+  content: SemanticNode;
+  actions: Array<{
+    toolName: string;
+    label: string;
+    args: { [key: string]: JsonValue };
+  }>;
+};
+
 export type PluginContributions = {
+  themes?: Array<ThemePackContribution>;
   settings?: Array<SettingContribution>;
   commands?: Array<CommandContribution>;
   keybindings?: Array<KeybindingContribution>;
@@ -433,6 +1430,7 @@ export type PluginEngines = {
 export type PluginEntrypoints = {
   browser?: RelativePackagePath;
   node?: RelativePackagePath;
+  data?: "theme";
 };
 
 export type PluginErrorData = {
@@ -461,6 +1459,7 @@ export type PluginManifest = {
   version: SemanticVersion;
   publisher: string;
   license?: string;
+  icon?: IconReference;
   homepage?: string;
   repository?: string;
   engines: PluginEngines;
@@ -480,9 +1479,129 @@ export type PluginManifestHeader = ({
   engines: PluginEngineHeader;
 } & Record<string, unknown>);
 
-export type PluginPermission = "storage" | "runtime.advanced" | "settings.read" | "settings.write" | "commands" | "menus" | "views" | "clipboard.read" | "clipboard.write" | "terminal.metadata" | "terminal.output" | "terminal.input" | "terminal.decorate" | "terminal.complete" | "terminal.intercept.input" | "terminal.intercept.output" | "vault.metadata" | "vault.write" | "vault.credentials" | "sftp.read" | "sftp.write" | "network" | "filesystem.read" | "filesystem.write" | "secrets" | "companion.execute" | "provider.terminal" | "provider.connection" | "provider.authentication" | "provider.sync" | "provider.importer";
+export type PluginNetworkAuthorization = {
+  scheme?: "Basic" | "Bearer";
+  username?: string;
+};
+
+export type PluginNetworkRequest = {
+  url: string;
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD";
+  headers?: { [key: string]: string };
+  body?: {
+    encoding: "utf8" | "base64";
+    data: string;
+  };
+  timeoutMs?: number;
+  credentialLease?: SecretLeaseRef;
+  authorization?: PluginNetworkAuthorization;
+};
+
+export type PluginNetworkResponse = {
+  url: string;
+  status: number;
+  headers: { [key: string]: string };
+  body: {
+    encoding: "base64";
+    data: string;
+  };
+};
+
+export type PluginPermission = "storage" | "ai.invoke" | "ai.agent.use" | "ai.agent.actions" | "context.selected.list" | "context.selected.read" | "runtime.advanced" | "settings.read" | "settings.write" | "commands" | "menus" | "views" | "ui.interact" | "clipboard.read" | "clipboard.write" | "terminal.metadata" | "terminal.output" | "terminal.input" | "terminal.decorate" | "terminal.complete" | "terminal.intercept.input" | "terminal.intercept.output" | "vault.metadata" | "vault.write" | "vault.credentials" | "vault.hostExec" | "portForward.read" | "portForward.manage" | "snippets.read" | "snippets.write" | "workspace.read" | "workspace.navigate" | "sftp.read" | "sftp.write" | "network" | "network.stream" | "filesystem.read" | "filesystem.write" | "secrets" | "companion.execute" | "provider.terminal" | "provider.connection" | "provider.authentication" | "provider.sync" | "provider.importer" | "terminal.selection.read" | "terminal.input.propose" | "network.hostStream";
+
+export type PluginSelectedContextContent = {
+  handle: string;
+  scope: "workspace" | "tab" | "session" | "host" | "note";
+  title: string;
+  version: string;
+  expiresAt: number;
+  text: string;
+};
+
+export type PluginSelectedContextFeature = "context.selected-read";
+
+export type PluginSelectedContextListResult = {
+  items: Array<PluginSelectedContextSummary>;
+};
+
+export type PluginSelectedContextRef = {
+  handle: string;
+  version: string;
+};
+
+export type PluginSelectedContextSummary = {
+  handle: string;
+  scope: "workspace" | "tab" | "session" | "host" | "note";
+  title: string;
+  version: string;
+  expiresAt: number;
+};
+
+export type PluginViewBadge = {
+  pluginId: PluginId;
+  viewId: ContributionId;
+  count?: number;
+  text?: string;
+  dot?: boolean;
+  tone: ViewBadgeTone;
+  tooltip?: string;
+  updatedAt?: SafeUnsignedInteger;
+};
+
+export type PluginViewFocusEvent = {
+  instanceId: string;
+};
+
+export type PluginViewFocusRequest = PluginViewFocusEvent;
+
+export type PluginViewResourceRequest = {
+  instanceId: string;
+  path: RelativePackagePath;
+};
+
+export type PluginViewResourceResult = {
+  url: string;
+};
 
 export type PluginWireErrorCode = -32001 | -32002 | -32003 | -32004 | -32005 | -32006 | -32007 | -32008 | -32009 | -32010 | -32011 | -32012 | -32013 | -32014 | -32015 | -32016;
+
+export type PortForwardActionResult = {
+  ok: boolean;
+  rule?: PortForwardRuleSummary;
+  error?: string;
+};
+
+export type PortForwardCreateParams = {
+  hostBindingToken: VaultHostBindingToken;
+  label: string;
+  type: "local" | "remote" | "dynamic";
+  localPort: number;
+  bindAddress?: "127.0.0.1" | "::1" | "localhost";
+  remoteHost?: string;
+  remotePort?: number;
+};
+
+export type PortForwardListResult = {
+  rules: Array<PortForwardRuleSummary>;
+};
+
+export type PortForwardRuleIdParams = {
+  ruleId: string;
+};
+
+export type PortForwardRuleSummary = {
+  id: string;
+  label: string;
+  type: "local" | "remote" | "dynamic";
+  localPort: number;
+  bindAddress: string;
+  remoteHost?: string;
+  remotePort?: number;
+  hostLabel?: string;
+  hostname?: string;
+  status: "inactive" | "connecting" | "active" | "error";
+  error?: string;
+};
 
 export type ProgressBegin = {
   kind: "begin";
@@ -557,7 +1676,7 @@ export type RequiredPermissionResourceDeclaration = {
   reason?: string;
 };
 
-export type ResourceScopedPermission = "network" | "filesystem.read" | "filesystem.write" | "companion.execute";
+export type ResourceScopedPermission = "network" | "network.stream" | "filesystem.read" | "filesystem.write" | "companion.execute";
 
 export type RpcCancel = {
   jsonrpc: "2.0";
@@ -583,7 +1702,7 @@ export type RpcFailure = {
 
 export type RpcId = (string) | (SafeUnsignedInteger);
 
-export type RpcLimits = {"maxJsonBytes":1048576};
+export type RpcLimits = {"maxJsonBytes":8388608};
 
 export type RpcMessage = (RpcRequest) | (RpcNotification) | (RpcSuccess) | (RpcFailure) | (RpcCancel) | (RpcProgressNotification) | (RuntimeInitializeRequest) | (TerminalInterceptorAttachmentRequest);
 
@@ -662,6 +1781,374 @@ export type SecretRef = {
   key: string;
 };
 
+export type SemanticBadgeProps = {
+  layout?: LayoutProps;
+  tone?: "default" | "muted" | "primary" | "success" | "warning" | "danger";
+  variant?: "solid" | "soft" | "outline";
+  size?: "xs" | "sm" | "md";
+};
+
+export type SemanticBiChartProps = {
+  layout?: LayoutProps;
+  series: Array<JsonValue>;
+  height?: number;
+  showGrid?: boolean;
+  showLegend?: boolean;
+  emptyText?: string;
+  ariaLabel?: string;
+  type: "bar" | "horizontal-bar" | "stacked-bar" | "line" | "area" | "pie" | "donut" | "scatter" | "funnel" | "combo";
+  title?: string;
+  subtitle?: string;
+  categories?: Array<string>;
+  palette?: "default" | "categorical" | "cool" | "warm" | "monochrome";
+  xAxisLabel?: string;
+  yAxisLabel?: string;
+  yAxisRightLabel?: string;
+  currency?: string;
+  valueFormat?: "number" | "compact" | "currency" | "percent" | "bytes" | "ms";
+  showDataLabels?: boolean;
+  smooth?: boolean;
+  donutInnerRatio?: number;
+  exportable?: boolean;
+  activeFilter?: JsonValue;
+};
+
+export type SemanticBoxProps = {
+  layout?: LayoutProps;
+  surface?: "transparent" | "background" | "card" | "muted" | "subtle" | "accent" | "primary" | "success" | "warning" | "danger" | "primary-soft" | "danger-soft" | "warning-soft" | "success-soft";
+  border?: "none" | "all" | "top" | "bottom" | "left" | "right";
+  radius?: "none" | "sm" | "md" | "lg" | "full";
+  overflow?: "visible" | "hidden";
+  anchorId?: string;
+};
+
+export type SemanticButtonProps = {
+  layout?: LayoutProps;
+  ariaHasPopup?: "menu" | "listbox" | "tree" | "grid" | "dialog";
+  variant?: "plain" | "primary" | "secondary" | "ghost" | "outline" | "destructive";
+  size?: "xs" | "sm" | "md";
+  disabled?: boolean;
+  loading?: boolean;
+  icon?: string;
+  title?: string;
+  anchorId?: string;
+  active?: boolean;
+};
+
+export type SemanticCardProps = {
+  layout?: LayoutProps;
+  padding?: number;
+  interactive?: boolean;
+  selected?: boolean;
+  tone?: "default" | "muted" | "primary" | "success" | "warning" | "danger";
+};
+
+export type SemanticCheckboxProps = {
+  layout?: LayoutProps;
+  accentRgba?: number;
+  checked?: boolean;
+  label?: string;
+  disabled?: boolean;
+};
+
+export type SemanticCodeEditorProps = {
+  layout?: LayoutProps;
+  value: string;
+  language?: "sql" | "pgsql" | "mysql" | "json" | "plaintext";
+  readOnly?: boolean;
+  placeholder?: string;
+  lineNumbers?: "on" | "off" | "relative";
+  minimap?: boolean;
+  wordWrap?: "on" | "off" | "wordWrapColumn" | "bounded";
+  completionSchema?: JsonValue;
+  diagnostics?: Array<JsonValue>;
+  height?: (number) | (string);
+};
+
+export type SemanticCollapsibleProps = {
+  layout?: LayoutProps;
+  title: string;
+  summary?: string;
+  open?: boolean;
+};
+
+export type SemanticDataGridProps = {
+  layout?: LayoutProps;
+  columns: Array<JsonValue>;
+  rows: Array<JsonValue>;
+  hiddenColumns?: Array<string>;
+  rowKeyField?: string;
+  dirtyCells?: JsonValue;
+  deletedRowIndices?: Array<number>;
+  insertedRows?: Array<JsonValue>;
+  selectedRowIndices?: Array<number>;
+  sort?: JsonValue;
+  editable?: boolean;
+  loading?: boolean;
+  emptyMessage?: string;
+};
+
+export type SemanticDividerProps = {
+  layout?: LayoutProps;
+  orientation?: "horizontal" | "vertical";
+};
+
+export type SemanticEmptyStateProps = {
+  layout?: LayoutProps;
+  icon?: string;
+  title: string;
+  description?: string;
+  action?: string;
+};
+
+export type SemanticErCanvasProps = {
+  layout?: LayoutProps;
+  tables: Array<JsonValue>;
+  relations: Array<JsonValue>;
+};
+
+export type SemanticGridProps = {
+  layout?: LayoutProps;
+  minColumnWidth?: number;
+  collapseEmpty?: boolean;
+  columns: (number) | (Array<number>);
+  rowGap?: number;
+  gap?: number;
+};
+
+export type SemanticImageProps = {
+  layout?: LayoutProps;
+  rotate180?: boolean;
+  maskColor?: "white" | "black";
+  src: string;
+  alt?: string;
+  width?: number;
+  height?: number;
+  fit?: "contain" | "cover" | "fill";
+};
+
+export type SemanticInputProps = {
+  controlFont?: boolean;
+  fontSize?: number;
+  lineHeight?: number;
+  maxLength?: number;
+  placeholderRgba?: number;
+  layout?: LayoutProps;
+  value?: string;
+  placeholder?: string;
+  disabled?: boolean;
+  readOnly?: boolean;
+  type?: "text" | "password" | "number" | "search";
+  size?: "xs" | "sm" | "md";
+};
+
+export type SemanticMetricChartProps = {
+  layout?: LayoutProps;
+  series: Array<JsonValue>;
+  height?: number;
+  showGrid?: boolean;
+  showLegend?: boolean;
+  emptyText?: string;
+  ariaLabel?: string;
+  variant?: "area" | "line" | "sparkline" | "bar";
+  rangeMs?: number;
+  intervalMs?: number;
+  endAt?: number;
+  min?: number;
+  max?: (number) | ("auto");
+  thresholds?: Array<JsonValue>;
+  showAxes?: boolean;
+  interactive?: boolean;
+};
+
+export type SemanticNode = ({
+  id: string;
+  kind: "text";
+  text: string;
+}) | ({
+  id: string;
+  kind: SemanticPrimitiveKind;
+  props: { [key: string]: JsonValue };
+  events?: Array<string>;
+  children?: Array<SemanticNode>;
+});
+
+export type SemanticPopoverProps = {
+  layout?: LayoutProps;
+  anchor?: string;
+  anchorX?: number;
+  anchorY?: number;
+  width?: number;
+  maxHeight?: number;
+  open: boolean;
+};
+
+export type SemanticPrimitiveKind = "Box" | "Stack" | "Grid" | "ScrollArea" | "Divider" | "Text" | "Badge" | "Card" | "Image" | "EmptyState" | "Table" | "Button" | "Input" | "Textarea" | "Select" | "Checkbox" | "Switch" | "Tabs" | "Collapsible" | "Popover" | "CodeEditor" | "DataGrid" | "SplitPane" | "ErCanvas" | "MetricChart" | "BiChart";
+
+export type SemanticPropsByKind = {
+  Box?: SemanticBoxProps;
+  Stack?: SemanticStackProps;
+  Grid?: SemanticGridProps;
+  ScrollArea?: SemanticScrollAreaProps;
+  Divider?: SemanticDividerProps;
+  Text?: SemanticTextProps;
+  Badge?: SemanticBadgeProps;
+  Card?: SemanticCardProps;
+  Image?: SemanticImageProps;
+  EmptyState?: SemanticEmptyStateProps;
+  Table?: SemanticTableProps;
+  Button?: SemanticButtonProps;
+  Input?: SemanticInputProps;
+  Textarea?: SemanticTextareaProps;
+  Select?: SemanticSelectProps;
+  Checkbox?: SemanticCheckboxProps;
+  Switch?: SemanticSwitchProps;
+  Tabs?: SemanticTabsProps;
+  Collapsible?: SemanticCollapsibleProps;
+  Popover?: SemanticPopoverProps;
+  CodeEditor?: SemanticCodeEditorProps;
+  DataGrid?: SemanticDataGridProps;
+  SplitPane?: SemanticSplitPaneProps;
+  ErCanvas?: SemanticErCanvasProps;
+  MetricChart?: SemanticMetricChartProps;
+  BiChart?: SemanticBiChartProps;
+};
+
+export type SemanticScrollAreaProps = {
+  layout?: LayoutProps;
+  scrollbarWidth?: number;
+  scrollbarTrackRgba?: number;
+  scrollTo?: {
+    left: number;
+    top: number;
+    request: number;
+  };
+  scrollbarThumbRgba?: number;
+  scrollbarThumbHoverRgba?: number;
+  scrollbarThumbMinLength?: number;
+  scrollbarThumbMinWidth?: number;
+  scrollbarThumbMinHeight?: number;
+  scrollbarCornerRgba?: number;
+  scrollbarThumbInset?: number;
+  scrollbarThumbRadius?: number;
+  axis?: "x" | "y" | "both";
+};
+
+export type SemanticSelectProps = {
+  controlFont?: boolean;
+  fontSize?: number;
+  layout?: LayoutProps;
+  value?: string;
+  options: Array<{
+    value: string;
+    label: string;
+    disabled?: boolean;
+    group?: string;
+  }>;
+  placeholder?: string;
+  disabled?: boolean;
+  size?: "xs" | "sm" | "md";
+};
+
+export type SemanticSplitPaneProps = {
+  layout?: LayoutProps;
+  direction?: "horizontal" | "vertical";
+  initialSize?: number;
+  minSize?: number;
+  maxSize?: number;
+  collapsible?: boolean;
+  collapsed?: boolean;
+};
+
+export type SemanticStackProps = {
+  layout?: LayoutProps;
+  direction?: "row" | "col";
+  rowGap?: number;
+  gap?: number;
+  align?: "start" | "center" | "end" | "stretch" | "baseline";
+  justify?: "start" | "center" | "end" | "between" | "around" | "evenly";
+  wrap?: boolean;
+};
+
+export type SemanticSwitchProps = {
+  layout?: LayoutProps;
+  checked?: boolean;
+  label?: string;
+  disabled?: boolean;
+};
+
+export type SemanticTableProps = {
+  layout?: LayoutProps;
+  columns: Array<{
+    key: string;
+    label: string;
+  }>;
+  rows: Array<{ [key: string]: JsonPrimitive }>;
+  compact?: boolean;
+  striped?: boolean;
+};
+
+export type SemanticTabsProps = {
+  layout?: LayoutProps;
+  value?: string;
+  items: Array<{
+    id: string;
+    label: string;
+    icon?: string;
+    badge?: (string) | (number);
+    disabled?: boolean;
+  }>;
+  variant?: "underline" | "pill";
+};
+
+export type SemanticTextareaProps = {
+  selectionStart?: number;
+  selectionEnd?: number;
+  editRequest?: number;
+  selectionRequest?: number;
+  softWrap?: boolean;
+  decorations?: Array<{
+    start: number;
+    end: number;
+    colorRgba: number;
+  }>;
+  retainedKeys?: Array<"enter" | "tab" | "arrowup" | "arrowdown" | "ctrl+space" | "mod+enter" | "mod+shift+f" | "alt+shift+f" | "mod+t" | "mod+w" | "mod+f">;
+  fontSize?: number;
+  lineHeight?: number;
+  maxLength?: number;
+  placeholderRgba?: number;
+  layout?: LayoutProps;
+  value?: string;
+  placeholder?: string;
+  disabled?: boolean;
+  readOnly?: boolean;
+  rows?: number;
+};
+
+export type SemanticTextProps = {
+  italic?: boolean;
+  strikethrough?: boolean;
+  tabularNumbers?: boolean;
+  textRotationDeg?: number;
+  letterSpacingPx?: number;
+  fontSize?: number;
+  controlFont?: boolean;
+  lineHeight?: number;
+  colorRgba?: number;
+  textAlign?: "left" | "center" | "right";
+  layout?: LayoutProps;
+  variant?: "h1" | "h2" | "h3" | "body" | "caption" | "mono" | "code";
+  tone?: "default" | "muted" | "primary" | "success" | "warning" | "danger";
+  weight?: "normal" | "medium" | "semibold" | "bold";
+  breakWord?: boolean;
+  breakAll?: boolean;
+  preWrap?: boolean;
+  noWrap?: boolean;
+  truncate?: boolean;
+  selectable?: boolean;
+  size?: "xs" | "sm" | "md" | "lg" | "xl";
+};
+
 export type SemanticVersion = string;
 
 export type SemverRange = string;
@@ -686,6 +2173,7 @@ export type SettingContribution = {
   sync?: boolean;
   sortable?: boolean;
   valueSchema?: JsonValue;
+  group?: LocalizedText;
 };
 
 export type SettingControl = "switch" | "radio" | "select" | "multiselect" | "text" | "textarea" | "number" | "slider" | "password" | "color" | "font" | "file" | "directory" | "keybinding" | "list" | "table";
@@ -697,6 +2185,48 @@ export type SettingOption = {
 };
 
 export type SettingScope = "application" | "workspace" | "host" | "session" | "device";
+
+export type SharedTerminalSelection = {
+  text: string;
+  handle: string;
+  expiresAt: SafePositiveInteger;
+};
+
+export type SnippetDeleteParams = {
+  id: string;
+};
+
+export type SnippetGetParams = {
+  id: string;
+};
+
+export type SnippetListParams = {
+  query?: string;
+  tag?: string;
+  package?: string;
+};
+
+export type SnippetListResult = {
+  snippets: Array<SnippetSummary>;
+};
+
+export type SnippetSaveParams = {
+  id?: string;
+  label: string;
+  command: string;
+  package?: string;
+  tags?: Array<string>;
+  shortcut?: string;
+};
+
+export type SnippetSummary = {
+  id: string;
+  label: string;
+  command: string;
+  package?: string;
+  tags?: Array<string>;
+  shortcut?: string;
+};
 
 export type StreamChunkByteLength = number;
 
@@ -846,6 +2376,8 @@ export type SyncWriteObjectResult = {
   revision?: SyncObjectRevision;
 };
 
+export type TerminalInputDraftFeature = "terminal.input-drafts";
+
 export type TerminalInterceptorAttachmentDescriptor = {
   providerId: ContributionId;
   direction: "input" | "output";
@@ -916,6 +2448,38 @@ export type TerminalInterceptorReadyFrame = {
 
 export type TerminalInterceptorWindowBytes = number;
 
+export type TerminalListSessionsResult = {
+  sessions: Array<TerminalSessionSummary>;
+};
+
+export type TerminalOpenResult = {
+  opened: boolean;
+  sessionId?: string;
+};
+
+export type TerminalReadScreenParams = {
+  sessionId: string;
+  maxRows?: number;
+};
+
+export type TerminalReadScreenResult = {
+  sessionId: string;
+  rows: number;
+  cols: number;
+  lines: Array<string>;
+};
+
+export type TerminalSelectionSharingFeature = "terminal.selection-sharing";
+
+export type TerminalSelectionSharingLimits = {"textBytes":4096,"handleTtlMs":120000,"handlesPerRuntime":4,"handlesTotal":64};
+
+export type TerminalSendInputParams = {
+  sessionId: string;
+  data: string;
+};
+
+export type TerminalSessionControlFeature = "terminal.session-control";
+
 export type TerminalSessionSnapshot = {
   sessionId: string;
   hostId?: string;
@@ -930,22 +2494,430 @@ export type TerminalSessionSnapshot = {
   alternateScreen?: boolean;
 };
 
+export type TerminalSessionSummary = {
+  sessionId: string;
+  label: string;
+  hostname: string;
+  username?: string;
+  protocol: string;
+  status: string;
+  workspaceId?: string;
+  active: boolean;
+};
+
+export type TerminalSidebarFeature = "views.terminal-sidebar";
+
 export type ThemeIcon = {
   kind: "theme";
   name: string;
 };
 
+export type ThemePackApplyRequest = {
+  expectedRevision: SafeUnsignedInteger;
+  mode: "light" | "dark";
+  choice: (ThemePackChoice) | (null);
+};
+
+export type ThemePackCatalog = {
+  selection: ThemePackSelection;
+  entries: Array<ThemePackEntry>;
+  diagnostics: Array<{
+    pluginId: PluginId;
+    themeId?: string;
+    code: "invalid" | "unavailable" | "capacity";
+  }>;
+};
+
+export type ThemePackChoice = {
+  ref: ThemePackReference;
+};
+
+export type ThemePackColors = {
+  background?: string;
+  foreground?: string;
+  card?: string;
+  cardForeground?: string;
+  popover?: string;
+  popoverForeground?: string;
+  secondary?: string;
+  secondaryForeground?: string;
+  muted?: string;
+  mutedForeground?: string;
+  accent?: string;
+  destructive?: string;
+  destructiveForeground?: string;
+  border?: string;
+  input?: string;
+};
+
+export type ThemePackContribution = {
+  id: ContributionId;
+  label: LocalizedText;
+  variant: ThemePackVariant;
+  entry: RelativePackagePath;
+};
+
+export type ThemePackEntry = {
+  ref: ThemePackReference;
+  label: string;
+  pluginName: string;
+  dataOnly: boolean;
+  palette: ThemePackPalette;
+};
+
+export type ThemePackFeature = "appearance.theme-packs";
+
+export type ThemePackLimits = {"jsonBytes":65536,"catalogEntries":256,"themesPerPackage":32};
+
+export type ThemePackPalette = {
+  formatVersion: 1;
+  base: "light" | "dark";
+  colors: ThemePackColors;
+};
+
+export type ThemePackReference = {
+  pluginId: PluginId;
+  themeId: ContributionId;
+  version: SemanticVersion;
+  digest: string;
+  variant: ThemePackVariant;
+};
+
+export type ThemePackSelection = {
+  formatVersion: 1;
+  revision: SafeUnsignedInteger;
+  light: (ThemePackChoice) | (null);
+  dark: (ThemePackChoice) | (null);
+};
+
+export type ThemePackVariant = "light" | "dark";
+
+export type VaultHostActionAccepted = {
+  cancelled: false;
+  status: "saved" | "requested";
+};
+
+export type VaultHostActionRequest = ({
+  kind: "vault.selectHosts";
+  title: string;
+  durable?: boolean;
+}) | ({
+  kind: "vault.requestHostDraft";
+  draft: VaultHostCreateFields;
+}) | ({
+  kind: "vault.requestHostDraft";
+  target: VaultHostRef;
+  expectedRevision: string;
+  draft: VaultHostEditFields;
+}) | ({
+  kind: "vault.requestConnect";
+  target: VaultHostRef;
+  expectedRevision: string;
+  mode?: VaultHostConnectMode;
+}) | ({
+  kind: "vault.requestConnect";
+  hostBindingToken: VaultHostBindingToken;
+  mode?: VaultHostConnectMode;
+}) | ({
+  target: VaultHostRef;
+  expectedRevision: string;
+  endpoint: ByteStreamEndpoint;
+  kind: "network.stream.connectViaHost";
+  durable?: boolean;
+}) | ({
+  kind: "network.stream.connectViaHost";
+  hostBindingToken: string;
+  endpoint: ByteStreamEndpoint;
+}) | (HostByteStreamConfirmRequest) | (HostByteStreamTlsConfirmRequest);
+
+export type VaultHostActionResult = ({
+  cancelled: true;
+}) | (VaultHostActionAccepted);
+
+export type VaultHostBindingRevokeParams = {
+  hostBindingToken: string;
+};
+
+export type VaultHostBindingToken = string;
+
+export type VaultHostConnectMode = "terminal" | "sftp" | "remoteDesktop";
+
+export type VaultHostConnectParams = ({
+  target: VaultHostRef;
+  expectedRevision: string;
+  mode?: VaultHostConnectMode;
+}) | ({
+  hostBindingToken: VaultHostBindingToken;
+  mode?: VaultHostConnectMode;
+});
+
+export type VaultHostCreateFields = {
+  label?: string;
+  hostname: string;
+  username?: string;
+  port?: number;
+  group?: string;
+  tags?: Array<string>;
+};
+
+export type VaultHostDraftParams = ({
+  draft: VaultHostCreateFields;
+}) | ({
+  target: VaultHostRef;
+  expectedRevision: string;
+  draft: VaultHostEditFields;
+});
+
+export type VaultHostEditFields = {
+  label?: string;
+  group?: string;
+  tags?: Array<string>;
+};
+
+export type VaultHostExecLimits = {"maxCommandBytes":8192,"minTimeoutMs":1000,"maxTimeoutMs":30000,"defaultTimeoutMs":10000,"minOutputBytes":1024,"maxOutputBytes":1048576,"defaultOutputBytes":262144,"maxConcurrentPerRuntime":16,"maxConcurrentTotal":64};
+
+export type VaultHostExecParams = {
+  hostBindingToken: VaultHostBindingToken;
+  command: string;
+  timeoutMs?: number;
+  maxOutputBytes?: number;
+};
+
+export type VaultHostExecResult = {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  truncated: boolean;
+  durationMs: number;
+  latencyMs?: number | null;
+  responseLatencyMs?: number | null;
+};
+
+export type VaultHostLocalTarget = {
+  resourceId: string;
+  revision: string;
+};
+
+export type VaultHostMetadata = {
+  label: string;
+  hostname: string;
+  username: string;
+  port?: number;
+  group: string;
+  tags: Array<string>;
+  protocol: string;
+  os?: string;
+  notes?: string;
+};
+
+export type VaultHostProbeParams = {
+  hostBindingToken: VaultHostBindingToken;
+  protocol?: "rdp" | "vnc" | "ssh";
+  port?: number;
+  timeoutMs?: number;
+};
+
+export type VaultHostProbeResult = {
+  reachable: boolean;
+  protocol: "rdp" | "vnc" | "ssh";
+  port: number;
+  rttMs?: number | null;
+  bannerVerified: boolean;
+  bannerDetail?: string;
+  error?: string;
+  checkedAt: SafePositiveInteger;
+};
+
+export type VaultHostRef = {
+  kind: "host.selection";
+  scope: "metadata";
+  handle: string;
+  revision: string;
+  expiresAt: SafePositiveInteger;
+};
+
+export type VaultHostSelectedResources = Array<{
+  resourceId: string;
+  revision: string;
+  label: string;
+  hostname: string;
+  username: string;
+  port?: number;
+  group: string;
+  tags: Array<string>;
+  protocol: string;
+  os?: string;
+  notes?: string;
+}>;
+
+export type VaultHostSelectedResult = {
+  cancelled: false;
+  hosts: Array<{
+    target: VaultHostRef;
+    metadata: VaultHostMetadata;
+    hostBindingToken?: VaultHostBindingToken;
+  }>;
+  groups: Array<{
+    path: string;
+    members: Array<VaultHostRef>;
+  }>;
+};
+
+export type VaultHostSelectionResult = ({
+  cancelled: true;
+}) | (VaultHostSelectedResult);
+
+export type VaultHostSftpDeleteParams = {
+  hostBindingToken: VaultHostBindingToken;
+  path: string;
+  recursive?: boolean;
+};
+
+export type VaultHostSftpEntry = {
+  name: string;
+  type: "file" | "directory" | "symlink" | "other";
+  size: number;
+  mtime: number;
+  mode?: number;
+};
+
+export type VaultHostSftpLimits = {"maxPathBytes":4096,"maxFileBytes":2097152,"maxEntries":2000,"timeoutMs":30000};
+
+export type VaultHostSftpListResult = {
+  path: string;
+  entries: Array<VaultHostSftpEntry>;
+  truncated: boolean;
+};
+
+export type VaultHostSftpPathParams = {
+  hostBindingToken: VaultHostBindingToken;
+  path: string;
+};
+
+export type VaultHostSftpReadParams = {
+  hostBindingToken: VaultHostBindingToken;
+  path: string;
+  encoding?: "utf8" | "base64";
+  maxBytes?: number;
+};
+
+export type VaultHostSftpReadResult = {
+  data: string;
+  encoding: "utf8" | "base64";
+  bytes: number;
+  truncated: boolean;
+};
+
+export type VaultHostSftpStatResult = {
+  exists: boolean;
+  type?: "file" | "directory" | "symlink" | "other";
+  size?: number;
+  mtime?: number;
+  mode?: number;
+};
+
+export type VaultHostSftpWriteParams = {
+  hostBindingToken: VaultHostBindingToken;
+  path: string;
+  data: string;
+  encoding?: "utf8" | "base64";
+};
+
+export type VaultHostSftpWriteResult = {
+  bytesWritten: number;
+};
+
+export type VaultListGroupsResult = {
+  groups: Array<{
+    path: string;
+    hostCount: number;
+  }>;
+};
+
+export type VaultPagesFeature = "views.vault-pages";
+
+export type VaultResolvedHostBinding = {
+  hostBindingToken: VaultHostBindingToken;
+  status: "available" | "missing" | "revoked";
+  metadata?: VaultHostMetadata;
+};
+
+export type VaultResolveHostBindingsParams = {
+  hostBindingTokens: Array<VaultHostBindingToken>;
+};
+
+export type VaultResolveHostBindingsResult = {
+  hosts: Array<VaultResolvedHostBinding>;
+};
+
+export type VaultSelectHostsParams = {
+  title: string;
+  durable?: boolean;
+};
+
+export type VaultUpdateHostNotesParams = {
+  hostBindingToken: VaultHostBindingToken;
+  notes: string;
+};
+
+export type VaultUpdateHostTagsParams = {
+  hostBindingToken: VaultHostBindingToken;
+  tags: Array<string>;
+};
+
+export type ViewBadgeParams = {
+  viewId: ContributionId;
+  count?: (SafeUnsignedInteger) | (null);
+  text?: (string) | (null);
+  dot?: boolean;
+  tone?: ViewBadgeTone;
+  tooltip?: (string) | (null);
+};
+
+export type ViewBadgesFeature = "views.badges";
+
+export type ViewBadgeTone = "default" | "info" | "warning" | "danger";
+
 export type ViewContribution = {
   id: ContributionId;
   title: LocalizedText;
   location: ViewLocation;
-  entry: RelativePackagePath;
   icon?: IconReference;
   order?: number;
   when?: ContextKeyExpression;
-  retainContextWhenHidden?: boolean;
 };
 
-export type ViewLocation = "aside" | "panel" | "tab" | "modal" | "settings";
+export type ViewLocation = "aside" | "panel" | "tab" | "modal" | "vault-page" | "terminal-sidebar";
+
+export type ViewOpenLimits = {"maxParamsBytes":16384};
+
+export type ViewOpenParams = {
+  viewId: ContributionId;
+  params?: JsonValue;
+};
+
+export type ViewOpenResult = {
+  opened: boolean;
+  focused: boolean;
+  location?: ViewLocation;
+};
 
 export type WireIntegerLimits = {"maxSafeInteger":9007199254740991};
+
+export type WorkspaceFocusTabParams = {
+  tabId: string;
+};
+
+export type WorkspaceListTabsResult = {
+  activeTabId: string;
+  tabs: Array<WorkspaceTabSummary>;
+};
+
+export type WorkspaceTabsFeature = "workspace.tabs";
+
+export type WorkspaceTabSummary = {
+  id: string;
+  kind: "vault" | "sftp" | "session" | "workspace" | "log";
+  title: string;
+  active: boolean;
+};

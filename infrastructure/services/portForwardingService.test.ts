@@ -1,4 +1,5 @@
 import test from "node:test";
+import { isPortForwardingAutoReconnectEnabled } from "../../domain/portForwardingReconnect.ts";
 import assert from "node:assert/strict";
 
 import type { Host, PortForwardingRule, SSHKey } from "../../domain/models.ts";
@@ -6,7 +7,10 @@ import { STORAGE_KEY_PF_RECONNECT_CANCEL } from "../config/storageKeys.ts";
 import {
   getActiveConnection,
   hasActivePortForwardRuntime,
+  isReconnectRecoveryEligible,
+  nudgePendingReconnect,
   reconcileWithBackend,
+  resetReconnectAttempts,
   setReconnectCallback,
   startAllPortForwards,
   startPortForward,
@@ -186,7 +190,7 @@ test("syncWithBackend subscribes adopted auto-start tunnels for reconnect", asyn
   assert.equal(connection.status, "connecting");
   assert.deepEqual(statuses, [{
     status: "connecting",
-    error: "Reconnecting (1/5)...",
+    error: "Reconnecting (attempt #1, next in 3s)...",
   }]);
 
   statusListener?.("inactive");
@@ -890,6 +894,327 @@ test("inactive backend events remove the runtime tunnel immediately", async () =
   assert.equal(getActiveConnection(disconnectedRule.id), undefined);
 });
 
+test("auto-start rules reconnect after an unexpected inactive event", async (t) => {
+  let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      netcatty: {
+        startPortForward: async () => ({ success: true }),
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_tunnelId: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      },
+    },
+  });
+  const reconnectRule = rule({ id: "inactive-event-reconnect-rule" });
+  setReconnectCallback(async () => ({ success: true }));
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+
+  await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+  statusListener?.("inactive");
+
+  const connection = getActiveConnection(reconnectRule.id);
+  assert.ok(connection?.reconnectTimerCallback);
+  assert.equal(connection.status, "connecting");
+});
+
+for (const disableDuringDelay of [false, true]) {
+  test(`inactive reconnect respects auto-start disabled ${disableDuringDelay ? "during delay" : "before disconnect"}`, async (t) => {
+    let statusListener: ((status: PortForwardingRule["status"]) => void) | undefined;
+    let autoStart = true;
+    let reconnects = 0;
+    const statuses: string[] = [];
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        netcatty: {
+          startPortForward: async () => ({ success: true }),
+          stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+          onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+            statusListener = listener;
+            return () => undefined;
+          },
+        },
+      },
+    });
+    const reconnectRule = rule({ id: `disabled-inactive-${disableDuringDelay}`, autoStart: true });
+    setReconnectCallback(async () => {
+      reconnects += 1;
+      return { success: true };
+    }, () => autoStart);
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(reconnectRule.id);
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await startPortForward(reconnectRule, host(), [], [], [], (status) => statuses.push(status), true);
+    if (!disableDuringDelay) autoStart = false;
+    statusListener?.("inactive");
+    if (disableDuringDelay) {
+      assert.ok(getActiveConnection(reconnectRule.id)?.reconnectTimerCallback);
+      autoStart = false;
+    }
+    t.mock.timers.tick(3000);
+    assert.equal(reconnects, 0);
+    assert.equal(getActiveConnection(reconnectRule.id), undefined);
+    assert.equal(statuses.at(-1), "inactive");
+  });
+}
+
+for (const autoStartAfterReplacement of [false, true]) {
+  test(`stale reconnect leaves a replacement tunnel intact with auto-start ${autoStartAfterReplacement}`, async (t) => {
+    let statusListener: ((status: PortForwardingRule["status"]) => void) | undefined;
+    let autoStart = true;
+    let reconnects = 0;
+    const reconnectRule = rule({ id: `replaced-inactive-${autoStartAfterReplacement}`, autoStart: true });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { netcatty: {
+        startPortForward: async () => ({ success: true }),
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+        listPortForwards: async () => [{ ruleId: reconnectRule.id, tunnelId: "replacement", status: "active", type: "local" }],
+      } },
+    });
+    setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => autoStart);
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(reconnectRule.id);
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const statuses: string[] = [];
+    await startPortForward(reconnectRule, host(), [], [], [], (status) => statuses.push(status), true);
+    statusListener?.("inactive");
+    assert.ok(getActiveConnection(reconnectRule.id)?.reconnectTimerCallback);
+    await reconcileWithBackend();
+    const replacement = getActiveConnection(reconnectRule.id);
+    assert.equal(replacement?.tunnelId, "replacement");
+    const previousStatuses = [...statuses];
+    autoStart = autoStartAfterReplacement;
+    t.mock.timers.tick(3000);
+    assert.equal(getActiveConnection(reconnectRule.id), replacement);
+    assert.equal(reconnects, 0);
+    assert.deepEqual(statuses, previousStatuses);
+    statusListener?.("active");
+    assert.equal(getActiveConnection(reconnectRule.id)?.status, "active");
+  });
+}
+
+test("non-retryable error followed by inactive stops reconnects until explicit restart", async (t) => {
+  let statusListener: ((status: PortForwardingRule["status"], error?: string) => void) | undefined;
+  let reconnects = 0;
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: { netcatty: {
+      startPortForward: async () => ({ success: true }),
+      stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+      onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+        statusListener = listener;
+        return () => undefined;
+      },
+    } },
+  });
+  const reconnectRule = rule({ id: "non-retryable-inactive-rule", autoStart: true });
+  setReconnectCallback(async () => { reconnects += 1; return { success: true }; });
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+  statusListener?.("error", "All configured authentication methods failed");
+  statusListener?.("inactive");
+  t.mock.timers.tick(60_000);
+  assert.equal(reconnects, 0);
+  assert.equal(getActiveConnection(reconnectRule.id), undefined);
+  assert.equal(resetReconnectAttempts(reconnectRule.id), false);
+
+  // An explicit restart clears non-retryable suppression and reconnects on transient drops.
+  await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+  statusListener?.("inactive");
+  t.mock.timers.tick(3_000);
+  assert.equal(reconnects, 1);
+});
+
+for (const rejects of [false, true]) {
+  test(`inactive during failed startup schedules only one retry (${rejects ? "throw" : "reply"})`, async (t) => {
+    let statusListener: ((status: PortForwardingRule["status"]) => void) | undefined;
+    const reconnectRule = rule({ id: `inactive-start-failed-${rejects}`, autoStart: true });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { netcatty: {
+        startPortForward: async () => {
+          getActiveConnection(reconnectRule.id)!.reconnectAttempts = 4;
+          statusListener?.("inactive");
+          if (rejects) throw new Error("SSH connection closed before ready");
+          return { success: false, error: "SSH connection closed before ready" };
+        },
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      } },
+    });
+    let reconnects = 0;
+    setReconnectCallback(async () => { reconnects += 1; return { success: true }; });
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(reconnectRule.id);
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+    assert.equal(getActiveConnection(reconnectRule.id)?.reconnectAttempts, 5);
+    t.mock.timers.tick(47_999);
+    assert.equal(reconnects, 0);
+    t.mock.timers.tick(1);
+    assert.equal(reconnects, 1);
+  });
+}
+
+for (const rejects of [false, true]) {
+  test(`non-retryable failure notification and ${rejects ? "rejection" : "reply"} cannot start a retry cycle`, async (t) => {
+    let statusListener: ((status: PortForwardingRule["status"], error?: string) => void) | undefined;
+    let failWithAuthError = true;
+    const reconnectRule = rule({ id: `non-retryable-double-failure-${rejects}`, autoStart: true });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { netcatty: {
+        startPortForward: async () => {
+          const message = failWithAuthError
+            ? "All configured authentication methods failed"
+            : "SSH connection failed";
+          statusListener?.("error", message);
+          if (rejects) throw new Error(message);
+          return { success: false, error: message };
+        },
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      } },
+    });
+    let reconnects = 0;
+    setReconnectCallback(async () => { reconnects += 1; return { success: true }; });
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(reconnectRule.id);
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+    t.mock.timers.tick(60_000);
+    assert.equal(reconnects, 0);
+    assert.equal(resetReconnectAttempts(reconnectRule.id), false);
+
+    // An explicit restart must still get a new retry cycle if it later fails transiently.
+    failWithAuthError = false;
+    await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+    assert.equal(getActiveConnection(reconnectRule.id)?.reconnectAttempts, 1);
+    t.mock.timers.tick(3_000);
+    assert.equal(reconnects, 1);
+  });
+}
+
+for (const adoption of ["sync", "reconcile"] as const) {
+  test(`${adoption} starts a fresh retry cycle when adopting an active backend tunnel`, async (t) => {
+    const reconnectRule = rule({ id: `non-retryable-adoption-${adoption}`, autoStart: true });
+    const listeners = new Map<string, (status: PortForwardingRule["status"], error?: string) => void>();
+    const backendTunnel = { ruleId: reconnectRule.id, tunnelId: "fresh-backend-tunnel", status: "active" };
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { netcatty: {
+        startPortForward: async () => ({ success: true }),
+        listPortForwards: async () => [backendTunnel],
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (id: string, listener: (status: PortForwardingRule["status"], error?: string) => void) => {
+          listeners.set(id, listener);
+          return () => undefined;
+        },
+      } },
+    });
+    let reconnects = 0;
+    setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(reconnectRule.id);
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+    const oldConnection = getActiveConnection(reconnectRule.id)!;
+    const oldListener = listeners.get(oldConnection.tunnelId)!;
+    oldListener("error", "All configured authentication methods failed");
+    oldListener("inactive");
+    assert.equal(getActiveConnection(reconnectRule.id), undefined);
+
+    if (adoption === "sync") await syncWithBackend({ shouldReconnect: () => true });
+    else await reconcileWithBackend();
+    assert.equal(resetReconnectAttempts(reconnectRule.id), false);
+    const replacement = getActiveConnection(reconnectRule.id)!;
+    assert.equal(replacement.tunnelId, backendTunnel.tunnelId);
+    // Stale error from the old tunnel must not disrupt the adopted tunnel.
+    oldListener("error", "All configured authentication methods failed");
+    assert.equal(getActiveConnection(reconnectRule.id), replacement);
+    listeners.get(backendTunnel.tunnelId)!("inactive");
+    assert.equal(getActiveConnection(reconnectRule.id)?.reconnectAttempts, 1);
+    t.mock.timers.tick(3_000);
+    assert.equal(reconnects, 1);
+  });
+}
+
+for (const adoption of ["sync", "reconcile"] as const) {
+  for (const rejects of [false, true]) {
+    test(`${adoption} preserves non-retryable stop if backend adoption ${rejects ? "rejects" : "finds a stopped tunnel"}`, async (t) => {
+      const reconnectRule = rule({ id: `failed-adoption-${adoption}-${rejects}`, autoStart: true });
+      const listeners = new Map<string, (status: PortForwardingRule["status"], error?: string) => void>();
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: { netcatty: {
+          startPortForward: async () => ({ success: true }),
+          listPortForwards: async () => [{ ruleId: reconnectRule.id, tunnelId: "stopped-before-subscribe", status: "active" }],
+          subscribePortForward: async () => {
+            if (rejects) throw new Error("backend unavailable during adoption");
+            return { tunnelId: "stopped-before-subscribe", status: "inactive" };
+          },
+          stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+          onPortForwardStatus: (id: string, listener: (status: PortForwardingRule["status"], error?: string) => void) => {
+            listeners.set(id, listener);
+            return () => undefined;
+          },
+        } },
+      });
+      let reconnects = 0;
+      setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+      t.after(async () => {
+        setReconnectCallback(null);
+        await stopAndCleanupRuleAndWait(reconnectRule.id);
+      });
+      t.mock.timers.enable({ apis: ["setTimeout"] });
+      await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+      const oldTunnelId = getActiveConnection(reconnectRule.id)!.tunnelId;
+      listeners.get(oldTunnelId)!("error", "All configured authentication methods failed");
+      listeners.get(oldTunnelId)!("inactive");
+      assert.equal(getActiveConnection(reconnectRule.id), undefined);
+      if (adoption === "sync") await syncWithBackend({ shouldReconnect: () => true });
+      else await reconcileWithBackend();
+      // Even if a late inactive event arrives on the failed adoption, it must not schedule a retry.
+      listeners.get("stopped-before-subscribe")?.("inactive");
+      t.mock.timers.tick(60_000);
+      assert.equal(reconnects, 0);
+      assert.equal(isReconnectRecoveryEligible(reconnectRule.id), false);
+    });
+  }
+}
+
 test("inactive close events preserve an already scheduled reconnect", async (t) => {
   let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
   Object.defineProperty(globalThis, "window", {
@@ -919,6 +1244,14 @@ test("inactive close events preserve an already scheduled reconnect", async (t) 
   assert.ok(scheduled?.reconnectTimerCallback);
   assert.equal(scheduled.status, "connecting");
 
+  const pendingRetry = scheduled.reconnectTimerCallback;
+  statusListener?.("error", "connection closed");
+  assert.equal(scheduled.status, "connecting");
+  assert.equal(scheduled.error, "Reconnecting (attempt #1, next in 3s)...");
+  assert.equal(scheduled.reconnectTimerCallback, pendingRetry);
+  assert.deepEqual((await reconcileWithBackend()).gone, []);
+  assert.equal(getActiveConnection(reconnectRule.id), scheduled);
+
   statusListener?.("inactive");
 
   assert.equal(getActiveConnection(reconnectRule.id), scheduled);
@@ -929,6 +1262,297 @@ test("inactive close events preserve an already scheduled reconnect", async (t) 
 
   assert.equal(getActiveConnection(reconnectRule.id), scheduled);
   assert.ok(scheduled.reconnectTimerCallback);
+});
+
+test("transient disconnects use capped exponential backoff and survive beyond 5 attempts", async (t) => {
+  let dialCount = 0;
+  let succeedOnDial = 8; // Initial dial (1) + 6 failed retries (2..7) -> 7th retry (dial 8) succeeds!
+  let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+  const statuses: Array<{ status: PortForwardingRule["status"]; error?: string }> = [];
+  const reconnectRule = rule({ id: "backoff-survival-rule", autoStart: true });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      netcatty: {
+        startPortForward: async () => {
+          dialCount += 1;
+          if (dialCount < succeedOnDial) {
+            statusListener?.("error", "connect ECONNREFUSED 10.0.0.1:22");
+            return { success: false, error: "connect ECONNREFUSED 10.0.0.1:22" };
+          }
+          statusListener?.("active");
+          return { success: true };
+        },
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      },
+    },
+  });
+  setReconnectCallback(
+    async (_ruleId, onStatusChange) =>
+      startPortForward(reconnectRule, host(), [], [], [], onStatusChange, true),
+    () => true,
+  );
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  const onStatusChange = (status: PortForwardingRule["status"], error?: string) => {
+    statuses.push({ status, error });
+  };
+  await startPortForward(reconnectRule, host(), [], [], [], onStatusChange, true);
+  assert.equal(dialCount, 1);
+
+  const expectedDelaysMs = [3_000, 6_000, 12_000, 24_000, 48_000, 60_000, 60_000];
+  for (let i = 0; i < expectedDelaysMs.length; i += 1) {
+    const attempt = i + 1;
+    const delayMs = expectedDelaysMs[i]!;
+    const conn = getActiveConnection(reconnectRule.id);
+    assert.equal(conn?.reconnectAttempts, attempt);
+    assert.equal(conn?.error, `Reconnecting (attempt #${attempt}, next in ${delayMs / 1000}s)...`);
+
+    t.mock.timers.tick(delayMs - 1);
+    assert.equal(dialCount, attempt);
+    t.mock.timers.tick(1);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(dialCount, attempt + 1);
+  }
+
+  // Attempt #7 (dial #8) succeeded after >3 minutes of simulated outage!
+  const recovered = getActiveConnection(reconnectRule.id);
+  assert.equal(recovered?.status, "active");
+  assert.equal(recovered?.reconnectAttempts, 0);
+  assert.equal(recovered?.reconnectTimerCallback, undefined);
+
+  // A subsequent disconnect starts fresh at attempt #1 (3s).
+  succeedOnDial = 99;
+  statusListener?.("error", "read ECONNRESET");
+  const afterDrop = getActiveConnection(reconnectRule.id);
+  assert.equal(afterDrop?.reconnectAttempts, 1);
+  assert.equal(afterDrop?.error, "Reconnecting (attempt #1, next in 3s)...");
+  assert.equal(statuses.at(-1)?.error, "Reconnecting (attempt #1, next in 3s)...");
+});
+
+for (const errorMessage of [
+  "All configured authentication methods failed",
+  "Host denied (verification failed)",
+  "Host key rejected for bastion.example.com",
+  "listen EADDRINUSE: address already in use 127.0.0.1:18080",
+  "Saved credentials cannot be decrypted on this device. Open host settings and re-enter them.",
+]) {
+  test(`non-retryable error stops immediately on attempt 1: ${errorMessage}`, async (t) => {
+    let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+    let reconnects = 0;
+    const statuses: Array<{ status: PortForwardingRule["status"]; error?: string }> = [];
+    const reconnectRule = rule({ id: `non-retryable-${errorMessage.slice(0, 16)}`, autoStart: true });
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        netcatty: {
+          startPortForward: async () => {
+            statusListener?.("error", errorMessage);
+            return { success: false, error: errorMessage };
+          },
+          stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+          onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+            statusListener = listener;
+            return () => undefined;
+          },
+        },
+      },
+    });
+    setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(reconnectRule.id);
+    });
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+
+    const result = await startPortForward(
+      reconnectRule,
+      host(),
+      [],
+      [],
+      [],
+      (status, error) => statuses.push({ status, error }),
+      true,
+    );
+
+    assert.equal(result.success, false);
+    assert.equal(getActiveConnection(reconnectRule.id), undefined);
+    assert.equal(statuses.at(-1)?.status, "error");
+    assert.equal(statuses.at(-1)?.error, errorMessage);
+    assert.equal(resetReconnectAttempts(reconnectRule.id), false);
+    t.mock.timers.tick(120_000);
+    assert.equal(reconnects, 0);
+  });
+}
+
+test("non-retryable start failure cancels an earlier inactive-scheduled timer", async (t) => {
+  let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+  let reconnects = 0;
+  const statuses: Array<{ status: PortForwardingRule["status"]; error?: string }> = [];
+  const reconnectRule = rule({ id: "out-of-order-auth-failure", autoStart: true });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      netcatty: {
+        startPortForward: async () => {
+          statusListener?.("inactive");
+          return { success: false, error: "All configured authentication methods failed" };
+        },
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      },
+    },
+  });
+  setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  await startPortForward(
+    reconnectRule,
+    host(),
+    [],
+    [],
+    [],
+    (status, error) => statuses.push({ status, error }),
+    true,
+  );
+
+  assert.equal(getActiveConnection(reconnectRule.id), undefined);
+  assert.equal(statuses.at(-1)?.status, "error");
+  t.mock.timers.tick(120_000);
+  assert.equal(reconnects, 0);
+});
+
+test("manual stop cancels a pending backoff timer and never resurrects the tunnel", async (t) => {
+  let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+  let reconnects = 0;
+  const reconnectRule = rule({ id: "manual-stop-cancels-backoff", autoStart: true });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      netcatty: {
+        startPortForward: async () => ({ success: true }),
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      },
+    },
+  });
+  setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+  getActiveConnection(reconnectRule.id)!.reconnectAttempts = 5;
+  statusListener?.("error", "read ECONNRESET");
+  assert.equal(getActiveConnection(reconnectRule.id)?.reconnectAttempts, 6);
+  assert.ok(getActiveConnection(reconnectRule.id)?.reconnectTimerCallback);
+
+  const stopResult = await stopPortForward(reconnectRule.id, () => undefined);
+  assert.equal(stopResult.success, true);
+  assert.equal(getActiveConnection(reconnectRule.id), undefined);
+  assert.equal(nudgePendingReconnect(reconnectRule.id), false);
+
+  t.mock.timers.tick(120_000);
+  assert.equal(reconnects, 0);
+});
+
+test("duplicate failure callbacks for one connection epoch schedule only one timer", async (t) => {
+  let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+  let reconnects = 0;
+  const reconnectRule = rule({ id: "dedup-single-epoch-failure", autoStart: true });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      netcatty: {
+        startPortForward: async () => {
+          statusListener?.("error", "read ECONNRESET");
+          statusListener?.("error", "connection closed");
+          statusListener?.("inactive");
+          throw new Error("read ECONNRESET");
+        },
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      },
+    },
+  });
+  setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+  const conn = getActiveConnection(reconnectRule.id);
+  assert.equal(conn?.reconnectAttempts, 1);
+  assert.equal(conn?.error, "Reconnecting (attempt #1, next in 3s)...");
+  t.mock.timers.tick(60_000);
+  assert.equal(reconnects, 1);
+});
+
+test("nudgePendingReconnect fires a long backoff timer immediately and resets cleanly", async (t) => {
+  let statusListener: ((status: PortForwardingRule["status"], error?: string | null) => void) | undefined;
+  let reconnects = 0;
+  const reconnectRule = rule({ id: "nudge-long-backoff", autoStart: true });
+  Object.defineProperty(globalThis, "window", {
+    configurable: true,
+    value: {
+      netcatty: {
+        startPortForward: async () => ({ success: true }),
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+        onPortForwardStatus: (_id: string, listener: typeof statusListener) => {
+          statusListener = listener;
+          return () => undefined;
+        },
+      },
+    },
+  });
+  setReconnectCallback(async () => { reconnects += 1; return { success: true }; }, () => true);
+  t.after(async () => {
+    setReconnectCallback(null);
+    await stopAndCleanupRuleAndWait(reconnectRule.id);
+  });
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  await startPortForward(reconnectRule, host(), [], [], [], () => undefined, true);
+  getActiveConnection(reconnectRule.id)!.reconnectAttempts = 5;
+  statusListener?.("error", "connect ENETUNREACH");
+  assert.equal(getActiveConnection(reconnectRule.id)?.reconnectAttempts, 6);
+  assert.equal(isReconnectRecoveryEligible(reconnectRule.id), true);
+
+  assert.equal(resetReconnectAttempts(reconnectRule.id), true);
+  assert.equal(getActiveConnection(reconnectRule.id)?.reconnectAttempts, 0);
+  assert.equal(nudgePendingReconnect(reconnectRule.id), true);
+  assert.equal(reconnects, 1);
+  assert.equal(nudgePendingReconnect(reconnectRule.id), false);
+
+  // Old 60s timer must have been cancelled so it does not double-fire.
+  t.mock.timers.tick(60_000);
+  assert.equal(reconnects, 1);
 });
 
 test("startPortForward adopts a tunnel reused by the backend", async () => {
@@ -1321,6 +1945,32 @@ test("startPortForward forwards target and jump-host timeouts", async () => {
   assert.equal(jumpHosts[0]?.requiresMfa, true);
   assert.equal(jumpHosts[0]?.sshTcpConnectTimeoutMs, 75_000);
   assert.equal(jumpHosts[0]?.sshAuthReadyTimeoutMs, 360_000);
+});
+
+test("startPortForward does not send a saved single-channel host flag", async () => {
+  const bridge = installBridgeStub();
+  const result = await startPortForward(
+    rule({ id: "rule-single-channel" }),
+    { ...host(), singleChannelSsh: true } as Host,
+    [],
+    [],
+    [],
+    () => {},
+  );
+  assert.equal(result.success, true);
+  assert.equal(bridge.getOptions()?.singleChannelSsh, undefined);
+
+  const plain = installBridgeStub();
+  const plainResult = await startPortForward(
+    rule({ id: "rule-plain" }),
+    host(),
+    [],
+    [],
+    [],
+    () => {},
+  );
+  assert.equal(plainResult.success, true);
+  assert.equal(plain.getOptions()?.singleChannelSsh, undefined);
 });
 
 test("startPortForward rejects missing proxy identities before starting", async () => {
@@ -2123,3 +2773,45 @@ test("startAllPortForwards skips tracked error runtimes and stopAll stops them",
   stopAndCleanupRule("bulk-idle-after-error");
   await new Promise<void>((resolve) => setImmediate(resolve));
 });
+
+for (const type of ["local", "remote", "dynamic"] as const) {
+  test(`${type} reconnect follows live rule choices and respects manual stop`, async (t) => {
+    const liveRule = rule({ id: `reconnect-choice-${type}`, type, autoStart: true });
+    let listener: ((status: PortForwardingRule["status"], error?: string) => void) | undefined;
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: { netcatty: {
+        startPortForward: async () => ({ success: true }),
+        onPortForwardStatus: (_id: string, callback: typeof listener) => {
+          listener = callback;
+          return () => undefined;
+        },
+        stopPortForwardByRuleId: async () => ({ stopped: 1, failed: 0, errors: [] }),
+      } },
+    });
+    setReconnectCallback(async () => ({ success: true }), () => isPortForwardingAutoReconnectEnabled(liveRule));
+    t.after(async () => {
+      setReconnectCallback(null);
+      await stopAndCleanupRuleAndWait(liveRule.id);
+    });
+    const start = async () => {
+      await startPortForward(liveRule, host(), [], [], [], () => undefined,
+        isPortForwardingAutoReconnectEnabled(liveRule));
+      listener?.("active");
+    };
+    // Legacy auto-start still reconnects, until explicitly turned off while active.
+    await start();
+    liveRule.autoReconnect = false;
+    listener?.("error", "network dropped");
+    assert.equal(getActiveConnection(liveRule.id)?.reconnectTimerCallback, undefined);
+    await stopAndCleanupRuleAndWait(liveRule.id);
+    // Enabling reconnect while active takes effect without restarting the tunnel.
+    liveRule.autoStart = false;
+    await start();
+    liveRule.autoReconnect = true;
+    listener?.("error", "network dropped");
+    assert.ok(getActiveConnection(liveRule.id)?.reconnectTimerCallback);
+    await stopPortForward(liveRule.id, () => undefined);
+    assert.equal(getActiveConnection(liveRule.id)?.reconnectTimerCallback, undefined);
+  });
+}

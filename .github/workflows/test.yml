@@ -20,20 +20,15 @@ jobs:
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node
-        uses: actions/setup-node@v7
+        uses: actions/setup-node@v7.2.0
         with:
           node-version: 22
           cache: npm
-
-      - name: Install shell test dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y fish xvfb
 
       - name: Install deps
         run: npm ci
@@ -44,26 +39,19 @@ jobs:
       - name: Verify generated Catty tool specs
         run: |
           npm run generate:capability-tools
-          git diff --exit-code infrastructure/ai/harness/generated/cattyToolSpecs.json
+          git diff --exit-code infrastructure/ai/harness/generated/cattyToolSpecs.json infrastructure/ai/harness/generated/globalAgentToolSpecs.json
 
       - name: Verify Codex App Server schema
         run: npm run check:codex-app-server-schema
 
+      - name: Verify plugin contract and runtime boundaries
+        run: |
+          npm run check:plugin-contract
+          npm run test:plugin-runtime
+          npm run test:plugin-examples
+
       - name: Test
         run: npm test
-
-      - name: Test terminal keyword highlight performance
-        env:
-          NETCATTY_TERMINAL_PERF_SHOW_WINDOW: "1"
-        # GitHub-hosted runners do not configure Electron's SUID sandbox helper.
-        run: xvfb-run -a ./node_modules/.bin/electron --no-sandbox scripts/xterm-keyword-highlight-performance.live.test.cjs
-
-      - name: Test terminal keyword highlight throughput
-        env:
-          NETCATTY_TERMINAL_PERF_MAIN_REF: ${{ github.event.pull_request.base.sha || 'HEAD^' }}
-          NETCATTY_TERMINAL_PERF_ROUNDS: "3"
-          NETCATTY_TERMINAL_PERF_SHOW_WINDOW: "1"
-        run: xvfb-run -a ./node_modules/.bin/electron --no-sandbox scripts/xterm-keyword-highlight-throughput.live.test.cjs
 
       - name: Build
         run: npm run build

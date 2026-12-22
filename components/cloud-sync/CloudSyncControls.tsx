@@ -22,7 +22,9 @@ import {
     Loader2,
     RefreshCw,
     Settings,
-    Shield,
+    FolderLock,
+    KeyRound,
+    Lock,
     ShieldCheck,
     X,
 } from 'lucide-react';
@@ -35,6 +37,7 @@ import { useCloudSync } from '../../application/state/useCloudSync';
 import { type CloudProvider, type ConflictInfo, type SyncChangeEntityKey, type SyncEntityChangeCounts, formatLastSync } from '../../domain/sync';
 import { cn } from '../../lib/utils';
 import { Button } from '../ui/button';
+import { Dialog, DialogTrigger } from '../ui/dialog';
 import { ConfirmDialog } from '../ui/confirm-dialog';
 import { Input } from '../ui/input';
 import { Label } from '../ui/label';
@@ -119,10 +122,45 @@ export const StatusDot: React.FC<StatusDotProps> = ({ status, className }) => {
 // ============================================================================
 
 interface GatekeeperScreenProps {
-    onSetupComplete: () => void;
+    children: React.ReactNode;
 }
 
-export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ onSetupComplete }) => {
+export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ children }) => {
+    const { t } = useI18n();
+    const [settingUp, setSettingUp] = useState(false);
+    const [historyOpen, setHistoryOpen] = useState(false);
+
+    // Unmount the form on cancel so drafts and password visibility are discarded.
+    if (settingUp) return <MasterKeyForm onCancel={() => setSettingUp(false)} />;
+
+    return (
+        <div className="flex flex-col items-center px-4 py-11 text-center">
+            <div className="relative mb-5 flex size-20 items-center justify-center rounded-full bg-primary/10 text-primary">
+                <Cloud size={44} strokeWidth={1.7} />
+                <span className="absolute bottom-0 right-0 flex size-8 items-center justify-center rounded-xl border-2 border-background bg-primary text-primary-foreground">
+                    <Lock size={16} />
+                </span>
+            </div>
+            <h2 className="mb-2 text-xl font-semibold">{t('cloudSync.gate.title')}</h2>
+            <p className="mb-6 max-w-md text-balance text-sm text-muted-foreground">{t('cloudSync.gate.intro')}</p>
+            <Button className="gap-2" onClick={() => setSettingUp(true)}>
+                <KeyRound size={16} />
+                {t('cloudSync.gate.start')}
+            </Button>
+            <Dialog open={historyOpen} onOpenChange={setHistoryOpen}>
+                <DialogTrigger asChild>
+                    <Button variant="ghost" size="sm" className="mt-2 gap-2 text-muted-foreground">
+                        <FolderLock size={16} />
+                        {t('cloudSync.localBackups.title')}
+                    </Button>
+                </DialogTrigger>
+                {historyOpen && children}
+            </Dialog>
+        </div>
+    );
+};
+
+const MasterKeyForm: React.FC<{ onCancel: () => void }> = ({ onCancel }) => {
     const { t } = useI18n();
     const { setupMasterKey } = useCloudSync();
     const [password, setPassword] = useState('');
@@ -151,7 +189,7 @@ export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ onSetupCompl
 
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
-        if (!canSubmit) return;
+        if (!canSubmit || isLoading) return;
 
         setIsLoading(true);
         setError(null);
@@ -159,7 +197,6 @@ export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ onSetupCompl
         try {
             await setupMasterKey(password, confirmPassword);
             toast.success(t('cloudSync.gate.enabledToast'));
-            onSetupComplete();
         } catch (err) {
             setError(err instanceof Error ? err.message : t('cloudSync.gate.setupFailed'));
         } finally {
@@ -168,21 +205,15 @@ export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ onSetupCompl
     };
 
     return (
-        <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
-            <div className="w-20 h-20 rounded-full bg-primary/10 flex items-center justify-center mb-6">
-                <Shield className="w-10 h-10 text-primary" />
-            </div>
-
-            <h2 className="text-xl font-semibold mb-2">{t('cloudSync.gate.title')}</h2>
-            <p className="text-sm text-muted-foreground max-w-md mb-8">
-                {t('cloudSync.gate.desc')}
-            </p>
-
+        <div className="flex flex-col items-center px-4 py-4 text-center">
+            <h2 className="mb-2 text-xl font-semibold">{t('cloudSync.gate.start')}</h2>
+            <p className="mb-5 max-w-md text-sm text-muted-foreground">{t('cloudSync.gate.desc')}</p>
             <form onSubmit={handleSubmit} className="w-full max-w-sm space-y-4">
                 <div className="space-y-2">
                     <Label className="text-left block">{t('cloudSync.gate.masterKey')}</Label>
                     <div className="relative">
                         <Input
+                            autoFocus
                             type={showPassword ? 'text' : 'password'}
                             value={password}
                             onChange={(e) => setPassword(e.target.value)}
@@ -191,6 +222,8 @@ export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ onSetupCompl
                         />
                         <button
                             type="button"
+                            aria-label={t('cloudSync.unlock.showKey')}
+                            aria-pressed={showPassword}
                             onClick={() => setShowPassword(!showPassword)}
                             className="absolute right-2 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                         >
@@ -256,6 +289,9 @@ export const GatekeeperScreen: React.FC<GatekeeperScreenProps> = ({ onSetupCompl
                     )}
                     {t('cloudSync.gate.enableVault')}
                 </Button>
+                <Button type="button" variant="ghost" className="w-full" disabled={isLoading} onClick={onCancel}>
+                    {t('common.cancel')}
+                </Button>
             </form>
         </div>
     );
@@ -279,7 +315,7 @@ interface ProviderCardProps {
     onEdit?: () => void;
     onConnect: () => void;
     onCancelConnect?: () => void;
-    onDisconnect: () => void;
+    onDisconnect: () => void | Promise<void>;
     onSync: () => void;
     extraActions?: React.ReactNode;
 }
@@ -304,6 +340,7 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
 }) => {
     const { t } = useI18n();
     const [disconnectConfirmOpen, setDisconnectConfirmOpen] = useState(false);
+    const [disconnecting, setDisconnecting] = useState(false);
     const formatLastSyncLabel = (timestamp?: number): string => {
         if (!timestamp) return t('cloudSync.lastSync.never');
         const now = Date.now();
@@ -411,10 +448,12 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
                             size="sm"
                             variant="ghost"
                             onClick={() => setDisconnectConfirmOpen(true)}
-                            className="text-muted-foreground hover:text-red-500"
+                            disabled={disconnecting}
+                            className="gap-1 text-muted-foreground hover:text-red-500"
                             aria-label={t('cloudSync.provider.disconnect')}
                         >
                             <CloudOff size={14} />
+                            {t('cloudSync.provider.disconnect')}
                         </Button>
                     </>
                 ) : isConnecting && onCancelConnect ? (
@@ -445,10 +484,25 @@ export const ProviderCard: React.FC<ProviderCardProps> = ({
                 message={t('cloudSync.provider.disconnect.confirmMessage', { name })}
                 confirmLabel={t('cloudSync.provider.disconnect.confirmAction')}
                 destructive
-                onOpenChange={setDisconnectConfirmOpen}
+                busy={disconnecting}
+                onOpenChange={(open) => {
+                    if (!disconnecting) setDisconnectConfirmOpen(open);
+                }}
                 onConfirm={() => {
-                    setDisconnectConfirmOpen(false);
-                    onDisconnect();
+                    setDisconnecting(true);
+                    void Promise.resolve()
+                        .then(() => onDisconnect())
+                        .then(() => {
+                            setDisconnectConfirmOpen(false);
+                            toast.info(t('cloudSync.provider.disconnect.cloudRemains', { name }), {
+                                title: t('cloudSync.provider.disconnect.toastTitle'),
+                                duration: 8000,
+                            });
+                        })
+                        .catch(() => {
+                            toast.error(t('cloudSync.provider.disconnect.failed', { name }));
+                        })
+                        .finally(() => setDisconnecting(false));
                 }}
             />
         </div>
@@ -557,7 +611,10 @@ const CONFLICT_ENTITY_LABEL_KEYS: Record<SyncChangeEntityKey, string> = {
     customGroups: 'cloudSync.conflict.entity.customGroups',
     snippetPackages: 'cloudSync.conflict.entity.snippetPackages',
     portForwardingRules: 'cloudSync.conflict.entity.portForwardingRules',
+    browserBookmarks: 'cloudSync.conflict.entity.browserBookmarks',
     groupConfigs: 'cloudSync.conflict.entity.groupConfigs',
+    monitorPanels: 'monitor.title',
+    aiSessions: 'cloudSync.aiSessions.title',
     settings: 'cloudSync.conflict.entity.settings',
 };
 

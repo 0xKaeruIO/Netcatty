@@ -1,14 +1,20 @@
 import { MouseEvent,useCallback,useEffect,useMemo,useRef,useState } from 'react';
+import { flushSync } from 'react-dom';
 import { ConnectionLog,Host,SerialConfig,Snippet,TerminalSession,Workspace,WorkspaceNode,WorkspaceViewMode } from '../../domain/models';
 import { addLogView, getLogViewTabId, removeLogView, type LogView } from './logViewState';
 import {
   createHostTerminalSession,
   createLocalTerminalSession,
   createOrgShareGuestSession,
+  createRemoteDesktopSession,
   createSerialTerminalSession,
   createWorkspaceHostTerminalSession,
   type LocalTerminalOptions,
 } from './sessionFactories';
+import {
+  isRemoteDesktopProtocol,
+  type RemoteDesktopProtocol,
+} from '../../domain/remoteDesktop';
 import { isScriptSnippet } from '../../domain/snippetScript.ts';
 import {
 appendPaneToWorkspaceRoot,
@@ -19,25 +25,35 @@ createWorkspaceFromSessionIds,
 FocusDirection,
 getNextFocusSessionId,
 insertPaneIntoWorkspace,
+movePaneInWorkspace,
 pruneWorkspaceNode,
 reorderWorkspaceFocusSessionOrder,
+setWorkspaceFocusedSessionId,
 SplitDirection,
 SplitHint,
 updateWorkspaceSplitSizes,
+  invertSplitPosition,
 } from '../../domain/workspace';
 import { clearSessionFontSizeOverride as clearSessionFontSizeOverrideFields } from '../../domain/terminalAppearance';
+import {
+  composeSendTargetAfterToolbarToggle,
+  flipComposeSendTarget,
+} from '../../domain/terminalBroadcast';
 import { buildOrderedWorkTabIds, reorderWorkTabIds } from '../app/workTabSurface';
 import { activeTabStore } from './activeTabStore';
 import {
   publishSessionCodingCliProvider,
   publishSessionDynamicTitle,
+  publishSessionPromptHost,
   sessionPresentationStore,
 } from './sessionPresentationStore';
 import {
   closeSessionsState,
   detachSessionFromWorkspaceState,
-  replaceDissolvedWorkspaceTabOrder,
+  resolveActiveTabAfterCloseWorkspace,
 } from './sessionWorkspaceDetach';
+import { getAISessionsSnapshot } from './aiSessionsStore';
+import { getPersistedAiSessionsSnapshot } from './aiStateSnapshots';
 import {
   createCopiedTerminalSessionClone,
   createSplitTerminalSessionClone,
@@ -47,7 +63,42 @@ import {
   LOCAL_STORAGE_ADAPTER_CHANGED_EVENT,
   localStorageAdapter,
 } from '../../infrastructure/persistence/localStorageAdapter';
-import { netcattyBridge } from '../../infrastructure/services/netcattyBridge';
+import {
+  netcattyBridge,
+  type RemoteDesktopBridgeApi,
+  type RemoteDesktopCertDecisionValue,
+  type RemoteDesktopCertVerifyEvent,
+  type RemoteDesktopKeyboardGrabChangedEvent,
+  type RemoteDesktopLocalDisplay,
+  type RemoteDesktopOpenSystemClientOptions,
+  type RemoteDesktopRdpdrDriveConfig,
+  type RemoteDesktopRdpdrPickFolderResult,
+  type RemoteDesktopRdpdrRegisterDrivesResult,
+  type RemoteDesktopRdpdrRequest,
+  type RemoteDesktopRdpdrResponse,
+  type RemoteDesktopStartOptions,
+  type RemoteDesktopStatsEvent,
+} from '../../infrastructure/services/netcattyBridge';
+
+export type {
+  RemoteDesktopBridgeApi,
+  RemoteDesktopCertDecisionValue,
+  RemoteDesktopCertVerifyEvent,
+  RemoteDesktopKeyboardGrabChangedEvent,
+  RemoteDesktopLocalDisplay,
+  RemoteDesktopOpenSystemClientOptions,
+  RemoteDesktopRdpdrDriveConfig,
+  RemoteDesktopRdpdrPickFolderResult,
+  RemoteDesktopRdpdrRegisterDrivesResult,
+  RemoteDesktopRdpdrRequest,
+  RemoteDesktopRdpdrResponse,
+  RemoteDesktopStartOptions,
+  RemoteDesktopStatsEvent,
+};
+
+export function getRemoteDesktopBridge(): RemoteDesktopBridgeApi | undefined {
+  return netcattyBridge.get()?.remoteDesktop;
+}
 import { sessionRestoreStorage } from './sessionRestoreStorage';
 import {
   buildAndWriteSessionRestorePayload,
@@ -68,6 +119,18 @@ import {
 } from '../../domain/sessionTabTitle';
 import { cleanupClosedTerminalSessions } from './aiStateSnapshots';
 import { clearGuestShare, isOrgShareGuestSession } from './orgCenterShareStore';
+import { captureClosingTerminalSessions } from './terminalSessionCloseCapture';
+import { syncSessionHostLabels } from '../../domain/syncSessionHostLabels';
+import {
+  createClosedSessionEntry,
+  createClosedWorkspaceEntry,
+  materializeClosedTabEntry,
+  popClosedTabEntry,
+  pushClosedTabEntry,
+  type ClosedTabEntry,
+  type ReopenClosedTabMaterialized,
+} from '../../domain/closedTabHistory';
+import { useVaultSnapshotField } from './vaultSnapshotStore';
 
 function leaveOrgShareGuestSessions(sessionIds: readonly string[]): void {
   const bridge = netcattyBridge.get();
@@ -112,17 +175,38 @@ export function appendWorkspaceRootPaneIfMissing(
   workspaceId: string,
   sessionId: string,
   direction: SplitDirection = 'vertical',
+  focus = true,
 ): Workspace[] {
   return workspaces.map(ws => {
     if (ws.id !== workspaceId) return ws;
     if (collectSessionIds(ws.root).includes(sessionId)) {
-      return ws.focusedSessionId === sessionId ? ws : { ...ws, focusedSessionId: sessionId };
+      return !focus || ws.focusedSessionId === sessionId ? ws : { ...ws, focusedSessionId: sessionId };
     }
     return {
       ...ws,
       root: appendPaneToWorkspaceRoot(ws.root, sessionId, direction),
-      focusedSessionId: sessionId,
+      focusedSessionId: focus ? sessionId : ws.focusedSessionId,
     };
+  });
+}
+
+/**
+ * Issue #4037: rearrange an existing member pane within its own workspace.
+ * Only `workspaces[].root` shape changes — session ids, tab order, focus
+ * fields and every AI binding (anchorChatId / activeSessionIdMap scopes) are
+ * untouched, because the moved session keeps its id and its workspaceId.
+ */
+export function moveWorkspacePaneInWorkspaces(
+  workspaces: Workspace[],
+  workspaceId: string,
+  sessionId: string,
+  hint: SplitHint,
+): Workspace[] {
+  return workspaces.map(ws => {
+    if (ws.id !== workspaceId) return ws;
+    if (!collectSessionIds(ws.root).includes(sessionId)) return ws;
+    const nextRoot = movePaneInWorkspace(ws.root, sessionId, hint);
+    return nextRoot === ws.root ? ws : { ...ws, root: nextRoot };
   });
 }
 
@@ -246,11 +330,23 @@ export const useSessionState = ({
   const [tabOrder, setTabOrder] = useState<string[]>(initialRestoreState.tabOrder);
   // Broadcast mode: stores workspace IDs that have broadcast enabled
   const [broadcastWorkspaceIds, setBroadcastWorkspaceIds] = useState<Set<string>>(new Set());
+  // Compose-bar send target. Toolbar toggles reset it; the compose bar can
+  // then flip it without changing keystroke fan-out.
+  const [composeSendAllWorkspaceIds, setComposeSendAllWorkspaceIds] = useState<Set<string>>(new Set());
+  // Global broadcast mode: enables broadcast for all orphan sessions (not in workspaces)
+  const [globalBroadcastEnabled, setGlobalBroadcastEnabled] = useState<boolean>(false);
+  const [globalComposeSendToAll, setGlobalComposeSendToAll] = useState<boolean>(false);
   // Log views: stores open log replay tabs
   const [logViews, setLogViews] = useState<LogView[]>([]);
+  const logViewsRef = useRef(logViews);
+  logViewsRef.current = logViews;
   const [restorePreviousSessionRevision, setRestorePreviousSessionRevision] = useState(0);
   const sessionsRef = useRef(sessions);
   const tabOrderRef = useRef(tabOrder);
+  // Bounded in-memory LIFO stack of recently closed standalone tabs and split
+  // workspaces (Cmd/Ctrl+Shift+T). Kept in a ref so closing tabs adds no extra
+  // React re-renders and never persists ephemeral/session data to localStorage.
+  const closedTabHistoryRef = useRef<ClosedTabEntry[]>([]);
   const scheduleSessionRestorePersistRef = useRef<() => void>(() => {});
   const sessionRestoreCwdByIdRef = useRef(
     new Map(
@@ -277,6 +373,20 @@ export const useSessionState = ({
       activeTabStore.setActiveTabId(initialRestoreState.activeTabId);
     }
   }, [initialRestoreState.activeTabId]);
+
+  // Keep open sessions' connection label in sync with the vault. Sessions
+  // snapshot `hostLabel` at connect time, so renaming a host would otherwise
+  // leave its already-open tabs (and merged-workspace titles derived from
+  // those labels) showing the old name until the session is closed. The
+  // generated-title sync effect below re-runs on this session change and
+  // refreshes synthesized workspace titles too.
+  const vaultHosts = useVaultSnapshotField('hosts');
+  useEffect(() => {
+    if (vaultHosts.length === 0) return;
+    // The helper returns the same array reference when nothing changed, so
+    // React bails out of the state update.
+    setSessions(prev => syncSessionHostLabels(prev, vaultHosts));
+  }, [vaultHosts]);
 
   // Keep generated merged-workspace titles (e.g. "01/02" after dragging tab
   // "02" onto "01") synchronized with the workspace's current membership and
@@ -511,6 +621,14 @@ export const useSessionState = ({
     publishSessionDynamicTitle(sessionId, nextTitle);
   }, []);
 
+  const updateSessionPromptHost = useCallback((
+    sessionId: string,
+    hostname: string | null,
+    options?: { fromJumpServer?: boolean },
+  ) => {
+    publishSessionPromptHost(sessionId, hostname?.trim() || null, options);
+  }, []);
+
   const updateSessionCodingCliProvider = useCallback((
     sessionId: string,
     providerId: CodingCliProviderId | null,
@@ -534,12 +652,29 @@ export const useSessionState = ({
     return sessionId;
   }, [setActiveTabId]);
 
-  const connectToHost = useCallback((host: Host, options?: { hidden?: boolean }) => {
+  const connectToHost = useCallback((host: Host, options?: { hidden?: boolean; externalMcp?: boolean }) => {
     const hidden = options?.hidden === true;
-    const newSession = createHostTerminalSession(crypto.randomUUID(), host);
-    const sessionToAdd = hidden ? { ...newSession, hiddenFromTabs: true } : newSession;
-    setSessions(prev => [...prev, sessionToAdd]);
-    if (!hidden) setActiveTabId(newSession.id);
+    const externalMcp = options?.externalMcp === true;
+    const isSshHost = !host.protocol || host.protocol === "ssh" || host.protocol === "mosh" || host.protocol === "et";
+    const defaultCompanionProto: RemoteDesktopProtocol | null = isSshHost
+      ? host.rdpConfig?.enabled && host.rdpConfig?.defaultConnect
+        ? "rdp"
+        : host.vncConfig?.enabled && host.vncConfig?.defaultConnect
+          ? "vnc"
+          : null
+      : null;
+    const newSession = !externalMcp && defaultCompanionProto
+      ? createRemoteDesktopSession(crypto.randomUUID(), host, defaultCompanionProto)
+      : createHostTerminalSession(crypto.randomUUID(), host);
+    const sessionToAdd: TerminalSession = {
+      ...newSession,
+      ...(hidden ? { hiddenFromTabs: true } : {}),
+      ...(externalMcp ? { externalMcpOwned: true } : {}),
+    };
+    const addSession = () => setSessions(prev => [...prev, sessionToAdd]);
+    if (externalMcp) flushSync(addSession);
+    else addSession();
+    if (!hidden && !externalMcp) setActiveTabId(newSession.id);
     return newSession.id;
   }, [setActiveTabId]);
 
@@ -554,6 +689,80 @@ export const useSessionState = ({
     return sessionId;
   }, [setActiveTabId]);
 
+  const connectToHostRemoteDesktop = useCallback((
+    host: Host,
+    protocol: RemoteDesktopProtocol,
+    options?: { splitFromSessionId?: string; direction?: SplitDirection },
+  ) => {
+    const newSessionId = crypto.randomUUID();
+    const splitFromId = options?.splitFromSessionId;
+    if (splitFromId) {
+      const sourceSession = sessionsRef.current.find((s) => s.id === splitFromId);
+      if (sourceSession) {
+        const direction: SplitDirection = options?.direction ?? 'vertical';
+        const position = direction === 'horizontal' ? 'bottom' : 'right';
+        if (sourceSession.workspaceId) {
+          const wsId = sourceSession.workspaceId;
+          const newSession = createRemoteDesktopSession(newSessionId, host, protocol, {
+            workspaceId: wsId,
+          });
+          setSessions((prev) => addTerminalSessionIfMissing(prev, newSession));
+          setWorkspaces((prev) =>
+            insertWorkspacePaneIfMissing(prev, wsId, newSessionId, {
+              direction,
+              position,
+              targetSessionId: splitFromId,
+            }),
+          );
+          setActiveTabId(wsId);
+          return newSessionId;
+        }
+        const standaloneHint: SplitHint = { direction, position };
+        const createdWs = createWorkspaceEntity(splitFromId, newSessionId, standaloneHint);
+        const newSession = createRemoteDesktopSession(newSessionId, host, protocol, {
+          workspaceId: createdWs.id,
+        });
+        const mergedTitle = buildMergedWorkspaceTitle(
+          getSessionConnectionLabel(sourceSession),
+          getSessionConnectionLabel(newSession),
+        );
+        const newWorkspace = mergedTitle
+          ? { ...createdWs, title: mergedTitle, autoTitle: false, generatedTitle: true }
+          : createdWs;
+        setSessions((prev) => {
+          const withUpdatedSource = prev.map((s) =>
+            s.id === splitFromId ? { ...s, workspaceId: newWorkspace.id } : s,
+          );
+          return addTerminalSessionIfMissing(withUpdatedSource, newSession);
+        });
+        setWorkspaces((prev) => addWorkspaceIfMissing(prev, newWorkspace));
+        setTabOrder((prev) => {
+          const idx = prev.indexOf(splitFromId);
+          if (idx === -1) return prev;
+          const next = [...prev];
+          next[idx] = newWorkspace.id;
+          return next;
+        });
+        setActiveTabId(newWorkspace.id);
+        return newSessionId;
+      }
+    }
+
+    const newSession = createRemoteDesktopSession(newSessionId, host, protocol);
+    setSessions((prev) => [...prev, newSession]);
+    setActiveTabId(newSessionId);
+    return newSessionId;
+  }, [setActiveTabId]);
+
+  const setSessionPoppedOut = useCallback((sessionId: string, poppedOut: boolean) => {
+    setSessions(prev => prev.map((s) => {
+      if (s.id !== sessionId) return s;
+      if (poppedOut) return { ...s, hiddenFromTabs: true, poppedOut: true };
+      if (!s.poppedOut) return s;
+      const { hiddenFromTabs: _hidden, poppedOut: _poppedOut, ...rest } = s;
+      return rest;
+    }));
+  }, []);
   const updateSessionStatus = useCallback((sessionId: string, status: TerminalSession['status']) => {
     setSessions(prev => updateRestoredSessionStatusState(prev, sessionId, status));
   }, []);
@@ -571,34 +780,65 @@ export const useSessionState = ({
   }, []);
 
   const closeWorkspace = useCallback((workspaceId: string) => {
-    const closedIds = sessionsRef.current
-      .filter(session => session.workspaceId === workspaceId)
-      .map(session => session.id);
+    const closingWorkspace = workspacesRef.current.find(w => w.id === workspaceId);
+    const closingSessions = sessionsRef.current.filter(session => session.workspaceId === workspaceId);
+    if (closingWorkspace && closingSessions.length > 0) {
+      const closedEntry = createClosedWorkspaceEntry(closingWorkspace, closingSessions, {
+        cwdBySessionId: sessionRestoreCwdByIdRef.current,
+      });
+      if (closedEntry) {
+        closedTabHistoryRef.current = pushClosedTabEntry(closedTabHistoryRef.current, closedEntry);
+      }
+    }
+    const closedIds = closingSessions.map(session => session.id);
     leaveOrgShareGuestSessions(closedIds);
+    captureClosingTerminalSessions(closedIds);
     cleanupClosedTerminalSessions(closedIds);
     for (const sessionId of closedIds) {
       sessionPresentationStore.clearSession(sessionId);
     }
+    const preferredTabId = activeTabStore.getPreviousActiveTabId();
+    const tabOrderSnapshot = tabOrderRef.current;
+    const sessionsSnapshot = sessionsRef.current;
+    // Queue removal outside the workspace updater so React retains it when
+    // lower-priority session updates are rebased after this close.
+    setSessions(prevSessions => prevSessions.filter(s => s.workspaceId !== workspaceId));
+    setTabOrder(prevTabOrder => prevTabOrder.filter(id => id !== workspaceId));
     setWorkspaces(prevWorkspaces => {
       const remainingWorkspaces = prevWorkspaces.filter(w => w.id !== workspaceId);
+      const remainingSessions = sessionsSnapshot.filter(s => s.workspaceId !== workspaceId);
 
-      setSessions(prevSessions => prevSessions.filter(s => s.workspaceId !== workspaceId));
-
-      const currentActiveTabId = activeTabStore.getActiveTabId();
-      if (currentActiveTabId === workspaceId) {
-        if (remainingWorkspaces.length > 0) {
-          setActiveTabId(remainingWorkspaces[remainingWorkspaces.length - 1].id);
-        } else {
-          setActiveTabId('vault');
-        }
+      const nextActiveTabId = resolveActiveTabAfterCloseWorkspace({
+        currentActiveTabId: activeTabStore.getActiveTabId(),
+        closedWorkspaceId: workspaceId,
+        previousWorkspaces: prevWorkspaces,
+        remainingWorkspaces,
+        remainingSessions,
+        tabOrder: tabOrderSnapshot,
+        preferredTabId,
+      });
+      if (nextActiveTabId) {
+        // Closing must not rewrite previous-tab history to the closed workspace.
+        activeTabStore.setActiveTabId(nextActiveTabId, { recordPrevious: false });
       }
 
       return remainingWorkspaces;
     });
-  }, [setActiveTabId]);
+  }, []);
 
   const closeSessions = useCallback((sessionIds: string[]) => {
     leaveOrgShareGuestSessions(sessionIds);
+    for (const sessionId of new Set(sessionIds)) {
+      const targetSession = sessionsRef.current.find(session => session.id === sessionId);
+      if (!targetSession) continue;
+      const closedEntry = createClosedSessionEntry(targetSession, {
+        lastCwd: sessionRestoreCwdByIdRef.current.get(sessionId),
+      });
+      if (closedEntry) {
+        closedTabHistoryRef.current = pushClosedTabEntry(closedTabHistoryRef.current, closedEntry);
+      }
+    }
+    captureClosingTerminalSessions(sessionIds);
     cleanupClosedTerminalSessions(sessionIds);
     for (const sessionId of sessionIds) {
       sessionPresentationStore.clearSession(sessionId);
@@ -610,6 +850,11 @@ export const useSessionState = ({
       currentActiveTabId: activeTabStore.getActiveTabId(),
       preferredTabId: activeTabStore.getPreviousActiveTabId(),
       tabOrder: tabOrderRef.current,
+      // AI chat recency decides which surviving member receives focus/anchor
+      // after member loss (#4098 phase 2); hot store first, persisted fallback.
+      aiSessions: getAISessionsSnapshot().sessions.length > 0
+        ? getAISessionsSnapshot().sessions
+        : getPersistedAiSessionsSnapshot(),
     });
 
     setWorkspaces(result.workspaces);
@@ -620,6 +865,46 @@ export const useSessionState = ({
       activeTabStore.setActiveTabId(result.activeTabId, { recordPrevious: false });
     }
   }, []);
+
+  const reopenLastClosedTab = useCallback((options?: {
+    availableHostIds?: ReadonlySet<string>;
+    hostsById?: ReadonlyMap<string, Host>;
+  }): ReopenClosedTabMaterialized | null => {
+    const { entry, nextHistory } = popClosedTabEntry(closedTabHistoryRef.current, {
+      availableHostIds: options?.availableHostIds,
+    });
+    closedTabHistoryRef.current = nextHistory;
+    if (!entry) return null;
+
+    const materialized = materializeClosedTabEntry(entry, {
+      hostsById: options?.hostsById,
+    });
+    if (!materialized) return null;
+
+    if (materialized.kind === 'session') {
+      const reopenedSession = materialized.session;
+      setSessions(prev => addTerminalSessionIfMissing(prev, reopenedSession));
+      setTabOrder(prev => (prev.includes(reopenedSession.id) ? prev : [...prev, reopenedSession.id]));
+      setActiveTabId(reopenedSession.id);
+      return materialized;
+    }
+
+    const { workspace, sessions: reopenedSessions } = materialized;
+    const reopenedSessionIds = new Set(reopenedSessions.map(s => s.id));
+    setSessions(prev => {
+      if (prev.some(s => reopenedSessionIds.has(s.id))) return prev;
+      return [...prev, ...reopenedSessions];
+    });
+    setWorkspaces(prev => addWorkspaceIfMissing(prev, workspace));
+    setTabOrder(prev => (prev.includes(workspace.id) ? prev : [...prev, workspace.id]));
+    setActiveTabId(workspace.id);
+    return materialized;
+  }, [setActiveTabId]);
+
+  const getClosedTabHistoryCount = useCallback(
+    () => closedTabHistoryRef.current.length,
+    [],
+  );
 
   const closeSession = useCallback((sessionId: string, e?: MouseEvent) => {
     e?.stopPropagation();
@@ -794,12 +1079,82 @@ export const useSessionState = ({
     return workspace.id;
   }, [setActiveTabId]);
 
+  const addSessionToWorkspace = useCallback((
+    workspaceId: string,
+    sessionId: string,
+    hint: SplitHint
+  ) => {
+    if (!hint) return;
+    
+	    setSessions(prevSessions => {
+      const session = prevSessions.find(s => s.id === sessionId);
+      if (!session || session.workspaceId) return prevSessions;
+      
+      setWorkspaces(prevWorkspaces => {
+        const targetWorkspace = prevWorkspaces.find(w => w.id === workspaceId);
+        if (!targetWorkspace) return prevWorkspaces;
+        
+        return insertWorkspacePaneIfMissing(prevWorkspaces, workspaceId, sessionId, hint);
+      });
+      
+      setActiveTabId(workspaceId);
+      return prevSessions.map(s => s.id === sessionId ? { ...s, workspaceId } : s);
+	    });
+	  }, [setActiveTabId]);
+
+  // Issue #4037: drop an existing member pane back into its own workspace to
+  // rearrange it. Deliberately touches nothing but the pane tree: no session
+  // fields, no tab order, no focus changes (focusedSessionId keeps pointing
+  // at the same session id, so focus visually follows the moved pane), and
+  // no AI state — the anchorChatId lives on the workspace, which keeps its id.
+  const moveWorkspacePane = useCallback((
+    workspaceId: string,
+    sessionId: string,
+    hint: SplitHint
+  ) => {
+    if (!hint) return;
+    setWorkspaces(prev => moveWorkspacePaneInWorkspaces(prev, workspaceId, sessionId, hint));
+  }, []);
+
+  // Merge two tabs into one workspace. When one of them already belongs to a
+  // workspace, that workspace (and its id) is reused instead of dissolving
+  // and recreating: the id is what workspace-scoped AI chats bind to, so
+  // regenerating it used to strand every conversation anchored to it
+  // (issue #4015 R3). Only two genuinely standalone tabs create a new id.
   const createWorkspaceFromSessions = useCallback((
     baseSessionId: string,
     joiningSessionId: string,
     hint: SplitHint
   ) => {
     if (!hint || baseSessionId === joiningSessionId) return;
+    const baseSession = sessionsRef.current.find((s) => s.id === baseSessionId);
+    const joiningSession = sessionsRef.current.find((s) => s.id === joiningSessionId);
+    const anchorWorkspaceId = baseSession?.workspaceId ?? joiningSession?.workspaceId;
+    if (anchorWorkspaceId) {
+      const anchorSessionId = baseSession?.workspaceId ? baseSessionId : joiningSessionId;
+      const orphanSessionId = anchorSessionId === baseSessionId ? joiningSessionId : baseSessionId;
+      const orphanSession = sessionsRef.current.find((s) => s.id === orphanSessionId);
+      if (!orphanSession || orphanSession.workspaceId) return;
+      // Split next to the anchor's existing pane: the raw drop hint targets
+      // the orphan's pane, which is not part of this workspace tree yet.
+      // When the dragged (joining) pane already owns the workspace, the orphan
+      // is what gets inserted — invert the drop position so the previewed
+      // side still matches (hint describes where the dragged pane should sit).
+      const joinOwnsWorkspace = Boolean(joiningSession?.workspaceId) && !baseSession?.workspaceId;
+      const insertHint = {
+        ...hint,
+        targetSessionId: anchorSessionId,
+        position: joinOwnsWorkspace ? invertSplitPosition(hint.position) : hint.position,
+      };
+      addSessionToWorkspace(
+        anchorWorkspaceId,
+        orphanSessionId,
+        insertHint,
+      );
+      // The orphan's standalone tab slot is replaced by the workspace tab.
+      setTabOrder((prevTabOrder) => prevTabOrder.filter((id) => id !== orphanSessionId));
+      return;
+    }
     // Name the merged workspace after both tabs' connection labels (e.g.
     // "01/02") so the window title and the rename dialog show the merged
     // identity instead of the generic "Workspace". Falls back to the default
@@ -854,30 +1209,7 @@ export const useSessionState = ({
         return s;
       });
     });
-  }, [setActiveTabId]);
-
-  const addSessionToWorkspace = useCallback((
-    workspaceId: string,
-    sessionId: string,
-    hint: SplitHint
-  ) => {
-    if (!hint) return;
-    
-	    setSessions(prevSessions => {
-      const session = prevSessions.find(s => s.id === sessionId);
-      if (!session || session.workspaceId) return prevSessions;
-      
-      setWorkspaces(prevWorkspaces => {
-        const targetWorkspace = prevWorkspaces.find(w => w.id === workspaceId);
-        if (!targetWorkspace) return prevWorkspaces;
-        
-        return insertWorkspacePaneIfMissing(prevWorkspaces, workspaceId, sessionId, hint);
-      });
-      
-      setActiveTabId(workspaceId);
-      return prevSessions.map(s => s.id === sessionId ? { ...s, workspaceId } : s);
-	    });
-	  }, [setActiveTabId]);
+  }, [addSessionToWorkspace, setActiveTabId]);
 
   // Add a host into an existing workspace by creating a new session for
   // that host and appending it as the last pane at the workspace root.
@@ -889,6 +1221,7 @@ export const useSessionState = ({
     workspaceId: string,
     host: Host,
     direction: SplitDirection = 'vertical',
+    externalMcp = false,
   ): string | null => {
     // Cheap early-exit using the ref when the workspace is clearly
     // absent. The authoritative check lives inside the setWorkspaces
@@ -897,6 +1230,7 @@ export const useSessionState = ({
 
     const newSessionId = crypto.randomUUID();
     const newSession = createWorkspaceHostTerminalSession(newSessionId, host, workspaceId);
+    if (externalMcp) newSession.externalMcpOwned = true;
 
     // Nest setSessions + setActiveTabId inside the setWorkspaces updater
     // so we only commit the session when the workspace update actually
@@ -909,11 +1243,31 @@ export const useSessionState = ({
       const target = prev.find(w => w.id === workspaceId);
       if (!target) return prev;
       setSessions(s => addTerminalSessionIfMissing(s, newSession));
-      setActiveTabId(workspaceId);
-      return appendWorkspaceRootPaneIfMissing(prev, workspaceId, newSessionId, direction);
+      if (!externalMcp) setActiveTabId(workspaceId);
+      return appendWorkspaceRootPaneIfMissing(prev, workspaceId, newSessionId, direction, !externalMcp);
     });
     return newSessionId;
   }, [setActiveTabId]);
+
+  // Agent callers bind scope immediately, so they need committed insertion,
+  // not just the ID allocated by the ordinary batched UI append operation.
+  const appendHostToWorkspaceConfirmed = useCallback((
+    workspaceId: string,
+    host: Host,
+    direction: SplitDirection = 'vertical',
+    externalMcp = false,
+  ): string | null => {
+    let sessionId: string | null = null;
+    flushSync(() => {
+      sessionId = appendHostToWorkspace(workspaceId, host, direction, externalMcp);
+    });
+    if (!sessionId) return null;
+    const committedWorkspace = workspacesRef.current.find(w => w.id === workspaceId);
+    const inserted = committedWorkspace
+      && collectSessionIds(committedWorkspace.root).includes(sessionId)
+      && sessionsRef.current.some(s => s.id === sessionId && s.workspaceId === workspaceId);
+    return inserted ? sessionId : null;
+  }, [appendHostToWorkspace]);
 
   // Atomic "append a local terminal pane" — mirror of appendHostToWorkspace
   // but constructs a local-protocol session instead of an SSH one.
@@ -1043,10 +1397,29 @@ export const useSessionState = ({
 
   // Set the focused session in a workspace (for focus mode)
   const setWorkspaceFocusedSession = useCallback((workspaceId: string, sessionId: string) => {
-    setWorkspaces(prev => prev.map(ws => {
-      if (ws.id !== workspaceId) return ws;
-      return { ...ws, focusedSessionId: sessionId };
-    }));
+    // Pane click and focus both land here; an unchanged focus must keep the
+    // same array or every click re-renders the whole shell (and re-saves the
+    // session restore snapshot).
+    setWorkspaces(prev => setWorkspaceFocusedSessionId(prev, workspaceId, sessionId));
+  }, []);
+
+  // Issue #4098 phase 2: pin the AI chat a workspace scope is anchored to.
+  // Written by the AI side panel when a chat becomes active in the workspace
+  // scope; consumed by the non-positional fallbacks and persisted to the
+  // session restore snapshot.
+  const setWorkspaceAnchorChat = useCallback((workspaceId: string, chatId: string | null) => {
+    setWorkspaces(prev => {
+      const index = prev.findIndex(ws => ws.id === workspaceId);
+      if (index < 0) return prev;
+      if (prev[index].anchorChatId === (chatId ?? undefined)) return prev;
+      const next = prev.slice();
+      next[index] = chatId
+        ? { ...prev[index], anchorChatId: chatId }
+        : Object.fromEntries(
+            Object.entries(prev[index]).filter(([key]) => key !== 'anchorChatId'),
+          ) as Workspace;
+      return next;
+    });
   }, []);
 
   const reorderWorkspaceSessions = useCallback((
@@ -1072,7 +1445,7 @@ export const useSessionState = ({
 
   // Move focus between panes in a workspace
   const moveFocusInWorkspace = useCallback((workspaceId: string, direction: FocusDirection): boolean => {
-    const workspace = workspaces.find(w => w.id === workspaceId);
+    const workspace = workspacesRef.current.find(w => w.id === workspaceId);
     if (!workspace) {
       return false;
     }
@@ -1093,30 +1466,22 @@ export const useSessionState = ({
     }
     
     // Update focused session
-    setWorkspaces(prev => prev.map(ws => {
-      if (ws.id !== workspaceId) return ws;
-      return { ...ws, focusedSessionId: nextSessionId };
-    }));
+    setWorkspaces(prev => setWorkspaceFocusedSessionId(prev, workspaceId, nextSessionId));
     
     return true;
-  }, [workspaces]);
+  }, []);
 
   // Run a snippet on multiple target hosts - creates a focus mode workspace
   const runSnippet = useCallback((snippet: Snippet, targetHosts: Host[], commandOverride?: string) => {
     if (targetHosts.length === 0) return;
     const resolvedCommand = commandOverride ?? snippet.command;
 
-    // Create sessions for each target host
-    const newSessions: TerminalSession[] = targetHosts.map(host => ({
-      id: crypto.randomUUID(),
-      hostId: host.id,
-      hostLabel: host.label,
-      hostname: host.hostname,
-      username: host.username,
-      status: 'connecting' as const,
-      charset: host.charset,
-      // workspaceId will be set after workspace is created
-    }));
+    // Create sessions for each target host. createHostTerminalSession copies
+    // protocol, shellType, and local-shell metadata, so local vault hosts keep
+    // their transport info (session consumers treat a missing protocol as SSH).
+    const newSessions: TerminalSession[] = targetHosts.map(host =>
+      createHostTerminalSession(crypto.randomUUID(), host),
+    );
 
     const sessionIds = newSessions.map(s => s.id);
     
@@ -1147,6 +1512,18 @@ export const useSessionState = ({
 	  }, [setActiveTabId]);
 
   const orphanSessions = useMemo(() => sessions.filter(s => !s.workspaceId && !s.hiddenFromTabs), [sessions]);
+  // Read by action callbacks at call time so they keep a stable identity:
+  // orphanSessions changes with every session status update.
+  const orphanSessionsRef = useRef(orphanSessions);
+  orphanSessionsRef.current = orphanSessions;
+  const canUseGlobalBroadcast = orphanSessions.filter((s) => !isRemoteDesktopProtocol(s.protocol)).length >= 2;
+
+  // Losing the group must disarm broadcast before another tab can join it.
+  // Compose-bar send target follows the toolbar switch back to active-only.
+  if (!canUseGlobalBroadcast && (globalBroadcastEnabled || globalComposeSendToAll)) {
+    if (globalBroadcastEnabled) setGlobalBroadcastEnabled(false);
+    if (globalComposeSendToAll) setGlobalComposeSendToAll(false);
+  }
 
   const openLogView = useCallback((log: ConnectionLog) => {
     const tabId = getLogViewTabId(log);
@@ -1164,6 +1541,30 @@ export const useSessionState = ({
     });
   }, [setActiveTabId]);
 
+  const convertSessionToWorkspace = useCallback((sessionId: string) => {
+    const standaloneIds = orphanSessionsRef.current.map(session => session.id);
+    const workspace = createWorkspaceFromSessionIds([sessionId], {
+      title: DEFAULT_WORKSPACE_TITLE,
+      autoTitle: true,
+      viewMode: 'focus',
+    });
+
+    setSessions(prev => {
+      const source = prev.find(session => session.id === sessionId);
+      if (!source || source.workspaceId || source.hiddenFromTabs) return prev;
+
+      setWorkspaces(current => addWorkspaceIfMissing(current, workspace));
+      setTabOrder(current => {
+        if (current.includes(workspace.id)) return current;
+        // Unreordered terminal tabs may only have an implicit position.
+        const order = current.includes(sessionId) ? current : [...new Set([...current, ...standaloneIds])];
+        return order.map(id => id === sessionId ? workspace.id : id);
+      });
+      setActiveTabId(workspace.id);
+      return prev.map(session => session === source ? { ...session, workspaceId: workspace.id } : session);
+    });
+  }, [setActiveTabId]);
+
   // Copy a session - creates a new session with the same host connection
   const copySession = useCallback((sessionId: string, options?: {
     localShellType?: TerminalSession['shellType'];
@@ -1173,6 +1574,13 @@ export const useSessionState = ({
   }) => {
     // Pre-allocate the new id outside the updater so StrictMode's
     // double-invocation of the functional updater doesn't mint two ids.
+    // Same snapshot the old closure captured (values at click time), read from
+    // refs so this action keeps a stable identity across session updates.
+    const tabIdsAtCall = [
+      ...orphanSessionsRef.current.map(s => s.id),
+      ...workspacesRef.current.map(w => w.id),
+      ...logViewsRef.current.map(lv => lv.id),
+    ];
     const newSessionId = crypto.randomUUID();
 
     setSessions(prevSessions => {
@@ -1193,17 +1601,13 @@ export const useSessionState = ({
       // StrictMode's double-invocation is harmless.
       setActiveTabId(newSessionId);
       setTabOrder(prevTabOrder => {
-        const allTabIds = [
-          ...orphanSessions.map(s => s.id),
-          ...workspaces.map(w => w.id),
-          ...logViews.map(lv => lv.id),
-        ];
+        const allTabIds = tabIdsAtCall;
         return insertCopiedTabOrderIdOnce(prevTabOrder, sessionId, newSessionId, allTabIds);
       });
 
       return [...prevSessions, newSession];
     });
-  }, [orphanSessions, workspaces, logViews, setActiveTabId]);
+  }, [setActiveTabId]);
 
   // Copy a whole workspace (split/focus tab): clone every pane's session and
   // reproduce the layout tree in a new tab.
@@ -1211,7 +1615,14 @@ export const useSessionState = ({
     localShellType?: TerminalSession['shellType'];
     perPaneCwd?: Record<string, string | undefined>;
   }) => {
-    const sourceWorkspace = workspaces.find(w => w.id === workspaceId);
+    // Same snapshot the old closure captured (values at click time), read from
+    // refs so this action keeps a stable identity across session updates.
+    const tabIdsAtCall = [
+      ...orphanSessionsRef.current.map(s => s.id),
+      ...workspacesRef.current.map(w => w.id),
+      ...logViewsRef.current.map(lv => lv.id),
+    ];
+    const sourceWorkspace = workspacesRef.current.find(w => w.id === workspaceId);
     if (!sourceWorkspace) return;
 
     // Pre-mint the new workspace id and the old->new session-id map OUTSIDE the
@@ -1249,17 +1660,13 @@ export const useSessionState = ({
       setWorkspaces(prev => addWorkspaceIfMissing(prev, built.newWorkspace));
       setActiveTabId(newWorkspaceId);
       setTabOrder(prevTabOrder => {
-        const allTabIds = [
-          ...orphanSessions.map(s => s.id),
-          ...workspaces.map(w => w.id),
-          ...logViews.map(lv => lv.id),
-        ];
+        const allTabIds = tabIdsAtCall;
         return insertCopiedTabOrderIdOnce(prevTabOrder, workspaceId, newWorkspaceId, allTabIds);
       });
 
       return [...prevSessions, ...built.newSessions];
     });
-  }, [workspaces, orphanSessions, logViews, setActiveTabId]);
+  }, [setActiveTabId]);
 
   const createSessionFromCloneSource = useCallback((sourceSession: TerminalSession, options?: {
     localShellType?: TerminalSession['shellType'];
@@ -1280,23 +1687,61 @@ export const useSessionState = ({
     return newSessionId;
   }, [setActiveTabId]);
 
-  // Toggle broadcast mode for a workspace
-  const toggleBroadcast = useCallback((workspaceId: string) => {
-    setBroadcastWorkspaceIds(prev => {
+  const setWorkspaceComposeSendTarget = useCallback((workspaceId: string, target: 'all' | 'active') => {
+    setComposeSendAllWorkspaceIds((prev) => {
+      const hasAll = prev.has(workspaceId);
+      if ((target === 'all') === hasAll) return prev;
       const next = new Set(prev);
-      if (next.has(workspaceId)) {
-        next.delete(workspaceId);
-      } else {
-        next.add(workspaceId);
-      }
+      if (target === 'all') next.add(workspaceId);
+      else next.delete(workspaceId);
       return next;
     });
   }, []);
+
+  // Toggle broadcast mode for a workspace. Compose-bar send target follows.
+  const toggleBroadcast = useCallback((workspaceId: string) => {
+    const enabling = !broadcastWorkspaceIds.has(workspaceId);
+    setBroadcastWorkspaceIds(prev => {
+      const next = new Set(prev);
+      if (prev.has(workspaceId)) next.delete(workspaceId);
+      else next.add(workspaceId);
+      return next;
+    });
+    setWorkspaceComposeSendTarget(workspaceId, composeSendTargetAfterToolbarToggle(enabling));
+  }, [broadcastWorkspaceIds, setWorkspaceComposeSendTarget]);
 
   // Check if a workspace has broadcast enabled
   const isBroadcastEnabled = useCallback((workspaceId: string) => {
     return broadcastWorkspaceIds.has(workspaceId);
   }, [broadcastWorkspaceIds]);
+
+  const toggleComposeSendTarget = useCallback((workspaceId: string) => {
+    setWorkspaceComposeSendTarget(
+      workspaceId,
+      flipComposeSendTarget(composeSendAllWorkspaceIds.has(workspaceId) ? 'all' : 'active'),
+    );
+  }, [composeSendAllWorkspaceIds, setWorkspaceComposeSendTarget]);
+
+  const isComposeSendToAll = useCallback((workspaceId: string) => {
+    return composeSendAllWorkspaceIds.has(workspaceId);
+  }, [composeSendAllWorkspaceIds]);
+
+  // Toggle global broadcast mode for orphan sessions
+  const toggleGlobalBroadcast = useCallback(() => {
+    setGlobalBroadcastEnabled(prev => {
+      const next = !prev;
+      setGlobalComposeSendToAll(composeSendTargetAfterToolbarToggle(next) === 'all');
+      return next;
+    });
+  }, []);
+
+  const toggleGlobalComposeSendTarget = useCallback(() => {
+    setGlobalComposeSendToAll((prev) => flipComposeSendTarget(prev ? 'all' : 'active') === 'all');
+  }, []);
+
+  // Global broadcast enabled state - direct boolean value
+  const isGlobalBroadcastEnabled = globalBroadcastEnabled;
+  const isGlobalComposeSendToAll = globalComposeSendToAll;
 
   const baseWorkTabIds = useMemo(() => [
     ...orphanSessions.map(s => s.id),
@@ -1330,18 +1775,16 @@ export const useSessionState = ({
       sessions: sessionsRef.current,
       workspaces: workspacesRef.current,
       sessionId,
+      aiSessions: getAISessionsSnapshot().sessions.length > 0
+        ? getAISessionsSnapshot().sessions
+        : getPersistedAiSessionsSnapshot(),
     });
     if (!result.changed) return;
 
     setWorkspaces(result.workspaces);
     setSessions(result.sessions);
     setTabOrder((prevTabOrder) => {
-      const replacedOrder = replaceDissolvedWorkspaceTabOrder(
-        prevTabOrder,
-        result.dissolvedWorkspaceId,
-        result.replacementTabIds,
-      );
-      if (!tabInsertionTarget) return replacedOrder;
+      if (!tabInsertionTarget) return prevTabOrder;
 
       const allTabIds = [
         ...result.sessions.filter((s) => !s.workspaceId).map((s) => s.id),
@@ -1350,7 +1793,7 @@ export const useSessionState = ({
         ...(tabInsertionTarget.additionalTabIds ?? []),
       ];
       return reorderWorkTabIds(
-        replacedOrder,
+        prevTabOrder,
         allTabIds,
         sessionId,
         tabInsertionTarget.tabId,
@@ -1401,30 +1844,45 @@ export const useSessionState = ({
     createSerialSession,
     connectToHost,
     addOrgShareGuestSession,
+    connectToHostRemoteDesktop,
     closeSession,
     closeSessions,
     closeWorkspace,
+    reopenLastClosedTab,
+    getClosedTabHistoryCount,
     updateSessionStatus,
     updateSessionFontSize,
+    setSessionPoppedOut,
     clearSessionFontSizeOverride,
     createWorkspaceWithHosts,
     createWorkspaceFromTargets,
     createWorkspaceFromSessions,
+    convertSessionToWorkspace,
     addSessionToWorkspace,
+    moveWorkspacePane,
     removeSessionFromWorkspace,
     appendHostToWorkspace,
+    appendHostToWorkspaceConfirmed,
     appendLocalTerminalToWorkspace,
     updateSplitSizes,
     splitSession,
     toggleWorkspaceViewMode,
     setWorkspaceFocusedSession,
+    setWorkspaceAnchorChat,
     reorderWorkspaceSessions,
     moveFocusInWorkspace,
     runSnippet,
     orphanSessions,
+    canUseGlobalBroadcast,
     // Broadcast mode
     toggleBroadcast,
     isBroadcastEnabled,
+    toggleComposeSendTarget,
+    isComposeSendToAll,
+    toggleGlobalBroadcast,
+    isGlobalBroadcastEnabled,
+    toggleGlobalComposeSendTarget,
+    isGlobalComposeSendToAll,
     orderedTabs,
     getOrderedWorkTabs,
     reorderTabs,
@@ -1439,6 +1897,7 @@ export const useSessionState = ({
     updateSessionRestoreCwd,
     getSessionRestoreCwd,
     updateSessionDynamicTitle,
+    updateSessionPromptHost,
     updateSessionCodingCliProvider,
   };
 };

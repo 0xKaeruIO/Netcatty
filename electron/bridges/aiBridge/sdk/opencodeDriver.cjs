@@ -1,10 +1,16 @@
 "use strict";
 
-const net = require("node:net");
 const fs = require("node:fs");
 const path = require("node:path");
 const { pathToFileURL } = require("node:url");
 const { mcpEnvPairsToObject } = require("./injectMcp.cjs");
+const { withExclusiveProcessEnv } = require("./processEnvGate.cjs");
+const {
+  createAbortWait,
+  createStopWait,
+  findFirstExistingExecutable,
+  getAvailablePort: getSharedAvailablePort,
+} = require("./sdkDriverUtils.cjs");
 const {
   buildOpenCodeNativeSkillsPermissionRules,
   buildOpenCodeSkillsPermissionRules,
@@ -12,19 +18,15 @@ const {
 
 const OPENCODE_IMAGE_MEDIA_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
 const DEFAULT_OPENCODE_PORT = 4096;
+// The bundled @opencode-ai/sdk defaults `createOpencodeServer` to a 5000ms
+// startup deadline, which is too tight for opencode server cold starts on
+// Windows (antivirus scans / first-run autoupdate can push it past 8s, and
+// community reports show 30s still missed there). Always pass an explicit,
+// generous timeout so the SDK default never applies (#3579).
+const OPENCODE_SERVER_START_TIMEOUT_MS = process.platform === "win32" ? 60000 : 30000;
 
 function resolveUsableOpenCodeBinPath(binPath, env) {
-  const candidates = [];
-  if (binPath) candidates.push(String(binPath));
-  if (env?.OPENCODE_BIN) candidates.push(String(env.OPENCODE_BIN));
-  for (const candidate of candidates) {
-    try {
-      if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-        return candidate;
-      }
-    } catch {}
-  }
-  return undefined;
+  return findFirstExistingExecutable([binPath, env?.OPENCODE_BIN]);
 }
 
 function isOpenCodeImageAttachment(attachment) {
@@ -59,22 +61,21 @@ function toOpenCodeMcpConfig(injectedMcpServers) {
   return mcp;
 }
 
-function buildOpenCodeConfig({ model, injectedMcpServers, toolIntegrationMode, skillsPathAllowlist } = {}) {
+function buildOpenCodeConfig({ model, injectedMcpServers, toolIntegrationMode, skillsPathAllowlist, nativeSkillOptions, allowQuestions = false } = {}) {
   const allowBash = toolIntegrationMode === "skills";
   const permission = {
     edit: "deny",
     bash: allowBash ? "allow" : "deny",
     webfetch: "deny",
-    // Netcatty does not yet bridge OpenCode's question reply API to the UI.
-    // Leaving it enabled creates a tool call that can never be completed.
-    question: "deny",
+    // The question tool pauses for information; all action permissions are unchanged.
+    question: allowQuestions ? "allow" : "deny",
     // Keep external access locked down, but let OpenCode's native skills
     // (e.g. ~/.opencode/skills, ~/.config/opencode/skills) read their own
     // reference files in every mode (issue #1939).
-    ...buildOpenCodeNativeSkillsPermissionRules(),
+    ...buildOpenCodeNativeSkillsPermissionRules(nativeSkillOptions),
   };
   if (allowBash && Array.isArray(skillsPathAllowlist) && skillsPathAllowlist.length > 0) {
-    Object.assign(permission, buildOpenCodeSkillsPermissionRules(skillsPathAllowlist));
+    Object.assign(permission, buildOpenCodeSkillsPermissionRules(skillsPathAllowlist, nativeSkillOptions));
   }
   const config = {
     share: "disabled",
@@ -444,24 +445,14 @@ function withOpenCodeProcessEnv(env, binPath, fn) {
 }
 
 function getAvailablePort(host = "127.0.0.1") {
-  return new Promise((resolve, reject) => {
-    const server = net.createServer();
-    server.unref();
-    server.on("error", reject);
-    server.listen(0, host, () => {
-      const address = server.address();
-      const port = typeof address === "object" && address ? address.port : 0;
-      server.close((error) => {
-        if (error) reject(error);
-        else resolve(port === DEFAULT_OPENCODE_PORT ? getAvailablePort(host) : port);
-      });
-    });
-  });
+  return getSharedAvailablePort(host, DEFAULT_OPENCODE_PORT);
 }
 
 async function withOpenCodeServerPort(options = {}) {
-  if (options.port != null) return options;
-  return { ...options, port: await getAvailablePort(options.hostname || "127.0.0.1") };
+  // Never let the SDK's hardcoded 5000ms startup deadline apply (#3579).
+  const timeout = options.timeout ?? OPENCODE_SERVER_START_TIMEOUT_MS;
+  if (options.port != null) return { ...options, timeout };
+  return { ...options, timeout, port: await getAvailablePort(options.hostname || "127.0.0.1") };
 }
 
 function closeOpenCodeInstance(opencode) {
@@ -475,36 +466,28 @@ async function createDefaultOpenCode(options, env, binPath) {
   }
 
   const { env: nextEnv, cleanup: cleanupShim } = createOpenCodeProcessEnv(env, binPath);
-  const previous = {};
-  for (const [key, value] of Object.entries(nextEnv)) {
-    previous[key] = process.env[key];
-    process.env[key] = String(value);
-  }
 
   // Restore the Electron main-process environment as soon as the child has been
   // spawned. Keeping PATH/OPENCODE_BIN pointed at a temporary shim for the
   // server lifetime (or list-models idle window) can leak into later turns and
   // other spawns; see #2184 review. The on-disk shim stays until close() so a
   // still-running child that re-resolves helpers does not race a deleted path.
-  const restoreProcessEnv = () => {
-    if (restoreProcessEnv.done) return;
-    restoreProcessEnv.done = true;
-    for (const key of Object.keys(nextEnv)) {
-      if (previous[key] === undefined) delete process.env[key];
-      else process.env[key] = previous[key];
-    }
-  };
-
+  // Serialize the mutation so concurrent chats cannot swap
+  // NETCATTY_CLI_CHAT_SESSION_ID while createOpencode is still spawning.
   const cleanup = () => {
     if (cleanup.done) return;
     cleanup.done = true;
-    restoreProcessEnv();
     cleanupShim();
   };
 
   try {
-    const opencode = await sdk.createOpencode(options);
-    restoreProcessEnv();
+    // The SDK spawns synchronously before waiting for server readiness. Only
+    // that spawn needs the temporary environment; holding the gate through
+    // cold startup serializes unrelated profiles and exhausts their deadlines.
+    const { startup } = await withExclusiveProcessEnv(nextEnv, () => ({
+      startup: sdk.createOpencode(options),
+    }));
+    const opencode = await startup;
     const originalClose = opencode.server?.close?.bind(opencode.server);
     if (typeof originalClose === "function") {
       opencode.server.close = () => {
@@ -521,44 +504,63 @@ async function createDefaultOpenCode(options, env, binPath) {
   }
 }
 
-function createAbortWait(signal) {
-  if (!signal) return { promise: new Promise(() => {}), dispose() {} };
-  if (signal.aborted) return { promise: Promise.resolve(), dispose() {} };
-  let resolveAbort;
-  const promise = new Promise((resolve) => { resolveAbort = resolve; });
-  const onAbort = () => resolveAbort();
-  signal.addEventListener("abort", onAbort, { once: true });
-  return {
-    promise,
-    dispose() {
-      signal.removeEventListener("abort", onAbort);
-    },
-  };
+async function openQuestionApi(instance, directory, signal) {
+  let api = instance.client.question;
+  if (!api) {
+    // The legacy SDK client does not expose question methods; use the newer
+    // generated client for this one endpoint on the same local sidecar.
+    const url = new URL(instance.server.url);
+    if (url.protocol !== "http:" || url.hostname !== "127.0.0.1") {
+      throw new Error("OpenCode questions require a local sidecar.");
+    }
+    const { createOpencodeClient } = await import("@opencode-ai/sdk/v2");
+    api = createOpencodeClient({ baseUrl: url.href,
+      fetch: (request) => fetch(new Request(request, { redirect: "error" })),
+    }).question;
+  }
+  const result = await api.list({ directory }, { signal, throwOnError: true });
+  if (!Array.isArray(result?.data)) throw new Error("This OpenCode server does not expose native questions.");
+  return api;
 }
 
-function createStopWait() {
-  let stopped = false;
-  let resolveStop;
-  const promise = new Promise((resolve) => { resolveStop = resolve; });
-  return {
-    promise,
-    get stopped() { return stopped; },
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      resolveStop();
-    },
-  };
+async function answerOpenCodeQuestion(api, request, requestUserForm, directory, signal) {
+  const { requestStructuredQuestion } = require("./structuredQuestion.cjs");
+  const questions = Array.isArray(request.questions)
+    ? request.questions.map(question => ({
+      question: question?.question, options: question?.options, multiSelect: question?.multiple === true,
+    }))
+    : [];
+  const result = await requestStructuredQuestion(questions,
+    (form, validateContent) => requestUserForm(form, signal, validateContent), "opencode-native")
+    .catch(() => ({ outcome: "cancelled" }));
+  if (signal.aborted) return;
+  const endpointSignal = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+  const params = { requestID: request.id, directory };
+  const options = { signal: endpointSignal, throwOnError: true };
+  const response = result.outcome === "accepted"
+    ? await api.reply({
+      ...params,
+      answers: questions.map(({ question }) =>
+        result.annotations?.[question]?.notes ? [result.annotations[question].notes] : result.answers[question]),
+    }, options)
+    : await api.reject(params, options);
+  if (response?.data !== true) throw new Error("OpenCode did not accept the question response.");
 }
 
-async function runOpenCodeTurn({
+async function runOpenCodeV1Turn({
   prompt, systemPrompt, attachments, cwd, model, injectedMcpServers, toolIntegrationMode,
-  skillsPathAllowlist, resumeSessionId, env, binPath, emitter, abortController, openCodeFactory,
+  skillsPathAllowlist, resumeSessionId, env, binPath, emitter, abortController, openCodeFactory, assertSessionValid,
+  requestUserForm,
 }) {
-  const config = buildOpenCodeConfig({ model, injectedMcpServers, toolIntegrationMode, skillsPathAllowlist });
+  const allowQuestions = typeof requestUserForm === "function";
+  const config = buildOpenCodeConfig({ model, injectedMcpServers, toolIntegrationMode, skillsPathAllowlist, allowQuestions });
+  const questionLifetime = new AbortController();
+  const questionSignal = abortController?.signal
+    ? AbortSignal.any([questionLifetime.signal, abortController.signal]) : questionLifetime.signal;
   let opencode = null;
   let sessionId = resumeSessionId || null;
   let hasContent = false;
+  let backgroundWarningCount = 0;
   let failed = false;
   let abortSent = false;
   let removeAbortListener = null;
@@ -569,9 +571,15 @@ async function runOpenCodeTurn({
     const factory = openCodeFactory || ((options) => createDefaultOpenCode(options, env, binPath));
     opencode = await factory(await withOpenCodeServerPort({ config, signal: abortController?.signal }));
     const { client } = opencode;
+    const questionApi = allowQuestions
+      ? await openQuestionApi(opencode, cwd, AbortSignal.any([questionSignal, AbortSignal.timeout(8_000)]))
+      : null;
+    const seenQuestions = new Set();
+    let questionQueue = Promise.resolve();
     const abortOpenCode = async () => {
       if (abortSent) return;
       abortSent = true;
+      questionLifetime.abort();
       if (sessionId) {
         try { await client.session.abort({ path: { id: sessionId }, query: directoryQuery }); } catch {}
       }
@@ -594,6 +602,9 @@ async function runOpenCodeTurn({
     if (!sessionId) throw new Error("OpenCode did not create a session");
     emitter.sessionId(sessionId);
 
+    // No awaits between this guard and promptAsync below. Validate before
+    // starting the background event loop so failure cannot leave it pending.
+    assertSessionValid?.();
     const stopEventLoopWait = createStopWait();
     const eventLoop = (async () => {
       const iterator = events.stream?.[Symbol.asyncIterator]?.();
@@ -618,6 +629,34 @@ async function runOpenCodeTurn({
           if (abortController?.signal?.aborted) break;
           const eventSessionId = getOpenCodeSessionIdFromEvent(event);
           if (eventSessionId && eventSessionId !== sessionId) continue;
+          const payload = getOpenCodeEventPayload(event);
+          const request = payload?.properties;
+          if (questionApi && payload?.type === "question.asked"
+            && eventSessionId === sessionId && typeof request?.id === "string") {
+            if (!seenQuestions.has(request.id)) {
+              seenQuestions.add(request.id);
+              // Present one form at a time while continuing to consume session events.
+              questionQueue = questionQueue.then(async () => {
+                if (!questionSignal.aborted) {
+                  await answerOpenCodeQuestion(questionApi, request, requestUserForm, cwd, questionSignal);
+                }
+              }).catch(async error => {
+                if (questionSignal.aborted) return;
+                failed = true;
+                emitter.emitError(extractOpenCodeErrorMessage(error) || "OpenCode could not send the question response.");
+                stopEventLoopWait.stop();
+                await abortOpenCode();
+              });
+            }
+            continue;
+          }
+          if (!eventSessionId && getOpenCodeEventPayload(event)?.type === "session.error") {
+            const message = extractOpenCodeErrorMessage(getOpenCodeEventPayload(event).properties?.error)
+              || "OpenCode reported a background error";
+            if (emitter.warning) emitter.warning(`opencode-background-error:${++backgroundWarningCount}`, message);
+            else emitter.status(message);
+            continue;
+          }
           const result = translateOpenCodeEvent(event, emitter, state);
           if (result.content) hasContent = true;
           if (result.error) {
@@ -627,6 +666,7 @@ async function runOpenCodeTurn({
           if (result.idle) break;
         }
       } finally {
+        questionLifetime.abort();
         abortWait.dispose();
         if (abortController?.signal?.aborted || stopEventLoopWait.stopped) {
           try { void iterator.return?.(); } catch {}
@@ -692,6 +732,7 @@ async function runOpenCodeTurn({
     }
     return { sessionId };
   } finally {
+    questionLifetime.abort();
     removeAbortListener?.();
     closeOpenCodeInstance(opencode);
   }
@@ -735,6 +776,36 @@ function getOpenCodeDefaultModelId(response) {
     }
   }
   return null;
+}
+
+/**
+ * Every default model id the catalog advertises, in declaration order.
+ * Backends that filter providers (mimo's auto channel) need the full list so
+ * a hidden default cannot shadow a later visible one.
+ */
+function getOpenCodeDefaultModelIds(response) {
+  const value = response?.default;
+  if (!value) return [];
+  if (typeof value === "string") return [value];
+  if (typeof value !== "object") return [];
+  if (typeof value.providerID === "string" && typeof value.modelID === "string") {
+    return [`${value.providerID}/${value.modelID}`];
+  }
+  if (typeof value.provider === "string" && typeof value.model === "string") {
+    // Same rule as getOpenCodeDefaultModelId: keep an already-qualified model.
+    return [value.model.includes("/") ? value.model : `${value.provider}/${value.model}`];
+  }
+  if (typeof value.model === "string") return [value.model];
+  const ids = [];
+  for (const [providerId, modelId] of Object.entries(value)) {
+    if (typeof modelId === "string" && providerId && modelId) {
+      ids.push(modelId.includes("/") ? modelId : `${providerId}/${modelId}`);
+    } else if (modelId && typeof modelId === "object" && typeof modelId.modelID === "string") {
+      const nestedProvider = typeof modelId.providerID === "string" ? modelId.providerID : providerId;
+      ids.push(`${nestedProvider}/${modelId.modelID}`);
+    }
+  }
+  return ids;
 }
 
 function emptyOpenCodeModelCatalog() {
@@ -785,9 +856,12 @@ function buildOpenCodeListServerKey(binPath, env) {
 }
 
 // Shared list-models servers: coalesce concurrent catalog loads for the same
-// binary, then tear down after a short idle so idle Netcatty does not keep
-// opencode processes around (issue #2184).
-const OPENCODE_LIST_SERVER_IDLE_MS = 1500;
+// binary, then tear down after an idle window so idle Netcatty does not keep
+// opencode processes around (issue #2184). The idle window stays generous
+// (30s, unref'd) because Windows opencode server cold starts take 4.6–8.9s
+// (#3584): killing the server 1.5s after a load makes every agent switch pay
+// the full spawn cost again and re-show the placeholder catalog.
+const OPENCODE_LIST_SERVER_IDLE_MS = 30000;
 const openCodeListServers = new Map();
 
 function clearOpenCodeListServerIdle(entry) {
@@ -850,7 +924,8 @@ async function acquireOpenCodeListServer({ env, binPath, openCodeFactory, signal
     entry.ready = (async () => {
       const options = await withOpenCodeServerPort({
         config: { autoupdate: false },
-        timeout: 10000,
+        // Startup deadline comes from withOpenCodeServerPort; the SDK's 5000ms
+        // default is too tight for Windows cold starts (#3579).
         signal: createAbort.signal,
       });
       const opencode = await factory(options);
@@ -894,10 +969,21 @@ function resetOpenCodeListServerPool() {
     disposeOpenCodeListServer(key, entry);
   }
   openCodeListServers.clear();
+  require("./opencodeV2.cjs").resetOpenCodeV2ListServerPool();
 }
 
-async function listOpenCodeModels({ env, binPath, openCodeFactory, abortController, signal } = {}) {
+async function runOpenCodeTurn(args) {
+  const { shouldUseOpenCodeV2, runOpenCodeV2Turn } = require("./opencodeV2.cjs");
+  if (await shouldUseOpenCodeV2(args)) return runOpenCodeV2Turn(args);
+  return runOpenCodeV1Turn(args);
+}
+
+async function listOpenCodeModels({ env, binPath, openCodeFactory, abortController, signal, ...rest } = {}) {
   const effectiveSignal = signal || abortController?.signal;
+  if (effectiveSignal?.aborted) return emptyOpenCodeModelCatalog();
+  const { shouldUseOpenCodeV2, listOpenCodeV2Models } = require("./opencodeV2.cjs");
+  const selection = { env, binPath, openCodeFactory, abortController, signal, ...rest };
+  if (await shouldUseOpenCodeV2(selection)) return listOpenCodeV2Models(selection);
   let acquired = null;
   try {
     if (effectiveSignal?.aborted) return emptyOpenCodeModelCatalog();
@@ -920,8 +1006,15 @@ async function listOpenCodeModels({ env, binPath, openCodeFactory, abortControll
       currentModelId: getOpenCodeDefaultModelId(data),
       models: mapOpenCodeModels(data),
     };
-  } catch {
-    return emptyOpenCodeModelCatalog();
+  } catch (error) {
+    // Surface catalog load failures to the caller so the UI can tell "still
+    // loading" apart from "failed" (#3584). Silently swallowing spawn /
+    // providers() errors meant a bad OPENCODE_BIN or a Windows cold-start
+    // timeout degraded to an empty catalog with no error and no retry path.
+    // An aborted load keeps the silent empty result: the caller cancelled on
+    // purpose, so there is nothing to retry.
+    if (effectiveSignal?.aborted) return emptyOpenCodeModelCatalog();
+    throw error;
   } finally {
     if (acquired) releaseOpenCodeListServer(acquired.key);
   }
@@ -933,7 +1026,11 @@ module.exports = {
   classifyOpenCodeSpawnError,
   closeOpenCodeInstance,
   createOpenCodeProcessEnv,
+  getOpenCodeDefaultModelId,
+  getOpenCodeDefaultModelIds,
+  getOpenCodeSessionIdFromEvent,
   withOpenCodeProcessEnv,
+  withOpenCodeServerPort,
   listOpenCodeModels,
   mapOpenCodeModels,
   parseOpenCodeModel,
@@ -943,4 +1040,5 @@ module.exports = {
   toOpenCodeMcpConfig,
   translateOpenCodeEvent,
   OPENCODE_LIST_SERVER_IDLE_MS,
+  OPENCODE_SERVER_START_TIMEOUT_MS,
 };

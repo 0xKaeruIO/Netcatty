@@ -1,4 +1,11 @@
-import type { HostProtocol, PluginConnectionConfig, SerialConfig, Snippet } from './connection';
+import type {
+  HostProtocol,
+  PluginConnectionConfig,
+  RdpConfig,
+  SerialConfig,
+  Snippet,
+  VncConfig,
+} from './connection';
 import type { CodingCliProviderId } from '../codingCliProviders';
 import {
   normalizeHibernateHiddenTabsDelaySec,
@@ -18,6 +25,7 @@ import {
   normalizeTerminalBackgroundImage,
   type TerminalBackgroundImageSettings,
 } from '../terminalBackgroundImage';
+import { normalizeMultilinePasteConfirmMinLines } from '../terminalPasteConfirm';
 
 export type {
   TerminalBackgroundFit,
@@ -78,7 +86,11 @@ export interface KeywordHighlightRule {
   customized?: boolean;
 }
 
+export type TerminalTabDoubleClickBehavior = 'duplicate' | 'copy' | 'disabled';
+
 export interface TerminalSettings {
+  /** Context chips below quick commands in the compose bar. */
+  contextChipsEnabled?: boolean;
   // Rendering
   scrollback: number; // Number of lines kept in buffer
   drawBoldInBrightColors: boolean; // Draw bold text in bright colors
@@ -96,6 +108,8 @@ export interface TerminalSettings {
   // Cursor
   cursorShape: CursorShape;
   cursorBlink: boolean;
+  /** Width in pixels for a bar cursor; applications can still choose the shape. */
+  cursorBarWidth: number;
   /** Highlight the buffer row under the cursor (WindTerm-style decoration). */
   highlightCursorLine: boolean;
 
@@ -107,6 +121,7 @@ export interface TerminalSettings {
   optionArrowWordJump: boolean; // macOS: Option+←/→ send Meta-b/f for word jump
   shiftEnterNewlineEnabled: boolean; // Send configured text on Shift+Enter
   shiftEnterNewlineText: string; // Backslash-escaped text sent by Shift+Enter
+  shiftEnterForceText: boolean; // Send Shift+Enter text even when ConPTY Win32 input mode is active
   kittyKeyboardProtocolEnabled: boolean; // Enable Kitty keyboard protocol support
   scrollOnInput: boolean; // Scroll terminal to bottom on input
   scrollOnOutput: boolean; // Scroll terminal to bottom on output
@@ -117,6 +132,7 @@ export interface TerminalSettings {
 
   // Mouse
   rightClickBehavior: RightClickBehavior;
+  rightClickLongPressMenu?: boolean;
   // Show the app context menu even when a fullscreen app (tmux/vim) holds mouse tracking
   showContextMenuOverFullscreenApps: boolean;
   middleClickBehavior: MiddleClickBehavior;
@@ -130,8 +146,11 @@ export interface TerminalSettings {
   middleClickPaste: boolean; // Legacy mirror for older settings payloads
   wordSeparators: string; // Characters for word selection
   linkModifier: LinkModifier; // Modifier key to click links
+  linkBrowser?: 'netcatty' | 'system';
   autoCloseOnExit: boolean; // Automatically close terminal UI after eligible session exits
   disconnectedNoticeMode: DisconnectedNoticeMode; // Non-blocking terminal line or legacy dialog after disconnect
+  /** Action when double-clicking a terminal session tab. */
+  tabDoubleClickBehavior: TerminalTabDoubleClickBehavior;
 
   // Keyword Highlighting
   keywordHighlightEnabled: boolean;
@@ -144,9 +163,22 @@ export interface TerminalSettings {
 
   // SSH Connection
   verifyHostKeys: boolean; // Verify SSH host keys before authenticating
+  /**
+   * Offer the per-host legacy SSH algorithm list for connections that have
+   * no saved host (external launches and quick connect). Saved hosts ignore
+   * this and keep their own setting. Off by default.
+   */
+  temporaryConnectionsAllowLegacyAlgorithms: boolean;
+  /**
+   * Start SSH connections that have no saved host (external launches, deep
+   * links, and quick connect) in network device mode. Saved hosts and groups
+   * keep their own device type. Off by default.
+   */
+  temporaryConnectionsNetworkDeviceMode: boolean;
   keepaliveInterval: number; // Seconds between SSH-level keepalive packets (0 = disabled)
   keepaliveCountMax: number; // Unanswered keepalives before declaring the connection dead
   sshAutoReconnectEnabled: boolean; // Automatically reconnect SSH sessions after unexpected disconnects
+  sshAutoReconnectInterval: number; // Seconds between automatic SSH reconnect attempts (5-3600)
   x11Display: string; // Optional local X11 DISPLAY override (empty = use system DISPLAY/default)
 
   // Mosh Connection
@@ -174,6 +206,14 @@ export interface TerminalSettings {
   // the "Upload clipboard image" action (SFTP upload + remote-path paste)
   // instead of falling back to a text paste. Remote SSH sessions only.
   autoUploadClipboardImageOnPaste: boolean;
+
+  // When true, pasting multiple lines first shows a confirmation dialog with
+  // a line/character summary, an editable preview, and send / send-line-by-line
+  // / cancel actions. Protects network-device CLIs (Cisco IOS, Huawei VRP,
+  // H3C Comware) that do not implement bracketed paste (#3398).
+  confirmBeforeMultilinePaste: boolean;
+  /** Minimum line count that triggers the multi-line paste confirmation. */
+  multilinePasteConfirmMinLines: number;
 
   // Shell `clear` command behavior — controls whether CSI 3 J (erase scrollback)
   // from the shell is honored. Default true matches POSIX/ncurses since 2013:
@@ -242,6 +282,8 @@ export interface TerminalSettings {
   autocompleteMaxSuggestions: number; // Maximum suggestions in popup menu
   /** Scope for history-backed autocomplete suggestions (host vs all hosts). */
   autocompleteHistoryScope: AutocompleteHistoryScope;
+  /** Include matching code snippets in terminal autocomplete suggestions. */
+  autocompleteShowSnippets: boolean;
 
   /**
    * Assist for sudo/su password prompts: off, quick Enter-to-paste (hint),
@@ -284,6 +326,7 @@ export const DEFAULT_KEYWORD_HIGHLIGHT_RULES: KeywordHighlightRule[] = [
   { id: 'info', label: 'Info', patterns: ['\\[info\\]', '\\[notice\\]', '\\[note\\]', '\\bnotice\\b', '\\bnote\\b'], color: '#3B82F6', enabled: true },
   { id: 'debug', label: 'Debug', patterns: ['\\[debug\\]', '\\[trace\\]', '\\[verbose\\]', '\\bdebug\\b', '\\btrace\\b', '\\bverbose\\b'], color: '#A78BFA', enabled: true },
   { id: 'ip-mac', label: 'URL, IP & MAC', patterns: [URL_HIGHLIGHT_PATTERN, IPV4_HIGHLIGHT_PATTERN, IPV6_HIGHLIGHT_PATTERN, MAC_ADDRESS_HIGHLIGHT_PATTERN], color: '#EC4899', enabled: true },
+  { id: 'unix-path', label: 'Unix paths', patterns: ["(?<=\")(?:/|~/)[^\"\\r\\n]+(?=\")|(?<=')(?:/|~/)[^'\\r\\n]+(?=')|(?<![\\w.:/\"'\\u0080-\\uFFFF])(?:/|~/)[^\\s\"']+"], color: '#A78BFA', enabled: true },
 ];
 
 const cloneKeywordHighlightRule = (rule: KeywordHighlightRule): KeywordHighlightRule => ({
@@ -370,6 +413,12 @@ const isDynamicTabTitleMode = (value: unknown): value is DynamicTabTitleMode => 
   value === 'all'
 );
 
+const isTerminalTabDoubleClickBehavior = (value: unknown): value is TerminalTabDoubleClickBehavior => (
+  value === 'duplicate' ||
+  value === 'copy' ||
+  value === 'disabled'
+);
+
 const isHostInfoBarTitleMode = (value: unknown): value is HostInfoBarTitleMode => (
   value === 'address' ||
   value === 'label'
@@ -396,6 +445,20 @@ const isDisconnectedNoticeMode = (value: unknown): value is DisconnectedNoticeMo
   value === 'terminal' || value === 'dialog'
 );
 
+export const normalizeCursorBarWidth = (value: unknown): number => {
+  const width = typeof value === 'number' ? value : DEFAULT_TERMINAL_SETTINGS.cursorBarWidth;
+  return Number.isFinite(width) ? Math.min(4, Math.max(1, Math.round(width))) : DEFAULT_TERMINAL_SETTINGS.cursorBarWidth;
+};
+
+export const SSH_AUTO_RECONNECT_INTERVAL_MIN = 5;
+export const SSH_AUTO_RECONNECT_INTERVAL_MAX = 3600;
+
+export const normalizeSshAutoReconnectInterval = (value: unknown): number => (
+  typeof value === 'number' && Number.isFinite(value)
+    ? Math.min(SSH_AUTO_RECONNECT_INTERVAL_MAX, Math.max(SSH_AUTO_RECONNECT_INTERVAL_MIN, Math.round(value)))
+    : SSH_AUTO_RECONNECT_INTERVAL_MIN
+);
+
 export const normalizeTerminalSettings = (
   settings?: Partial<TerminalSettings> | null,
 ): TerminalSettings => {
@@ -409,13 +472,20 @@ export const normalizeTerminalSettings = (
   const mergedSettings = {
     ...DEFAULT_TERMINAL_SETTINGS,
     ...(settings ?? {}),
+    contextChipsEnabled: settings?.contextChipsEnabled !== false,
     middleClickBehavior,
     middleClickPaste: middleClickBehavior === 'paste',
     wordSeparators,
+    linkBrowser: settings?.linkBrowser === 'system' ? 'system' as const : 'netcatty' as const,
     shiftEnterNewlineText,
+    cursorBarWidth: normalizeCursorBarWidth(settings?.cursorBarWidth),
+    sshAutoReconnectInterval: normalizeSshAutoReconnectInterval(settings?.sshAutoReconnectInterval),
     dynamicTabTitleMode: isDynamicTabTitleMode(settings?.dynamicTabTitleMode)
       ? settings.dynamicTabTitleMode
       : DEFAULT_TERMINAL_SETTINGS.dynamicTabTitleMode,
+    tabDoubleClickBehavior: isTerminalTabDoubleClickBehavior(settings?.tabDoubleClickBehavior)
+      ? settings.tabDoubleClickBehavior
+      : DEFAULT_TERMINAL_SETTINGS.tabDoubleClickBehavior,
     hostInfoBarTitleMode: isHostInfoBarTitleMode(settings?.hostInfoBarTitleMode)
       ? settings.hostInfoBarTitleMode
       : DEFAULT_TERMINAL_SETTINGS.hostInfoBarTitleMode,
@@ -425,6 +495,7 @@ export const normalizeTerminalSettings = (
     autocompleteHistoryScope: isAutocompleteHistoryScope(settings?.autocompleteHistoryScope)
       ? settings.autocompleteHistoryScope
       : DEFAULT_TERMINAL_SETTINGS.autocompleteHistoryScope,
+    autocompleteShowSnippets: settings?.autocompleteShowSnippets !== false,
     oscNotifications: isOscNotificationMode(settings?.oscNotifications)
       ? settings.oscNotifications
       : DEFAULT_TERMINAL_SETTINGS.oscNotifications,
@@ -446,8 +517,15 @@ export const normalizeTerminalSettings = (
 
   return {
     ...mergedSettings,
+    temporaryConnectionsAllowLegacyAlgorithms:
+      mergedSettings.temporaryConnectionsAllowLegacyAlgorithms === true,
+    temporaryConnectionsNetworkDeviceMode:
+      mergedSettings.temporaryConnectionsNetworkDeviceMode === true,
     rendererType,
     autocompleteMaxSuggestions,
+    multilinePasteConfirmMinLines: normalizeMultilinePasteConfirmMinLines(
+      mergedSettings.multilinePasteConfirmMinLines,
+    ),
     hibernateHiddenTabsDelaySec: normalizeHibernateHiddenTabsDelaySec(
       mergedSettings.hibernateHiddenTabsDelaySec,
     ),
@@ -479,7 +557,19 @@ export const normalizeTerminalSettings = (
 /** Default scrollback rows for new installs (VS Code uses 1000; we keep a modest headroom). */
 export const DEFAULT_TERMINAL_SCROLLBACK = 3000;
 
+/** Backslash-escaped Shift+Enter text for a fresh install (legacy Alt+Enter). */
+export const DEFAULT_SHIFT_ENTER_NEWLINE_TEXT = '\\e\\r';
+
+/**
+ * Stored forms of the pre-#3770 Shift+Enter default. `\\n` is the escaped
+ * setting string; `\n` is a raw newline if one was ever persisted.
+ */
+export function isLegacyDefaultShiftEnterNewlineText(value: unknown): boolean {
+  return value === '\\n' || value === '\n';
+}
+
 const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
+  contextChipsEnabled: true,
   scrollback: DEFAULT_TERMINAL_SCROLLBACK,
   drawBoldInBrightColors: true,
   terminalEmulationType: 'xterm-256color',
@@ -492,12 +582,14 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   fallbackFont: '',
   cursorShape: 'block',
   cursorBlink: true,
+  cursorBarWidth: 2,
   highlightCursorLine: false,
   minimumContrastRatio: 1,
   altAsMeta: false,
   optionArrowWordJump: false,
   shiftEnterNewlineEnabled: true,
-  shiftEnterNewlineText: '\\n',
+  shiftEnterNewlineText: DEFAULT_SHIFT_ENTER_NEWLINE_TEXT,
+  shiftEnterForceText: false,
   kittyKeyboardProtocolEnabled: false,
   scrollOnInput: true,
   scrollOnOutput: false,
@@ -505,6 +597,7 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   scrollOnPaste: true,
   smoothScrolling: false,
   rightClickBehavior: 'context-menu',
+  rightClickLongPressMenu: false,
   showContextMenuOverFullscreenApps: false,
   middleClickBehavior: 'paste',
   copyOnSelect: false,
@@ -512,7 +605,11 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   middleClickPaste: true,
   wordSeparators: DEFAULT_TERMINAL_WORD_SEPARATORS,
   linkModifier: 'none',
-  autoCloseOnExit: true,
+  linkBrowser: 'netcatty',
+  // Off by default: remote graceful channel closes can be reported as a clean
+  // exit (code 0), which would auto-close tabs on network drops. Users who
+  // want close-on-exit can enable it in Settings -> Terminal -> Behavior.
+  autoCloseOnExit: false,
   // Issue #3087: keep terminal history visible after an established session disconnects.
   disconnectedNoticeMode: 'terminal',
   keywordHighlightEnabled: true,
@@ -526,9 +623,16 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   // reply to keepalive@openssh.com (older routers/switches) should set their
   // own per-host keepaliveOverride and dial these values down.
   verifyHostKeys: true,
+  temporaryConnectionsAllowLegacyAlgorithms: false,
+  temporaryConnectionsNetworkDeviceMode: false,
   keepaliveInterval: 30,
   keepaliveCountMax: 10,
-  sshAutoReconnectEnabled: false,
+  // On by default: unexpected transport drops (VPN / Wi-Fi blips) schedule an
+  // in-place reconnect every 5s with the same session id. Clean shell exits
+  // still close the tab, and administrative idle/timeout exits stay
+  // disconnected. Users on always-stable links can turn it off.
+  sshAutoReconnectEnabled: true,
+  sshAutoReconnectInterval: SSH_AUTO_RECONNECT_INTERVAL_MIN,
   x11Display: '', // Empty = use DISPLAY/default local X server
   moshClientPath: '', // Legacy mosh-client override; normal UI uses bundled mosh-client
   showHostInfoBar: true, // Preserve the existing host information bar by default
@@ -541,12 +645,16 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   systemManagerDockerStatsRefreshInterval: 3,
   disableBracketedPaste: false, // Bracketed paste enabled by default
   autoUploadClipboardImageOnPaste: false, // Opt-in: image in clipboard auto-uploads on paste (remote sessions)
+  confirmBeforeMultilinePaste: false, // Opt-in: ask before pasting multiple lines (#3398)
+  multilinePasteConfirmMinLines: 2, // Paste of 2+ lines asks for confirmation
   clearWipesScrollback: true, // POSIX-standard: shell `clear` clears scrollback too
   preserveSelectionOnInput: false, // Opt-in: keep selection alive when typing
   forcePromptNewLine: false, // Opt-in: keep the next shell prompt visually separated from unterminated final output lines
   osc52Clipboard: 'write-only', // OSC-52: allow remote programs to write clipboard by default
   oscNotifications: 'always', // Honor OSC 9/777/99 desktop notifications by default
   dynamicTabTitleMode: 'agent',
+  // Prefer an independent SSH login so a double-click never restores the source cwd.
+  tabDoubleClickBehavior: 'duplicate',
   rendererType: 'auto', // Auto-detect best renderer based on hardware
   hibernateHiddenTabs: false,
   hibernateHiddenTabsDelaySec: 5,
@@ -573,6 +681,7 @@ const DEFAULT_TERMINAL_SETTINGS: TerminalSettings = {
   autocompleteMinChars: 1, // Start suggesting after 1 character
   autocompleteMaxSuggestions: 50, // Show up to 50 suggestions (popup scrolls)
   autocompleteHistoryScope: 'host', // Per-host history suggestions by default (#2595)
+  autocompleteShowSnippets: true, // Include matching code snippets in autocomplete by default
   passwordPromptAssist: 'hint', // Historical sudo confirm-to-fill; picker is opt-in (#2156)
 };
 
@@ -584,6 +693,13 @@ export interface TerminalTheme {
   colors: {
     background: string;
     foreground: string;
+    /**
+     * Optional intense variant for bold text drawn with the default foreground
+     * (SGR 1 / SGR 39;1). When set and different from `foreground`, bold text
+     * without an explicit ANSI color renders with this color instead (#3352).
+     * Explicit ANSI colors keep the existing normal/bright palette behavior.
+     */
+    foregroundIntense?: string;
     cursor: string;
     selection: string;
     black: string;
@@ -630,6 +746,10 @@ export interface TerminalSession {
   charset?: string; // Connection-time charset override (e.g. for quick-connect serial)
   // Serial-specific connection settings
   serialConfig?: SerialConfig;
+  // Remote desktop (VNC / RDP) session configuration & companion marker
+  vncConfig?: VncConfig;
+  rdpConfig?: RdpConfig;
+  remoteDesktopCompanion?: boolean;
   localShell?: string;       // Shell command for local terminals (from discovery)
   localShellArgs?: string[]; // Shell args for local terminals (from discovery)
   localShellName?: string;   // Display name for local shell (e.g., "Zsh", "Ubuntu (WSL)")
@@ -654,6 +774,10 @@ export interface TerminalSession {
   customName?: string;
   /** Runtime shell-reported window title (OSC 0/2), shown on tabs when enabled */
   dynamicTitle?: string;
+  /** Runtime hostname detected from the current shell prompt (presentation only) */
+  promptHostname?: string;
+  /** The prompt hostname came from a target reached through an interactive jump host. */
+  promptHostnameFromJumpServer?: boolean;
   /** Sticky coding CLI provider detected from launch command or window title */
   codingCliProviderId?: CodingCliProviderId;
   /** Runtime marker for sessions reconstructed from startup restore. */
@@ -678,6 +802,13 @@ export interface TerminalSession {
    * external MCP session list.
    */
   hiddenFromTabs?: boolean;
+  externalMcpOwned?: true;
+  /**
+   * Runtime marker for a user tab moved into its own window ("Move tab to new
+   * window"). Set together with hiddenFromTabs; unlike silent AI sessions it
+   * still restores on relaunch and returns to the tab bar when the window closes.
+   */
+  poppedOut?: boolean;
   /** Runtime hint to auto-open a side panel once the session connects. */
   autoOpenSidePanel?: 'sftp';
   /** Latest known working directory captured from terminal cwd tracking. */

@@ -3,9 +3,12 @@ import assert from 'node:assert/strict';
 import {
   buildGrantFromApproval,
   buildGrantsFromApproval,
+  HIGH_RISK_REMOTE_DESKTOP_CAPABILITY_ID,
+  isFreshApprovalOnlyCapability,
   listGrantableCapabilityIds,
   matchPermissionGrant,
   patternMatches,
+  sanitizePermissionGrants,
   type PermissionGrantRule,
 } from './permissionGrants';
 
@@ -36,6 +39,48 @@ describe('permissionGrants', () => {
       args: { command: 'ls -la /tmp' },
     });
     assert.ok(matched);
+  });
+
+  it('matches host grants only for sessions on the selected saved host', () => {
+    const rules = [baseRule({ capabilityId: '*', sessionPattern: 'host:test-host' })];
+    assert.ok(matchPermissionGrant(rules, {
+      capabilityId: 'terminal.execute', sessionId: 'ssh-test', hostId: 'test-host', args: { command: 'date' },
+    }));
+    assert.equal(matchPermissionGrant(rules, {
+      capabilityId: 'terminal.execute', sessionId: 'ssh-prod', hostId: 'prod-host', args: { command: 'date' },
+    }), null);
+    assert.equal(matchPermissionGrant(rules, {
+      capabilityId: 'terminal.execute', sessionId: 'ssh-test', args: { command: 'date' },
+    }), null);
+  });
+
+  it('matches host-open grants only for the verified requested host', () => {
+    const rules = [baseRule({ capabilityId: 'vault.host.open', sessionPattern: 'host:test-host' })];
+    assert.ok(matchPermissionGrant(rules, {
+      capabilityId: 'vault.host.open', hostId: 'test-host', args: { hostId: 'test-host' },
+    }));
+    assert.equal(matchPermissionGrant(rules, {
+      capabilityId: 'vault.host.open', hostId: 'prod-host', args: { hostId: 'prod-host' },
+    }), null);
+    assert.equal(matchPermissionGrant(rules, {
+      capabilityId: 'vault.host.open', args: { hostId: 'test-host' },
+    }), null);
+  });
+
+  it('keeps a saved command allowance on the approved host', () => {
+    const rules = [baseRule({ sessionPattern: 'host:prod-host', commandPattern: 'systemctl status *' })];
+    assert.ok(matchPermissionGrant(rules, {
+      capabilityId: 'terminal.execute', sessionId: 'ssh-prod', hostId: 'prod-host',
+      args: { command: 'systemctl status nginx' },
+    }));
+    assert.equal(matchPermissionGrant(rules, {
+      capabilityId: 'terminal.execute', sessionId: 'ssh-test', hostId: 'test-host',
+      args: { command: 'systemctl status nginx' },
+    }), null);
+    assert.equal(matchPermissionGrant(rules, {
+      capabilityId: 'terminal.execute', sessionId: 'ssh-prod', hostId: 'prod-host',
+      args: { command: 'systemctl restart nginx' },
+    }), null);
   });
 
   it('does not match a different capability', () => {
@@ -414,5 +459,34 @@ describe('permissionGrants', () => {
   it('patternMatches supports regex literals', () => {
     assert.equal(patternMatches('/^ls\\b/', 'ls -la'), true);
     assert.equal(patternMatches('/^ls\\b/', 'cat file'), false);
+  });
+
+  it('keeps high-risk remote desktop chords fresh-approval-only (never grantable or matched)', () => {
+    assert.equal(isFreshApprovalOnlyCapability(HIGH_RISK_REMOTE_DESKTOP_CAPABILITY_ID), true);
+    assert.equal(isFreshApprovalOnlyCapability('harness.remote_desktop.act'), false);
+    assert.deepEqual(buildGrantsFromApproval(HIGH_RISK_REMOTE_DESKTOP_CAPABILITY_ID, {}), []);
+
+    // Even if a stored rule or wildcard rule exists, matchPermissionGrant refuses it
+    const rules: PermissionGrantRule[] = [
+      baseRule({ capabilityId: HIGH_RISK_REMOTE_DESKTOP_CAPABILITY_ID, sessionPattern: '*' }),
+      baseRule({ id: 'grant-host', capabilityId: '*', sessionPattern: 'host:win-1' }),
+    ];
+    assert.equal(
+      matchPermissionGrant(rules, {
+        capabilityId: HIGH_RISK_REMOTE_DESKTOP_CAPABILITY_ID,
+        sessionId: 'rdp-1',
+        hostId: 'win-1',
+        args: { actions: [{ type: 'key', key: 'Ctrl+Alt+Del' }] },
+      }),
+      null,
+    );
+
+    // sanitizePermissionGrants strips any legacy/tampered high-risk grant
+    const sanitized = sanitizePermissionGrants([
+      { id: 'bad', capabilityId: HIGH_RISK_REMOTE_DESKTOP_CAPABILITY_ID, sessionPattern: '*', createdAt: 1 },
+      { id: 'ok', capabilityId: 'harness.remote_desktop.act', sessionPattern: '*', createdAt: 2 },
+    ]);
+    assert.equal(sanitized.length, 1);
+    assert.equal(sanitized[0]?.capabilityId, 'harness.remote_desktop.act');
   });
 });

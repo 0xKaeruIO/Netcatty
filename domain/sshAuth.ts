@@ -2,6 +2,7 @@ import type { GroupConfig, Host, HostAuthMethod, Identity, SSHKey } from "./mode
 import { sanitizeCredentialValue } from "./credentials";
 import { applyGroupDefaults } from "./groupConfig";
 import { isSshAgentNoneValue } from "./sshAgentSettings";
+import { requiresFidoSshAgentAuth } from "./fidoSsh";
 
 type HostAuthOverride = {
   authMethod?: HostAuthMethod;
@@ -26,7 +27,7 @@ const hasAgentEnablingDirectives = (
   host: Pick<Host, "addKeysToAgent" | "useKeychain">,
   identityAgent?: string,
 ): boolean => Boolean(
-  identityAgent
+  (identityAgent?.trim() && !isSshAgentNoneValue(identityAgent))
   || (
     typeof host.addKeysToAgent === "string"
     && host.addKeysToAgent.trim().length > 0
@@ -85,20 +86,64 @@ export const applyHostAuthMethodSelection = <T extends Host>(
   };
 };
 
+type AgentSettings = Pick<Host, "useSshAgent" | "identityAgent" | "identitiesOnly" | "addKeysToAgent" | "useKeychain">;
+
+export const isSystemSshAgentEnabled = (host: AgentSettings, method?: HostAuthMethod): boolean => {
+  if (method === "password" || method === "certificate" || isSshAgentNoneValue(host.identityAgent)) return false;
+  return method === "auto" ? host.useSshAgent !== false : host.useSshAgent === true;
+};
+
+export const applySshAgentAuth = (host: Host, username = host.username): Host => ({
+  ...host,
+  username,
+  authMethod: "auto",
+  authPolicyVersion: 1,
+  useSshAgent: true,
+  identityAgent: isSshAgentNoneValue(host.identityAgent) ? undefined : host.identityAgent,
+  identitiesOnly: host.identityFilePaths?.some((path) => path.trim()) ? host.identitiesOnly : undefined,
+  password: undefined,
+  identityFileId: undefined,
+  identityId: "",
+});
+
+// 自动模式未指定代理或筛选条件时保留可选状态，允许使用其他登录方式。
+const resolveAgentRequirement = (host: AgentSettings, method: HostAuthMethod): true | undefined =>
+  method !== "auto" || host.identitiesOnly || hasAgentEnablingDirectives(host, host.identityAgent)
+    ? true
+    : undefined;
+
 export const resolveSshAgentToggleUpdate = (
-  host: Pick<Host, "identityAgent" | "addKeysToAgent" | "useKeychain">,
+  host: AgentSettings,
   authMethod: HostAuthMethod,
   enabling: boolean,
 ): Pick<Host, "useSshAgent" | "identityAgent"> => {
-  const identityAgent = enabling && isSshAgentNoneValue(host.identityAgent)
-    ? undefined
-    : host.identityAgent;
-  const hasExplicitAgentSettings = hasAgentEnablingDirectives(host, identityAgent);
+  const identityAgent = enabling && isSshAgentNoneValue(host.identityAgent) ? undefined : host.identityAgent;
   return {
-    useSshAgent: enabling
-      ? (authMethod === "auto" && !hasExplicitAgentSettings ? undefined : true)
-      : false,
+    useSshAgent: enabling ? resolveAgentRequirement({ ...host, identityAgent }, authMethod) : false,
     identityAgent,
+  };
+};
+
+export const resolveSshAgentSocketInputUpdate = (
+  host: AgentSettings,
+  authMethod: HostAuthMethod,
+  rawValue: string,
+): Pick<Host, "useSshAgent" | "identityAgent"> => {
+  const identityAgent = rawValue.trim() ? rawValue : undefined;
+  return {
+    useSshAgent: resolveAgentRequirement({ ...host, identityAgent }, authMethod),
+    identityAgent,
+  };
+};
+
+export const resolveSshAgentIdentitiesOnlyToggleUpdate = (
+  host: AgentSettings,
+  authMethod: HostAuthMethod,
+): Pick<Host, "useSshAgent" | "identitiesOnly"> => {
+  const identitiesOnly = !host.identitiesOnly;
+  return {
+    useSshAgent: resolveAgentRequirement({ ...host, identitiesOnly }, authMethod),
+    identitiesOnly,
   };
 };
 
@@ -240,9 +285,29 @@ export const resolveBridgeKeyAuth = (args: {
   passphrase?: string;
 } => {
   const { key, fallbackIdentityFilePaths, passphrase } = args;
+  const isFidoSk = requiresFidoSshAgentAuth({
+    type: key?.type,
+    publicKey: key?.publicKey,
+    privateKey: key?.privateKey,
+  });
   const identityFilePaths = key?.source === "reference" && key.filePath
     ? [key.filePath]
     : fallbackIdentityFilePaths;
+
+  // SK private material is an OpenSSH key *handle*. Pass it through so the
+  // main process can load it into the system agent; never use it for local
+  // software signing (startSession routes SK handles to ssh-add).
+  if (isFidoSk) {
+    return {
+      privateKey: key?.source === "reference"
+        ? undefined
+        : sanitizeCredentialValue(key?.privateKey),
+      identityFilePaths: key?.source === "reference" && key.filePath
+        ? [key.filePath]
+        : identityFilePaths,
+      passphrase: sanitizeCredentialValue(passphrase ?? key?.passphrase),
+    };
+  }
 
   return {
     privateKey: key?.source === "reference" ? undefined : sanitizeCredentialValue(key?.privateKey),
@@ -251,9 +316,23 @@ export const resolveBridgeKeyAuth = (args: {
   };
 };
 
+/** Preferred agent identity blobs for IdentitiesOnly selection. */
+const resolveAgentPublicKeys = (
+  key?: Pick<SSHKey, "publicKey" | "certificate">,
+): string[] | undefined => {
+  const keys: string[] = [];
+  const publicKey = key?.publicKey?.trim();
+  const certificate = key?.certificate?.trim();
+  if (publicKey) keys.push(publicKey);
+  // ssh-add -L lists the bare key and certificate as distinct identities; when
+  // the vault stores them separately, both must be selectable under IdentitiesOnly.
+  if (certificate && certificate !== publicKey) keys.push(certificate);
+  return keys.length > 0 ? keys : undefined;
+};
+
 export const resolveBridgeSshAgentAuth = (
   host: Pick<Host, "authMethod" | "useSshAgent" | "identityAgent" | "identityFilePaths" | "identitiesOnly" | "addKeysToAgent" | "useKeychain" | "agentForwarding">,
-  key?: Pick<SSHKey, "certificate" | "publicKey" | "source" | "filePath">,
+  key?: Pick<SSHKey, "certificate" | "publicKey" | "source" | "filePath" | "type" | "privateKey">,
   authMethod?: HostAuthMethod,
 ): {
   useSshAgent?: boolean;
@@ -268,39 +347,86 @@ export const resolveBridgeSshAgentAuth = (
     && !isSshAgentNoneValue(host.identityAgent)
     ? { identityAgent: host.identityAgent }
     : {};
-  if (authMethod === "password" || authMethod === "certificate" || key?.certificate?.trim()) {
+
+  const isFidoSk = requiresFidoSshAgentAuth({
+    type: key?.type,
+    publicKey: key?.publicKey,
+    privateKey: key?.privateKey,
+  });
+
+  const hasAgentSelector = Boolean(
+    key?.publicKey?.trim()
+    || (key?.source === "reference" && key.filePath?.trim())
+    || host.identityFilePaths?.some((filePath) => filePath.trim())
+    // Inline imported sk private key handle still needs agent; selection uses
+    // the public key when present, otherwise the agent is used non-strictly.
+    || (isFidoSk && key?.privateKey?.trim()),
+  );
+
+  // FIDO2 SK keys always require the system agent (hardware signs via
+  // ssh-sk-helper), whether selected explicitly or via a CA certificate
+  // wrapping the SK public key.
+  const fidoAgentAuth = () => {
+    if (!hasAgentSelector && !key?.privateKey?.trim()) {
+      return { useSshAgent: false };
+    }
+    const agentPublicKeys = resolveAgentPublicKeys(key);
+    return {
+      useSshAgent: true,
+      identityAgent: host.identityAgent,
+      identitiesOnly: Boolean(key?.publicKey?.trim() || (key?.source === "reference" && key.filePath)),
+      addKeysToAgent: host.addKeysToAgent ?? "yes",
+      useKeychain: host.useKeychain,
+      ...(agentPublicKeys ? { agentPublicKeys } : {}),
+    };
+  };
+
+  if (authMethod === "password") {
     return { useSshAgent: false, ...forwardingAgent };
   }
-  if (authMethod === "key") {
-    const hasAgentSelector = Boolean(
-      key?.publicKey?.trim()
-      || (key?.source === "reference" && key.filePath?.trim())
-      || host.identityFilePaths?.some((filePath) => filePath.trim()),
-    );
-    if (host.useSshAgent !== true || !hasAgentSelector) {
+
+  if (authMethod === "certificate" || key?.certificate?.trim()) {
+    // A certificate over an SK public key still needs the agent for hardware
+    // signing; only non-FIDO certificate auth bypasses the agent entirely.
+    if (isFidoSk) {
+      return fidoAgentAuth();
+    }
+    return { useSshAgent: false, ...forwardingAgent };
+  }
+
+  if (authMethod === "key" || isFidoSk) {
+    // Explicit key auth without agent only works for soft keys; FIDO SK
+    // material is routed through the agent regardless of authMethod.
+    if (isFidoSk) {
+      return fidoAgentAuth();
+    }
+    if (!isSystemSshAgentEnabled(host, authMethod) || !hasAgentSelector) {
       return { useSshAgent: false, ...forwardingAgent };
     }
+    const agentPublicKeys = resolveAgentPublicKeys(key);
     return {
       useSshAgent: true,
       identityAgent: host.identityAgent,
       identitiesOnly: true,
       addKeysToAgent: host.addKeysToAgent,
       useKeychain: host.useKeychain,
-      ...(key?.publicKey?.trim() ? { agentPublicKeys: [key.publicKey] } : {}),
+      ...(agentPublicKeys ? { agentPublicKeys } : {}),
     };
   }
+  if (!isSystemSshAgentEnabled(host, authMethod)) return { useSshAgent: false, ...forwardingAgent };
   if (host.useSshAgent !== true) {
-    return authMethod === "auto" && host.useSshAgent !== false
-      ? forwardingAgent
-      : { useSshAgent: false, ...forwardingAgent };
+    return host.identityAgent?.trim()
+      ? { ...forwardingAgent, identityAgent: host.identityAgent }
+      : forwardingAgent;
   }
+  const agentPublicKeys = resolveAgentPublicKeys(key);
   return {
     useSshAgent: true,
     identityAgent: host.identityAgent,
     identitiesOnly: host.identitiesOnly,
     addKeysToAgent: host.addKeysToAgent,
     useKeychain: host.useKeychain,
-    ...(key?.publicKey?.trim() ? { agentPublicKeys: [key.publicKey] } : {}),
+    ...(agentPublicKeys ? { agentPublicKeys } : {}),
   };
 };
 
@@ -341,3 +467,27 @@ export const hasBridgeSshCredentials = (auth: {
   auth.identityFilePaths?.length ||
   auth.useSshAgent,
 );
+
+export const shouldPromptForSshAuthBeforeConnect = (args: {
+  host: Host;
+  keys: SSHKey[];
+  identities?: Identity[];
+  resolvedAuth?: Partial<ResolvedHostAuth>;
+  hasPendingAuth?: boolean;
+}): boolean => {
+  if (args.hasPendingAuth) return false;
+  const resolvedAuth = args.resolvedAuth ?? resolveHostAuth({
+    host: args.host,
+    keys: args.keys,
+    identities: args.identities,
+  });
+  if (resolvedAuth.username || resolvedAuth.password || resolvedAuth.keyId) {
+    return false;
+  }
+  const effectiveAuthMethod = resolvedAuth.authMethod ?? resolveHostAuthMethodSelection(args.host);
+  if (effectiveAuthMethod === "password") return true;
+  if (args.host.identityFilePaths?.some((filePath) => filePath.trim())) return false;
+  if (effectiveAuthMethod !== "auto") return true;
+  const configured = args.host.useSshAgent === true || Boolean(args.host.identityAgent?.trim());
+  return !configured || !isSystemSshAgentEnabled(args.host, effectiveAuthMethod);
+};

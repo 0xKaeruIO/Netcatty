@@ -1,13 +1,25 @@
+import { ComposeGitBranchChip } from './ComposeGitBranchChip';
+import { ComposeGitChangesChip } from './ComposeGitChangesChip';
+import { ComposeDirectoryPicker } from './ComposeDirectoryPicker';
 /**
  * Terminal Compose Bar
  * An immersive prompt bar below the terminal with a quick-snippet strip,
  * user-resizable height, and terminal-matched chrome.
  */
 import { GripHorizontal, Pin, Plus, Radio, Search, X } from 'lucide-react';
-import React, { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useComposeGitBranch, type GitBranchCommandDraft } from '../../application/state/useComposeGitBranch';
+import { useGitBranchDraft } from '../../application/state/useGitBranchDraft';
+import { terminalReconnectRegistry } from '../../application/state/terminalReconnectRegistry';
+import { useComposeBarHistory } from '../../application/state/useComposeBarHistory';
+import { canNavigateComposeBarHistory } from '../../domain/composeBarHistory';
+import type { PinnedSnippetDropPosition } from '../../domain/composeBarPinnedSnippets';
+import { STORAGE_KEY_TERMINAL_BROADCAST_PASSWORD_BYPASS } from '../../infrastructure/config/storageKeys';
+import { useStoredBoolean } from '../../application/state/useStoredBoolean';
 import { useComposeBarHeight } from '../../application/state/useComposeBarHeight';
 import { useComposeBarPinnedSnippets } from '../../application/state/useComposeBarPinnedSnippets';
 import { useI18n } from '../../application/i18n/I18nProvider';
+import { useClipboardBackend } from '../../application/state/useClipboardBackend';
 import { resolveSnippetCommand } from '../SnippetExecutionProvider';
 import { Snippet } from '../../types';
 import { cn } from '../../lib/utils';
@@ -20,10 +32,59 @@ import {
   resolveComposeBarDefaultSeedIds,
 } from './composeBarHelpers';
 
+function ComposeGitChips({ sessionId, ...props }: Omit<React.ComponentProps<typeof ComposeGitBranchChip>, 'model'> & {
+  sessionId: string;
+}) {
+  const model = useComposeGitBranch(sessionId);
+  return <>
+    <ComposeGitBranchChip model={model} {...props} />
+    <ComposeGitChangesChip scope={model.scope} worktreeRoot={model.head?.worktreeRoot} theme={props.theme} />
+  </>;
+}
+
 const SNIPPET_STRIP_HEIGHT = 30;
 const RESIZE_HANDLE_HEIGHT = 6;
 
-type ComposeBarTheme = {
+export const COMPOSE_SNIPPET_DRAG_MIME = 'application/x-netcatty-compose-snippet';
+
+const COMPOSE_EDITABLE_CONTEXT_SELECTOR = 'textarea, input, [contenteditable]';
+
+function hasComposeSnippetDragType(dataTransfer: DataTransfer | null | undefined): boolean {
+  if (!dataTransfer?.types) return false;
+  return Array.from(dataTransfer.types).includes(COMPOSE_SNIPPET_DRAG_MIME);
+}
+
+function resolveChipDropPosition(
+  event: Pick<React.DragEvent<HTMLElement>, 'clientX' | 'currentTarget'>,
+): PinnedSnippetDropPosition {
+  const rect = event.currentTarget.getBoundingClientRect();
+  if (!rect || rect.width <= 0) return 'before';
+  return event.clientX < rect.left + rect.width / 2 ? 'before' : 'after';
+}
+
+function resolveStripDropTarget(
+  strip: HTMLElement,
+  clientX: number,
+  pinnedSnippets: readonly Snippet[],
+): { id: string; position: PinnedSnippetDropPosition } | null {
+  const lastSnippet = pinnedSnippets[pinnedSnippets.length - 1];
+  if (!lastSnippet) return null;
+
+  const chips = Array.from(strip.querySelectorAll<HTMLElement>('[data-compose-snippet-id]'));
+  for (const chip of chips) {
+    const id = chip.dataset.composeSnippetId;
+    if (!id) continue;
+    const rect = chip.getBoundingClientRect();
+    if (!rect || rect.width <= 0) continue;
+    if (clientX < rect.left + rect.width / 2) {
+      return { id, position: 'before' };
+    }
+  }
+
+  return { id: lastSnippet.id, position: 'after' };
+}
+
+export type ComposeBarTheme = {
   resolvedBg: string;
   resolvedFg: string;
   borderColor: string;
@@ -56,6 +117,14 @@ interface ComposeBarSnippetChipProps {
   onUnpin: (id: string) => void;
   unpinLabel: string;
   clickHint: string;
+  canReorder: boolean;
+  isBeingDragged: boolean;
+  isDraggingAny: boolean;
+  dropIndicator: PinnedSnippetDropPosition | null;
+  onDragStart: (event: React.DragEvent<HTMLDivElement>, id: string) => void;
+  onDragOver: (event: React.DragEvent<HTMLDivElement>, id: string) => void;
+  onDrop: (event: React.DragEvent<HTMLDivElement>, id: string) => void;
+  onDragEnd: () => void;
 }
 
 const ComposeBarSnippetChip = memo(function ComposeBarSnippetChip({
@@ -65,12 +134,30 @@ const ComposeBarSnippetChip = memo(function ComposeBarSnippetChip({
   onUnpin,
   unpinLabel,
   clickHint,
+  canReorder,
+  isBeingDragged,
+  isDraggingAny,
+  dropIndicator,
+  onDragStart,
+  onDragOver,
+  onDrop,
+  onDragEnd,
 }: ComposeBarSnippetChipProps) {
   const commandPreview = snippet.command.split('\n')[0];
 
   return (
     <div
-      className="group/chip flex items-stretch h-6 max-w-[168px] rounded overflow-hidden flex-shrink-0 transition-colors duration-150"
+      data-compose-snippet-id={snippet.id}
+      draggable={canReorder}
+      onDragStart={(event) => onDragStart(event, snippet.id)}
+      onDragOver={(event) => onDragOver(event, snippet.id)}
+      onDrop={(event) => onDrop(event, snippet.id)}
+      onDragEnd={onDragEnd}
+      className={cn(
+        'group/chip relative flex items-stretch h-6 max-w-[168px] rounded overflow-hidden flex-shrink-0 transition-[background-color,opacity] duration-150',
+        canReorder && 'cursor-grab active:cursor-grabbing',
+        isBeingDragged && 'opacity-45',
+      )}
       style={{ backgroundColor: theme.chipBg, color: theme.resolvedFg }}
       onMouseEnter={(e) => {
         e.currentTarget.style.backgroundColor = theme.chipHoverBg;
@@ -79,6 +166,17 @@ const ComposeBarSnippetChip = memo(function ComposeBarSnippetChip({
         e.currentTarget.style.backgroundColor = theme.chipBg;
       }}
     >
+      {dropIndicator && (
+        <span
+          aria-hidden="true"
+          data-compose-snippet-drop-indicator={dropIndicator}
+          className={cn(
+            'pointer-events-none absolute inset-y-0.5 w-[2px] rounded-full z-10',
+            dropIndicator === 'before' ? 'left-0' : 'right-0',
+          )}
+          style={{ backgroundColor: theme.resolvedFg }}
+        />
+      )}
       <Tooltip>
         <TooltipTrigger asChild>
           <button
@@ -89,16 +187,20 @@ const ComposeBarSnippetChip = memo(function ComposeBarSnippetChip({
             {snippet.label}
           </button>
         </TooltipTrigger>
-        <TooltipContent side="top" className="max-w-xs">
-          <p className="font-medium">{snippet.label}</p>
-          <p className="text-[10px] opacity-80 mt-0.5 font-mono line-clamp-2">
-            {commandPreview}
-          </p>
-          <p className="text-[10px] opacity-60 mt-1">{clickHint}</p>
-        </TooltipContent>
+        {!isDraggingAny && (
+          <TooltipContent side="top" className="max-w-xs">
+            <p className="font-medium">{snippet.label}</p>
+            <p className="text-[10px] opacity-80 mt-0.5 font-mono line-clamp-2">
+              {commandPreview}
+            </p>
+            <p className="text-[10px] opacity-60 mt-1">{clickHint}</p>
+          </TooltipContent>
+        )}
       </Tooltip>
       <button
         type="button"
+        data-compose-snippet-unpin
+        draggable={false}
         className={cn(
           'flex items-center justify-center w-5 shrink-0',
           'opacity-40 hover:opacity-100 group-hover/chip:opacity-70',
@@ -158,30 +260,35 @@ const ComposeBarSnippetManagePopover = memo(function ComposeBarSnippetManagePopo
         if (!next) setSearch('');
       }}
     >
-      <PopoverTrigger asChild>
-        <button
-          type="button"
-          className="h-6 w-6 flex-shrink-0 flex items-center justify-center rounded transition-colors duration-150"
-          style={{ color: theme.mutedFg }}
-          onMouseEnter={(e) => {
-            e.currentTarget.style.backgroundColor = theme.hoverBg;
-            e.currentTarget.style.color = theme.resolvedFg;
-          }}
-          onMouseLeave={(e) => {
-            e.currentTarget.style.backgroundColor = 'transparent';
-            e.currentTarget.style.color = theme.mutedFg;
-          }}
-          aria-label={manageLabel}
-          title={manageLabel}
-        >
-          <Plus size={12} />
-        </button>
-      </PopoverTrigger>
+      <Tooltip open={open ? false : undefined}>
+        <TooltipTrigger asChild>
+          <PopoverTrigger asChild>
+            <button
+              type="button"
+              className="h-6 w-6 flex-shrink-0 flex items-center justify-center rounded transition-colors duration-150"
+              style={{ color: theme.mutedFg }}
+              onMouseEnter={(e) => {
+                e.currentTarget.style.backgroundColor = theme.hoverBg;
+                e.currentTarget.style.color = theme.resolvedFg;
+              }}
+              onMouseLeave={(e) => {
+                e.currentTarget.style.backgroundColor = 'transparent';
+                e.currentTarget.style.color = theme.mutedFg;
+              }}
+              aria-label={manageLabel}
+            >
+              <Plus size={12} />
+            </button>
+          </PopoverTrigger>
+        </TooltipTrigger>
+        <TooltipContent side="top">{manageLabel}</TooltipContent>
+      </Tooltip>
       <PopoverContent
         className="w-72 p-0"
         align="end"
         side="top"
         sideOffset={6}
+        onContextMenu={(event) => event.stopPropagation()}
         style={{
           backgroundColor: theme.resolvedBg,
           borderColor: theme.borderColor,
@@ -267,11 +374,17 @@ const ComposeBarSnippetManagePopover = memo(function ComposeBarSnippetManagePopo
 });
 
 export interface TerminalComposeBarProps {
-  onSend: (text: string) => void;
+  contextChipsEnabled?: boolean;
+  // Return false for rejected or sensitive input so it is not recalled.
+  onSend: (text: string) => boolean | void | Promise<boolean | void>;
+  sessionId: string;
   onClose: () => void;
   onSnippetClick?: (snippet: Snippet) => void;
   snippets?: Snippet[];
   isBroadcastEnabled?: boolean;
+  /** Compose-bar send target. Undefined follows toolbar broadcast. */
+  composeSendToAll?: boolean;
+  onToggleComposeSendTarget?: () => void;
   themeColors?: {
     background: string;
     foreground: string;
@@ -280,14 +393,46 @@ export interface TerminalComposeBarProps {
 
 export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
   onSend,
+  contextChipsEnabled = true,
+  sessionId,
   onClose,
   onSnippetClick,
   snippets = [],
   isBroadcastEnabled,
+  composeSendToAll,
+  onToggleComposeSendTarget,
   themeColors,
 }) => {
   const { t } = useI18n();
+  const { readClipboardText, writeClipboardText } = useClipboardBackend();
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const branchDraftEnter = useRef(false);
+  const restoreDraft = useCallback((draft: string) => {
+    if (textareaRef.current) textareaRef.current.value = draft;
+  }, []);
+  const { prepareRecord, navigate, reset } = useComposeBarHistory(sessionId, restoreDraft);
+  const restoreBranchDraft = useCallback((snapshot: { text: string; selectionStart: number; selectionEnd: number }) => {
+    const el = textareaRef.current;
+    if (el) {
+      el.value = snapshot.text;
+      el.setSelectionRange(snapshot.selectionStart, snapshot.selectionEnd);
+    }
+  }, []);
+  const { status: branchDraftStatus, getDraft: getBranchDraft, stage: stageDraft, cancel: cancelBranchDraft, send: sendBranchDraft } =
+    useGitBranchDraft(sessionId, restoreBranchDraft);
+
+  useLayoutEffect(() => {
+    if (branchDraftStatus === 'ready') textareaRef.current?.focus({ preventScroll: true });
+  }, [branchDraftStatus]);
+
+  const stageBranchCommand = useCallback((draft: GitBranchCommandDraft) => {
+    const el = textareaRef.current;
+    if (!el || !stageDraft(draft, { text: el.value, selectionStart: el.selectionStart, selectionEnd: el.selectionEnd })) return false;
+    reset();
+    el.value = draft.text;
+    el.setSelectionRange(el.value.length, el.value.length);
+    return true;
+  }, [reset, stageDraft]);
   const isComposingRef = useRef(false);
   const resizeCleanupRef = useRef<(() => void) | null>(null);
   const [barHeight, setBarHeight, persistBarHeight] = useComposeBarHeight();
@@ -301,14 +446,117 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
     () => resolveComposeBarDefaultSeedIds(snippets),
     [snippets],
   );
-  const { pinnedIds, unpin, toggle, isPinned } = useComposeBarPinnedSnippets(
+  const { pinnedIds, unpin, toggle, reorder, isPinned } = useComposeBarPinnedSnippets(
     snippetIdKey,
     defaultSeedIds,
   );
+  const draggedSnippetIdRef = useRef<string | null>(null);
+  const [draggedSnippetId, setDraggedSnippetId] = useState<string | null>(null);
+  const [snippetDropTarget, setSnippetDropTarget] = useState<{
+    id: string;
+    position: PinnedSnippetDropPosition;
+  } | null>(null);
 
   heightRef.current = barHeight;
 
   const theme = useMemo(() => buildTheme(themeColors), [themeColors]);
+
+  // Opt-in "broadcast without password protection" (#3488). Shared storage key
+  // with the terminal runtime, which reads it to keep broadcasting during
+  // password / interactive prompts while this switch is on.
+  const [allowPasswordBroadcast, setAllowPasswordBroadcast] = useStoredBoolean(
+    STORAGE_KEY_TERMINAL_BROADCAST_PASSWORD_BYPASS,
+    false,
+  );
+  const [broadcastMenuAnchor, setBroadcastMenuAnchor] = useState<{ x: number; y: number; inTextarea: boolean } | null>(null);
+
+  useEffect(() => {
+    if (!broadcastMenuAnchor) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.target instanceof Element && event.target.closest('[data-compose-broadcast-menu]')) return;
+      setBroadcastMenuAnchor(null);
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setBroadcastMenuAnchor(null);
+    };
+    window.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [broadcastMenuAnchor]);
+
+  const sendToAll = composeSendToAll ?? Boolean(isBroadcastEnabled);
+  const handleBroadcastContextMenu = useCallback((event: React.MouseEvent) => {
+    // A solo composer is inside the terminal's context-menu trigger, but this
+    // gesture must never run a terminal action (such as paste into the PTY).
+    event.stopPropagation();
+    if (!isBroadcastEnabled && !sendToAll) {
+      const targetElement = event.target instanceof Element
+        ? event.target
+        : event.target instanceof Node
+          ? event.target.parentElement
+          : null;
+      if (!targetElement?.closest(COMPOSE_EDITABLE_CONTEXT_SELECTOR)) {
+        event.preventDefault();
+      }
+      return;
+    }
+    event.preventDefault();
+    setBroadcastMenuAnchor({
+      x: event.clientX,
+      y: event.clientY,
+      inTextarea: event.target instanceof Element && Boolean(event.target.closest('textarea')),
+    });
+  }, [isBroadcastEnabled, sendToAll]);
+
+  const handleComposeMenuEdit = useCallback(async (action: 'cut' | 'copy' | 'paste' | 'selectAll') => {
+    setBroadcastMenuAnchor(null);
+    const textarea = textareaRef.current;
+    if (!textarea) return;
+    textarea.focus();
+    if (action === 'selectAll') {
+      textarea.select();
+      return;
+    }
+    const start = textarea.selectionStart;
+    const end = textarea.selectionEnd;
+    const draft = getBranchDraft();
+    const canEdit = () => textareaRef.current === textarea && getBranchDraft() === draft && !textarea.readOnly;
+    try {
+      if (action === 'paste') {
+        let text: string | undefined;
+        try { text = await readClipboardText(); } catch { /* Use browser clipboard. */ }
+        if (typeof text !== 'string') text = await navigator.clipboard.readText();
+        if (!text || !canEdit()) return;
+        textarea.setSelectionRange(start, end);
+        if (!document.execCommand('insertText', false, text)) {
+          textarea.setRangeText(text, start, end, 'end');
+          textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        reset();
+        return;
+      }
+      if (start === end) return;
+      const selectedText = textarea.value.slice(start, end);
+      let wroteToBridge = false;
+      try { wroteToBridge = await writeClipboardText(selectedText); } catch { /* Use browser clipboard. */ }
+      if (!wroteToBridge) {
+        await navigator.clipboard.writeText(selectedText);
+      }
+      if (action === 'cut' && canEdit()) {
+        textarea.setSelectionRange(start, end);
+        if (!document.execCommand('delete')) {
+          textarea.setRangeText('', start, end, 'end');
+          textarea.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        reset();
+      }
+    } catch (error) {
+      console.error('Compose bar clipboard action failed', error);
+    }
+  }, [getBranchDraft, readClipboardText, reset, writeClipboardText]);
 
   const snippetsById = useMemo(
     () => mergeComposeBarSnippetMap(snippets),
@@ -321,6 +569,123 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
       .filter((snippet): snippet is Snippet => Boolean(snippet)),
     [pinnedIds, snippetsById],
   );
+  const canReorderSnippets = pinnedSnippets.length > 1;
+
+  const clearSnippetDragState = useCallback(() => {
+    draggedSnippetIdRef.current = null;
+    setDraggedSnippetId(null);
+    setSnippetDropTarget(null);
+  }, []);
+
+  const isComposeSnippetDragEvent = useCallback((event: React.DragEvent) => (
+    draggedSnippetIdRef.current !== null || hasComposeSnippetDragType(event.dataTransfer)
+  ), []);
+
+  const readDraggedSnippetId = useCallback((event: React.DragEvent): string | null => {
+    if (draggedSnippetIdRef.current) return draggedSnippetIdRef.current;
+    try {
+      const fromTransfer = event.dataTransfer?.getData(COMPOSE_SNIPPET_DRAG_MIME);
+      return fromTransfer || null;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleSnippetDragStart = useCallback((event: React.DragEvent<HTMLDivElement>, id: string) => {
+    if (!canReorderSnippets) {
+      event.preventDefault();
+      return;
+    }
+    const targetElement = event.target instanceof Element ? event.target : null;
+    if (targetElement?.closest('[data-compose-snippet-unpin]')) {
+      event.preventDefault();
+      return;
+    }
+    event.stopPropagation();
+    draggedSnippetIdRef.current = id;
+    setDraggedSnippetId(id);
+    setSnippetDropTarget(null);
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      try {
+        event.dataTransfer.setData(COMPOSE_SNIPPET_DRAG_MIME, id);
+      } catch {
+        // Ignore synthetic DragEvent implementations without writable dataTransfer.
+      }
+    }
+  }, [canReorderSnippets]);
+
+  const handleSnippetDragOver = useCallback((event: React.DragEvent<HTMLDivElement>, targetId: string) => {
+    if (!isComposeSnippetDragEvent(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
+    const draggedId = readDraggedSnippetId(event);
+    if (draggedId && draggedId === targetId) {
+      setSnippetDropTarget(null);
+      return;
+    }
+    const position = resolveChipDropPosition(event);
+    setSnippetDropTarget((prev) => (
+      prev?.id === targetId && prev.position === position ? prev : { id: targetId, position }
+    ));
+  }, [isComposeSnippetDragEvent, readDraggedSnippetId]);
+
+  const handleSnippetDrop = useCallback((event: React.DragEvent<HTMLDivElement>, targetId: string) => {
+    if (!isComposeSnippetDragEvent(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const draggedId = readDraggedSnippetId(event);
+    const position = resolveChipDropPosition(event);
+    clearSnippetDragState();
+    if (!draggedId || draggedId === targetId) return;
+    reorder(draggedId, targetId, position);
+  }, [clearSnippetDragState, isComposeSnippetDragEvent, readDraggedSnippetId, reorder]);
+
+  const handleSnippetStripDragOver = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!isComposeSnippetDragEvent(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = 'move';
+    }
+    if (event.target !== event.currentTarget) return;
+    const draggedId = readDraggedSnippetId(event);
+    const target = resolveStripDropTarget(event.currentTarget, event.clientX, pinnedSnippets);
+    if (!target || target.id === draggedId) {
+      setSnippetDropTarget(null);
+      return;
+    }
+    setSnippetDropTarget((prev) => (
+      prev?.id === target.id && prev.position === target.position ? prev : target
+    ));
+  }, [isComposeSnippetDragEvent, pinnedSnippets, readDraggedSnippetId]);
+
+  const handleSnippetStripDragLeave = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!isComposeSnippetDragEvent(event)) return;
+    event.stopPropagation();
+    const related = event.relatedTarget;
+    if (related instanceof Node && event.currentTarget.contains(related)) return;
+    setSnippetDropTarget(null);
+  }, [isComposeSnippetDragEvent]);
+
+  const handleSnippetStripDrop = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!isComposeSnippetDragEvent(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const draggedId = readDraggedSnippetId(event);
+    const target = resolveStripDropTarget(event.currentTarget, event.clientX, pinnedSnippets);
+    clearSnippetDragState();
+    if (!draggedId || !target || draggedId === target.id) return;
+    reorder(draggedId, target.id, target.position);
+  }, [clearSnippetDragState, isComposeSnippetDragEvent, pinnedSnippets, readDraggedSnippetId, reorder]);
+
+  const isolateComposeSnippetDrag = useCallback((event: React.DragEvent<HTMLDivElement>) => {
+    if (!isComposeSnippetDragEvent(event)) return;
+    event.stopPropagation();
+  }, [isComposeSnippetDragEvent]);
 
   const clickHint = t('terminal.composeBar.snippetClickHint');
 
@@ -338,18 +703,33 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
     if (!el) return;
     const text = el.value;
     if (!text) return;
-    onSend(text);
+    const recordSent = prepareRecord();
+    let result: ReturnType<typeof onSend>;
+    try {
+      result = onSend(text);
+    } catch (error) {
+      recordSent();
+      throw error;
+    }
+    void Promise.resolve(result).then((sent) => {
+      recordSent(sent !== false ? text : undefined);
+    }).catch((error: unknown) => {
+      recordSent();
+      console.error('Compose bar send failed', error);
+    });
+    reset();
     el.value = '';
     el.focus();
-  }, [onSend]);
+  }, [onSend, prepareRecord, reset]);
 
   const insertCommand = useCallback((command: string) => {
     const el = textareaRef.current;
-    if (!el) return;
+    if (!el || getBranchDraft()) return;
+    reset();
     const prefix = el.value && !el.value.endsWith('\n') ? '\n' : '';
     el.value = el.value ? `${el.value}${prefix}${command}` : command;
     el.focus();
-  }, []);
+  }, [getBranchDraft, reset]);
 
   const handleSnippetActivate = useCallback(async (snippet: Snippet, sendImmediately: boolean) => {
     if (sendImmediately) {
@@ -368,14 +748,62 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
   }, [insertCommand, onSend, onSnippetClick]);
 
   const handleKeyDown = useCallback((e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (isComposingRef.current || e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
+    if (e.key === 'Enter' && !e.shiftKey) {
+      if (e.repeat && (getBranchDraft() || branchDraftEnter.current)) {
+        // A held Enter can outlast the draft and reach the restored text.
+        e.preventDefault();
+        return;
+      }
+      branchDraftEnter.current = Boolean(getBranchDraft());
+    }
+    if (getBranchDraft()) {
+      if (e.key === 'Enter' && !e.shiftKey) {
+        e.preventDefault();
+        void sendBranchDraft(e.currentTarget.value);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        cancelBranchDraft();
+      }
+      return;
+    }
+    if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') &&
+        !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      const el = e.currentTarget;
+      const direction = e.key === 'ArrowUp' ? 'up' : 'down';
+      if (canNavigateComposeBarHistory(el.value, el.selectionStart, direction, el.selectionEnd)) {
+        const value = navigate(el.value, direction);
+        if (value !== undefined) {
+          e.preventDefault();
+          el.value = value;
+          const position = direction === 'up' ? 0 : value.length;
+          el.setSelectionRange(position, position);
+        }
+      }
+      return;
+    }
     if (e.key === 'Enter' && !e.shiftKey && !isComposingRef.current) {
       e.preventDefault();
+      // Plain Enter on an empty draft reconnects a disconnected session.
+      // Modified Enter and a non-empty draft keep the existing send path (#3767).
+      const plainEnter = !e.altKey && !e.ctrlKey && !e.metaKey;
+      if (
+        plainEnter
+        && !e.currentTarget.value
+        && terminalReconnectRegistry.requestEnterReconnect(sessionId)
+      ) {
+        return;
+      }
       handleSend();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       onClose();
     }
-  }, [handleSend, onClose]);
+  }, [cancelBranchDraft, getBranchDraft, handleSend, navigate, onClose, sendBranchDraft, sessionId]);
+
+  const handleReturnFocus = useCallback(() => {
+    textareaRef.current?.focus({ preventScroll: true });
+  }, []);
 
   const handleResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
@@ -413,11 +841,17 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
   return (
     <div
       className="flex-shrink-0 flex flex-col"
+      data-section="terminal-compose-bar"
       style={{
         height: barHeight,
         backgroundColor: theme.resolvedBg,
         borderTop: `1px solid ${theme.borderColor}`,
       }}
+      onContextMenu={handleBroadcastContextMenu}
+      onDragEnter={isolateComposeSnippetDrag}
+      onDragOver={isolateComposeSnippetDrag}
+      onDragLeave={isolateComposeSnippetDrag}
+      onDrop={isolateComposeSnippetDrag}
     >
       <div
         role="separator"
@@ -435,10 +869,37 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
       </div>
 
       <div
-        className="flex-shrink-0 flex items-center gap-1 px-2 min-w-0"
+        data-compose-top-bar
+        className="flex-shrink-0 flex items-center gap-1.5 px-2 min-w-0"
         style={{ height: SNIPPET_STRIP_HEIGHT }}
       >
-        <div className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto scrollbar-thin">
+        {contextChipsEnabled && (
+          <>
+            <ComposeDirectoryPicker
+              key={sessionId}
+              sessionId={sessionId}
+              theme={theme}
+              onReturnFocus={handleReturnFocus}
+            />
+            <ComposeGitChips key={`git-${sessionId}`} sessionId={sessionId} theme={theme}
+              onReturnFocus={handleReturnFocus} onDraftCommand={stageBranchCommand} draftPending={branchDraftStatus !== null} />
+            {pinnedSnippets.length > 0 && (
+              <span
+                aria-hidden="true"
+                className="h-3.5 w-px flex-shrink-0"
+                style={{ backgroundColor: theme.borderColor }}
+              />
+            )}
+          </>
+        )}
+
+        <div
+          data-compose-snippet-strip
+          className="flex-1 min-w-0 flex items-center gap-1 overflow-x-auto scrollbar-thin"
+          onDragOver={handleSnippetStripDragOver}
+          onDragLeave={handleSnippetStripDragLeave}
+          onDrop={handleSnippetStripDrop}
+        >
           {pinnedSnippets.map((snippet) => (
             <ComposeBarSnippetChip
               key={snippet.id}
@@ -448,6 +909,14 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
               unpinLabel={t('terminal.composeBar.unpinSnippet', { label: snippet.label })}
               onUnpin={unpin}
               onActivate={handleSnippetActivate}
+              canReorder={canReorderSnippets}
+              isBeingDragged={draggedSnippetId === snippet.id}
+              isDraggingAny={draggedSnippetId !== null}
+              dropIndicator={snippetDropTarget?.id === snippet.id ? snippetDropTarget.position : null}
+              onDragStart={handleSnippetDragStart}
+              onDragOver={handleSnippetDragOver}
+              onDrop={handleSnippetDrop}
+              onDragEnd={clearSnippetDragState}
             />
           ))}
         </div>
@@ -468,14 +937,33 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
 
       <div className="flex-1 min-h-0 px-3 pt-1.5 pb-2 flex flex-col">
         <div className="flex flex-1 min-h-0 items-start gap-1.5">
-          {isBroadcastEnabled && (
+          {(onToggleComposeSendTarget || sendToAll) && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <div className="flex items-center cursor-default pt-0.5 flex-shrink-0">
-                  <Radio size={14} className="text-amber-400 animate-pulse" />
-                </div>
+                <button
+                  type="button"
+                  data-compose-send-target={sendToAll ? 'all' : 'active'}
+                  aria-pressed={sendToAll}
+                  aria-label={sendToAll
+                    ? t('terminal.composeBar.sendToAll')
+                    : t('terminal.composeBar.sendToActive')}
+                  className="flex items-center pt-0.5 flex-shrink-0 rounded-sm"
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => onToggleComposeSendTarget?.()}
+                  onContextMenu={handleBroadcastContextMenu}
+                >
+                  <Radio
+                    size={14}
+                    className={sendToAll ? 'text-amber-400 animate-pulse' : undefined}
+                    style={sendToAll ? undefined : { color: theme.mutedFg }}
+                  />
+                </button>
               </TooltipTrigger>
-              <TooltipContent>{t('terminal.composeBar.broadcasting')}</TooltipContent>
+              <TooltipContent>
+                {sendToAll
+                  ? t('terminal.composeBar.broadcasting')
+                  : t('terminal.composeBar.sendToActive')}
+              </TooltipContent>
             </Tooltip>
           )}
 
@@ -488,7 +976,9 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
             )}
             style={{ color: theme.resolvedFg }}
             placeholder={t('terminal.composeBar.placeholder')}
+            readOnly={branchDraftStatus === 'sending'}
             onKeyDown={handleKeyDown}
+            onInput={reset}
             onCompositionStart={() => { isComposingRef.current = true; }}
             onCompositionEnd={() => { isComposingRef.current = false; }}
           />
@@ -518,7 +1008,66 @@ export const TerminalComposeBar: React.FC<TerminalComposeBarProps> = ({
             <TooltipContent>{t('terminal.composeBar.close')}</TooltipContent>
           </Tooltip>
         </div>
+        {branchDraftStatus && branchDraftStatus !== 'sending' && (
+          <p role="status" className="shrink-0 px-2 text-[11px]" style={{ color: theme.mutedFg }}>
+            {t(branchDraftStatus === 'busy' ? 'terminal.directory.busy'
+              : branchDraftStatus === 'unavailable' ? 'terminal.gitBranch.draftUnavailable'
+              : branchDraftStatus === 'singleLine' ? 'terminal.gitBranch.draftSingleLine'
+              : 'terminal.gitBranch.draftHint')}
+          </p>
+        )}
       </div>
+
+      {broadcastMenuAnchor && (
+        <div
+          data-compose-broadcast-menu
+          className="fixed z-[120] min-w-[240px] rounded-md border py-1 shadow-lg"
+          style={{
+            // Clamp horizontally so the 240px-min menu stays on-screen even
+            // when the compose bar is right-clicked near the right edge.
+            left: Math.max(4, Math.min(broadcastMenuAnchor.x, window.innerWidth - 244)),
+            top: Math.max(4, Math.min(broadcastMenuAnchor.y, window.innerHeight - (broadcastMenuAnchor.inTextarea ? 160 : 48))),
+            backgroundColor: theme.resolvedBg,
+            borderColor: theme.borderColor,
+            color: theme.resolvedFg,
+          }}
+          onMouseDown={(event) => event.preventDefault()}
+          onContextMenu={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+          }}
+        >
+          {broadcastMenuAnchor.inTextarea && (
+            <>
+              {(['cut', 'copy', 'paste', 'selectAll'] as const).map((action) => (
+                <button
+                  key={action}
+                  type="button"
+                  className="flex w-full items-center px-2.5 py-1.5 text-left text-[11px] transition-colors duration-150 hover:bg-black/20"
+                  onClick={() => { void handleComposeMenuEdit(action); }}
+                >
+                  {t(`terminal.menu.${action}`)}
+                </button>
+              ))}
+              <div className="my-1 border-t" style={{ borderColor: theme.borderColor }} />
+            </>
+          )}
+          <button
+            data-compose-broadcast-toggle
+            type="button"
+            className="flex w-full items-center gap-2 px-2.5 py-1.5 text-left text-[11px] transition-colors duration-150 hover:bg-black/20"
+            onClick={() => {
+              setAllowPasswordBroadcast((prev) => !prev);
+              setBroadcastMenuAnchor(null);
+            }}
+          >
+            <span className="w-3 shrink-0 text-center" aria-hidden="true">
+              {allowPasswordBroadcast ? '✓' : ''}
+            </span>
+            {t('terminal.composeBar.broadcastAllowPassword')}
+          </button>
+        </div>
+      )}
     </div>
   );
 };

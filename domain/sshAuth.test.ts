@@ -1,7 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { applyHostAuthMethodSelection, hasBridgeSshCredentials, hasRequiredHostAuthCredential, resolveBridgeKeyAuth, resolveBridgeSshAgentAuth, resolveHostAuth, resolveHostAuthMethodForPersistence, resolveHostAuthMethodSelection, resolveHostAutofillPassword, resolveSshAgentToggleUpdate } from "./sshAuth.ts";
+import {
+  applyHostAuthMethodSelection,
+  applySshAgentAuth,
+  hasBridgeSshCredentials,
+  hasRequiredHostAuthCredential,
+  resolveBridgeKeyAuth,
+  resolveBridgeSshAgentAuth,
+  resolveHostAuth,
+  resolveHostAuthMethodForPersistence,
+  resolveHostAuthMethodSelection,
+  resolveHostAutofillPassword,
+  resolveSshAgentIdentitiesOnlyToggleUpdate,
+  resolveSshAgentSocketInputUpdate,
+  resolveSshAgentToggleUpdate,
+  shouldPromptForSshAuthBeforeConnect,
+} from "./sshAuth.ts";
 import { applyGroupDefaults, sanitizeGroupConfig } from "./groupConfig.ts";
 import { sanitizeHost } from "./host.ts";
 import type { Host, Identity, SSHKey } from "./models.ts";
@@ -99,6 +114,36 @@ test("resolveBridgeSshAgentAuth carries system agent settings without private ma
   );
 });
 
+test("resolveBridgeSshAgentAuth forces agent auth for FIDO2 SK vault keys", () => {
+  const skKey: SSHKey = {
+    id: "sk-1",
+    label: "YubiKey",
+    type: "ED25519-SK",
+    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsk-ssh-ed25519@openssh.com\n-----END OPENSSH PRIVATE KEY-----",
+    publicKey: "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAABHNzaDo= yubi",
+    source: "imported",
+    category: "key",
+    created: 1,
+  };
+
+  assert.deepEqual(
+    resolveBridgeSshAgentAuth({ ...autofillBaseHost, useSshAgent: false }, skKey, "key"),
+    {
+      useSshAgent: true,
+      identityAgent: undefined,
+      identitiesOnly: true,
+      addKeysToAgent: "yes",
+      useKeychain: undefined,
+      agentPublicKeys: [skKey.publicKey!],
+    },
+  );
+
+  assert.equal(
+    resolveBridgeKeyAuth({ key: skKey }).privateKey?.includes("OPENSSH PRIVATE KEY"),
+    true,
+  );
+});
+
 test("resolveBridgeSshAgentAuth keeps certificate authentication independent", () => {
   assert.deepEqual(
     resolveBridgeSshAgentAuth({
@@ -106,6 +151,85 @@ test("resolveBridgeSshAgentAuth keeps certificate authentication independent", (
       useSshAgent: true,
     }, { certificate: "ssh-ed25519-cert-v01@openssh.com AAAATEST" }),
     { useSshAgent: false },
+  );
+});
+
+test("resolveBridgeSshAgentAuth keeps agent path for FIDO SK certificates", () => {
+  const skCertKey: SSHKey = {
+    id: "sk-cert-1",
+    label: "YubiKey cert",
+    type: "ED25519-SK",
+    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsk-ssh-ed25519@openssh.com\n-----END OPENSSH PRIVATE KEY-----",
+    publicKey: "sk-ssh-ed25519-cert-v01@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAA yubi",
+    certificate: "sk-ssh-ed25519-cert-v01@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAA yubi",
+    source: "imported",
+    category: "certificate",
+    created: 1,
+  };
+
+  assert.deepEqual(
+    resolveBridgeSshAgentAuth({ ...autofillBaseHost, useSshAgent: false }, skCertKey, "certificate"),
+    {
+      useSshAgent: true,
+      identityAgent: undefined,
+      identitiesOnly: true,
+      addKeysToAgent: "yes",
+      useKeychain: undefined,
+      agentPublicKeys: [skCertKey.publicKey!],
+    },
+  );
+});
+
+test("resolveBridgeSshAgentAuth selects staged SK certificate under IdentitiesOnly", () => {
+  const barePub =
+    "sk-ssh-ed25519@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5QG9wZW5zc2guY29tAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIAAAABHNzaDo= yubi";
+  const cert =
+    "sk-ssh-ed25519-cert-v01@openssh.com AAAAGnNrLXNzaC1lZDI1NTE5LWNlcnQtdjAxQG9wZW5zc2guY29tAAAA yubi";
+  const skCertKey: SSHKey = {
+    id: "sk-cert-bare-1",
+    label: "YubiKey cert staged",
+    type: "ED25519-SK",
+    privateKey: "-----BEGIN OPENSSH PRIVATE KEY-----\nsk-ssh-ed25519@openssh.com\n-----END OPENSSH PRIVATE KEY-----",
+    publicKey: barePub,
+    certificate: cert,
+    source: "imported",
+    category: "certificate",
+    created: 1,
+  };
+
+  assert.deepEqual(
+    resolveBridgeSshAgentAuth({ ...autofillBaseHost, useSshAgent: false }, skCertKey, "certificate"),
+    {
+      useSshAgent: true,
+      identityAgent: undefined,
+      identitiesOnly: true,
+      addKeysToAgent: "yes",
+      useKeychain: undefined,
+      agentPublicKeys: [barePub, cert],
+    },
+  );
+});
+
+test("resolveBridgeSshAgentAuth forces agent for path-only SK vault type", () => {
+  const skRef: SSHKey = {
+    id: "sk-ref-1",
+    label: "YubiKey file",
+    type: "ED25519-SK",
+    source: "reference",
+    filePath: "/home/user/.ssh/id_ed25519_sk",
+    category: "key",
+    created: 1,
+  };
+
+  assert.deepEqual(
+    resolveBridgeSshAgentAuth({ ...autofillBaseHost, useSshAgent: false }, skRef, "key"),
+    {
+      useSshAgent: true,
+      identityAgent: undefined,
+      identitiesOnly: true,
+      addKeysToAgent: "yes",
+      useKeychain: undefined,
+    },
   );
 });
 
@@ -723,6 +847,17 @@ const autofillBaseHost = {
   username: "alice",
 } as Host;
 
+test("switching to the agent keeps strict filtering only with a remaining selector", () => {
+  const host = { ...autofillBaseHost, identityFileId: "vault-key", identitiesOnly: true };
+  for (const identityFilePaths of [undefined, [], [" "], ["/keys/id_ed25519"]]) {
+    const selected = applySshAgentAuth({ ...host, identityFilePaths });
+    const bridge = resolveBridgeSshAgentAuth(selected, undefined, selected.authMethod);
+    assert.equal(selected.identityFileId, undefined);
+    assert.equal(bridge.useSshAgent, true);
+    assert.equal(bridge.identitiesOnly, identityFilePaths?.[0]?.trim() ? true : undefined);
+  }
+});
+
 test("resolveHostAutofillPassword uses the host's own saved password", () => {
   assert.equal(
     resolveHostAutofillPassword({ host: { ...autofillBaseHost, password: "direct-secret" }, keys: [] }),
@@ -769,5 +904,122 @@ test("resolveHostAutofillPassword ignores undecryptable password placeholders", 
   assert.equal(
     resolveHostAutofillPassword({ host: { ...autofillBaseHost, password: "enc:v1:djEwdGVzdAAAAAAAAAAAAAAAAA==" }, keys: [] }),
     undefined,
+  );
+});
+
+test("shouldPromptForSshAuthBeforeConnect allows configured agent and identity-file hosts without blocking", () => {
+  const bareHost: Host = {
+    ...autofillBaseHost,
+    username: "",
+    authMethod: "auto",
+  };
+  assert.equal(shouldPromptForSshAuthBeforeConnect({ host: bareHost, keys: [] }), true);
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({ host: { ...bareHost, useSshAgent: true }, keys: [] }),
+    false,
+  );
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({
+      host: { ...bareHost, identityFilePaths: ["~/.ssh/id_ed25519"] },
+      keys: [],
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({
+      host: { ...bareHost, identityAgent: "\\\\.\\pipe\\openssh-ssh-agent" },
+      keys: [],
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({
+      host: { ...bareHost, identityAgent: "none" },
+      keys: [],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({
+      host: { ...bareHost, authMethod: "password", useSshAgent: true },
+      keys: [],
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({
+      host: { ...bareHost, username: "alice" },
+      keys: [],
+    }),
+    false,
+  );
+  assert.equal(
+    shouldPromptForSshAuthBeforeConnect({
+      host: bareHost,
+      keys: [],
+      hasPendingAuth: true,
+    }),
+    false,
+  );
+});
+
+test("resolveBridgeSshAgentAuth propagates explicit identityAgent in automatic mode and respects none", () => {
+  assert.deepEqual(
+    resolveBridgeSshAgentAuth(
+      { ...autofillBaseHost, authMethod: "auto", identityAgent: "\\\\.\\pipe\\custom-agent" },
+      undefined,
+      "auto",
+    ),
+    { identityAgent: "\\\\.\\pipe\\custom-agent" },
+  );
+  assert.deepEqual(
+    resolveBridgeSshAgentAuth(
+      { ...autofillBaseHost, authMethod: "auto", identityAgent: "none" },
+      undefined,
+      "auto",
+    ),
+    { useSshAgent: false },
+  );
+});
+
+test("resolveSshAgentSocketInputUpdate clears stuck useSshAgent when emptying socket in auto mode", () => {
+  assert.deepEqual(
+    resolveSshAgentSocketInputUpdate(
+      { useSshAgent: undefined, identityAgent: undefined },
+      "auto",
+      "\\\\.\\pipe\\openssh-ssh-agent",
+    ),
+    { useSshAgent: true, identityAgent: "\\\\.\\pipe\\openssh-ssh-agent" },
+  );
+  assert.deepEqual(
+    resolveSshAgentSocketInputUpdate(
+      { useSshAgent: true, identityAgent: "\\\\.\\pipe\\openssh-ssh-agent" },
+      "auto",
+      "",
+    ),
+    { useSshAgent: undefined, identityAgent: undefined },
+  );
+  assert.deepEqual(
+    resolveSshAgentSocketInputUpdate(
+      { useSshAgent: true, identityAgent: "\\\\.\\pipe\\openssh-ssh-agent", identitiesOnly: true },
+      "auto",
+      "",
+    ),
+    { useSshAgent: true, identityAgent: undefined },
+  );
+  assert.deepEqual(
+    resolveSshAgentSocketInputUpdate(
+      { useSshAgent: true, identityAgent: "\\\\.\\pipe\\openssh-ssh-agent" },
+      "key",
+      "",
+    ),
+    { useSshAgent: true, identityAgent: undefined },
+  );
+  assert.deepEqual(
+    resolveSshAgentIdentitiesOnlyToggleUpdate(
+      { useSshAgent: true, identitiesOnly: true },
+      "auto",
+    ),
+    { useSshAgent: undefined, identitiesOnly: false },
   );
 });

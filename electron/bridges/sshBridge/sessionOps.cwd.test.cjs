@@ -1,12 +1,26 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
 const { EventEmitter } = require("node:events");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 
 const { createSessionOpsApi, decodeLsofFileName } = require("./sessionOps.cjs");
+const { optionsForPeerSingleChannel } = require("../../../domain/singleChannelSshBanner.shared.cjs");
 
 function quoteShellArg(value) {
   return "'" + String(value).replace(/'/g, "'\\''") + "'";
 }
+
+test('session metadata exposes runtime single-channel restrictions without opening exec', async () => {
+  let execCount = 0;
+  const api = makeApi({ singleChannelSsh: true, remoteSshVersion: 'OpenSSH_9.6',
+    conn: { exec() { execCount++; } } });
+  assert.deepEqual(await api.getSessionRemoteInfo(null, { sessionId: 'session-1' }), {
+    success: true, singleChannelSsh: true, remoteSshVersion: 'OpenSSH_9.6',
+  });
+  assert.equal(execCount, 0);
+});
 
 function makePwdStream(cwd, loginPid) {
   const stream = new EventEmitter();
@@ -29,10 +43,35 @@ function makeApi(session, siblingSessions = [], overrides = {}) {
     sessions,
     setTimeout: overrides.setTimeout || setTimeout,
     clearTimeout: overrides.clearTimeout || clearTimeout,
-    quoteShellArg,
+    quoteShellArg: overrides.quoteShellArg || quoteShellArg,
     log: () => {},
   });
 }
+
+test("getSessionPwd reads a local PTY cwd without an SSH connection", { skip: process.platform !== "linux" }, async () => {
+  const api = makeApi({
+    protocol: "local",
+    type: "local",
+    proc: { pid: process.pid },
+  });
+
+  const result = await api.getSessionPwd(null, {
+    sessionId: "session-1",
+    allowHomeFallback: false,
+  });
+
+  assert.equal(result.success, true);
+  assert.equal(result.cwd, fs.realpathSync(process.cwd()));
+});
+
+test("getSessionPwd does not require an SSH connection for a local session", async () => {
+  const api = makeApi({ protocol: "local", type: "local" });
+
+  const result = await api.getSessionPwd(null, { sessionId: "session-1" });
+
+  assert.equal(result.success, false);
+  assert.equal(result.error, "Local session has no process");
+});
 
 test("shared terminal cwd probe refuses to guess without a shell pid", async () => {
   let execCalls = 0;
@@ -192,6 +231,75 @@ test("session cwd probe decodes the marked lsof pathname", async () => {
   assert.deepEqual(result, { success: true, cwd: "/srv/中文" });
 });
 
+async function assertLsofCwdFallback(t, remoteSshVersion) {
+  let script;
+  const api = makeApi({
+    remoteSshVersion,
+    shellPid: "4242",
+    connRef: { count: 1 },
+    stream: {},
+    conn: {
+      exec(_command, callback) {
+        callback(null, makePwdStream("/srv/app", "4242"));
+      },
+    },
+  }, [], {
+    quoteShellArg(value) {
+      if (value.startsWith("SELF=")) script = value;
+      return quoteShellArg(value);
+    },
+  });
+  await api.getSessionPwd(null, { sessionId: "session-1" });
+  const helper = script.match(/    read_shell_cwd\(\) \{[\s\S]*?\n    \}/)?.[0];
+  assert.ok(helper, "exercise the actual remote cwd helper");
+  const { spawnSync } = require("node:child_process");
+  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "netcatty-lsof-cwd-"));
+  t.after(() => fs.rmSync(fixtureRoot, { recursive: true, force: true }));
+  const realParenthesizedPath = path.join(fixtureRoot, "release (owner: alice)");
+  const realDiagnosticShapedPath = path.join(fixtureRoot, "job (stat: ready)");
+  const realErrorShapedPath = path.join(fixtureRoot, "job (readlink: Permission denied)");
+  const realUnicodePath = path.join(fixtureRoot, "中文 (owner: alice)");
+  fs.mkdirSync(realParenthesizedPath);
+  fs.mkdirSync(realDiagnosticShapedPath);
+  fs.mkdirSync(realErrorShapedPath);
+  fs.mkdirSync(realUnicodePath);
+  for (const [output, expected] of [
+    ["p4242\nfcwd\ntunknown\nn/proc/4242/cwd (readlink: Permission denied)\n", null],
+    ["p4242\nfcwd\ntunknown\nn/proc/4242/cwd (readlink: No such file or directory)\n", null],
+    // AL2023: lsof reports the VDIR type from the fd but annotates the name
+    // when the login user cannot readlink a root-owned shell's cwd (#3493).
+    ["p683339\nfcwd\ntVDIR\nn/proc/683339/cwd (readlink: Permission denied)\n", null],
+    ["p4242\nfcwd\ntDIR\nn/proc/4242/cwd (readlink: Permission denied)\n", null],
+    ["p4242\nfcwd\ntDIR\nn/proc/4242/cwd (readlink: No such file or directory)\n", null],
+    ["p4242\nfcwd\ntDIR\nn/proc/4242/cwd (stat: Operation not permitted)\n", null],
+    ["p4242\nfcwd\ntDIR\nn/srv/app (stat: Operation not permitted)\n", null],
+    ["p4242\nfcwd\ntDIR\nn/srv/app (readlink: Permission denied)\n", null],
+    ["p4242\nfcwd\nn/proc/4242/cwd\n", null],
+    ["p4242\nfcwd\ntDIR\nn/srv/app\n", "/srv/app"],
+    ["p4242\nfcwd\ntVDIR\nn/usr/home/alice\n", "/usr/home/alice"],
+    ["p4242\nfcwd\ntDIR\nn/srv/backup (old)\n", "/srv/backup (old)"],
+    ["p4242\nfcwd\ntDIR\nn" + realParenthesizedPath + "\n", realParenthesizedPath],
+    ["p4242\nfcwd\ntDIR\nn" + realDiagnosticShapedPath + "\n", realDiagnosticShapedPath],
+    ["p4242\nfcwd\ntDIR\nn" + realErrorShapedPath + "\n", realErrorShapedPath],
+    ["p4242\nfcwd\ntDIR\nn" + realUnicodePath.replace("中文", "\\xe4\\xb8\\xad\\xe6\\x96\\x87") + "\n", realUnicodePath.replace("中文", "\\xe4\\xb8\\xad\\xe6\\x96\\x87")],
+    ["p4242\nfcwd\ntDIR\nn/tmp/\\xe4\\xb8\\xad\\xe6\\x96\\x87\n", "/tmp/\\xe4\\xb8\\xad\\xe6\\x96\\x87"],
+  ]) {
+    const result = spawnSync("sh", ["-c", `
+      readlink() { return 1; }
+      lsof() { printf '%s' "$LSOF_TEST_OUTPUT"; }
+      ${helper}
+      read_shell_cwd 4242
+    `], { encoding: "utf8", env: { ...process.env, LSOF_TEST_OUTPUT: output } });
+    assert.equal(result.status, expected === null ? 1 : 0, `${output}\n${result.stderr}`);
+    assert.equal(result.stdout, expected === null ? "" : `NETCATTY_LSOF_CWD=${expected}\n`, output);
+  }
+}
+
+for (const remoteSshVersion of ["OpenSSH_9.6", "dropbear"]) {
+  test(`lsof cwd fallback accepts only directories on ${remoteSshVersion} (#3237, #3493)`,
+    (t) => assertLsofCwdFallback(t, remoteSshVersion));
+}
+
 test("session cwd probe closes a remote command that exceeds its timeout", async () => {
   const stream = new EventEmitter();
   stream.stderr = new EventEmitter();
@@ -304,6 +412,10 @@ test("cwd probe forces POSIX sh, captures sshd PPID, and keeps the watchdog", as
   assert.ok(command.includes(") </dev/null >/dev/null 2>&1 & nc_watchdog_pid=$!"));
   assert.ok(command.includes('kill -9 $nc_kids "$nc_watchdog_pid"'));
   assert.ok(command.includes('find_login_shell "${NC_SSHD_PPID:-$PPID}"'));
+  assert.ok(command.includes('ps -e -o pid= -o ppid= -o "$1=" -o comm='));
+  assert.match(command, /process_table tty/);
+  assert.match(command, /process_table stat/);
+  assert.equal(command.includes("pid=,"), false);
 });
 
 test("immediate parked reconnect does not guess cwd from an exiting shell", async () => {
@@ -847,4 +959,284 @@ test("cwd probe couples login-shell fallback to home fallback when unset", async
 
   assert.match(command, /ALLOW_HOME_FALLBACK=0/);
   assert.match(command, /ALLOW_LOGIN_FALLBACK=0/);
+  assert.equal(command.includes('print (bp != "" ? bp : start)'), false);
+  assert.equal(command.includes('[ -n "$pid" ] || pid="$login"'), false);
+});
+
+async function captureCwdProbeScript(options) {
+  let script = "";
+  const api = makeApi({
+    shellPid: options.shellPid || "7259",
+    connRef: { count: 1 },
+    stream: {},
+    conn: {
+      exec(_command, callback) {
+        callback(null, makePwdStream("/opt", options.shellPid || "7259"));
+      },
+    },
+  }, [], {
+    quoteShellArg(value) {
+      if (value.startsWith("SELF=")) script = value;
+      return quoteShellArg(value);
+    },
+  });
+  await api.getSessionPwd(null, { sessionId: "session-1", ...options });
+  assert.ok(script, "expected inner POSIX cwd probe script");
+  return script;
+}
+
+test("cwd probe respects ALLOW_LOGIN_FALLBACK for nested shells when idle or running a foreground command (#4583, #2886)", async () => {
+  const { spawnSync } = require("node:child_process");
+  const idleTree = [
+    "7258 1 Ss sshd-session",
+    "7259 7258 Ss bash",
+    "7263 7259 S+ sudo",
+    "7265 7263 Ss sudo",
+    "7266 7265 S+ bash",
+  ].join("\n") + "\n";
+  const sleepTree = [
+    "7258 1 Ss sshd-session",
+    "7259 7258 Ss bash",
+    "7263 7259 S+ sudo",
+    "7265 7263 Ss sudo",
+    "7266 7265 S bash",
+    "7380 7266 S+ sleep",
+  ].join("\n") + "\n";
+
+  const runProbe = (script, psOutput, readlinkMode = "both") => spawnSync("sh", ["-c", `
+    ps() { printf '%s' "$TEST_PS_OUTPUT"; }
+    readlink() {
+      case "$1" in
+        /proc/7259/cwd) printf '/root\\n'; return 0 ;;
+        /proc/7266/cwd)
+          if [ "$TEST_READLINK_MODE" = "both" ]; then
+            printf '/opt\\n'; return 0
+          fi
+          return 1 ;;
+        *) return 1 ;;
+      esac
+    }
+    lsof() { return 1; }
+    ${script}
+  `], {
+    encoding: "utf8",
+    env: {
+      ...process.env,
+      TEST_PS_OUTPUT: psOutput,
+      TEST_READLINK_MODE: readlinkMode,
+    },
+  });
+
+  const strictScript = await captureCwdProbeScript({
+    allowHomeFallback: false,
+    allowLoginShellFallback: false,
+  });
+  assert.match(strictScript, /ALLOW_LOGIN_FALLBACK=0/);
+  assert.equal(strictScript.includes('print (bp != "" ? bp : start)'), false);
+  assert.equal(strictScript.includes('[ -n "$pid" ] || pid="$login"'), false);
+
+  // Idle nested shell: picks deepest foreground shell 7266 (#1065).
+  const strictIdle = runProbe(strictScript, idleTree, "both");
+  assert.equal(strictIdle.status, 0, strictIdle.stderr);
+  assert.equal(strictIdle.stdout, "/opt\n");
+
+  // Running `sleep 10` in nested shell: no foreground shell exists; must fail
+  // closed instead of returning outer login shell 7259's /root (#4583).
+  const strictSleep = runProbe(strictScript, sleepTree, "both");
+  assert.equal(strictSleep.status, 1, strictSleep.stderr);
+  assert.equal(strictSleep.stdout, "");
+
+  // Unreadable foreground sudo shell with fallback disabled: fails closed.
+  const strictUnreadable = runProbe(strictScript, idleTree, "login-only");
+  assert.equal(strictUnreadable.status, 1, strictUnreadable.stderr);
+  assert.equal(strictUnreadable.stdout, "");
+
+  const loginFallbackScript = await captureCwdProbeScript({
+    allowHomeFallback: false,
+    allowLoginShellFallback: true,
+  });
+  assert.match(loginFallbackScript, /ALLOW_LOGIN_FALLBACK=1/);
+
+  // Unreadable foreground sudo shell with fallback enabled: returns login cwd (#2886).
+  const fallbackUnreadable = runProbe(loginFallbackScript, idleTree, "login-only");
+  assert.equal(fallbackUnreadable.status, 0, fallbackUnreadable.stderr);
+  assert.equal(fallbackUnreadable.stdout, "/root\n");
+
+  // Running command with login fallback enabled: falls back to login shell cwd.
+  const fallbackSleep = runProbe(loginFallbackScript, sleepTree, "both");
+  assert.equal(fallbackSleep.status, 0, fallbackSleep.stderr);
+  assert.equal(fallbackSleep.stdout, "/root\n");
+});
+
+test("BusyBox ps failures use proc stat for Follow/Locate and login-shell fallback (#3588)", async (t) => {
+  const { spawnSync } = require("node:child_process");
+  const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "netcatty-busybox-cwd-"));
+  t.after(() => fs.rmSync(fixtureRoot, { recursive: true, force: true }));
+  const writeProcess = (pid, comm, ppid, pgrp, tty, tpgid, cwd) => {
+    const dir = path.join(fixtureRoot, String(pid));
+    fs.mkdirSync(path.join(dir, "fd"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "stat"), `${pid} (${comm}) S ${ppid} ${pgrp} 8100 ${tty} ${tpgid} 0 0 0\n`);
+    fs.writeFileSync(path.join(dir, "comm"), `${comm}\n`);
+    fs.writeFileSync(path.join(dir, "cmdline"), `/bin/${comm}\0`);
+    fs.writeFileSync(path.join(dir, "environ"), "SSH_CONNECTION=client 1234 server 22\0");
+    if (cwd) fs.symlinkSync(cwd, path.join(dir, "cwd"));
+    fs.symlinkSync(tty ? "/dev/pts/0" : "/dev/null", path.join(dir, "fd/0"));
+  };
+  writeProcess(8050, "ash", 8000, 8050, 0, -1, "/wrong-probe");
+  writeProcess(8100, "ash", 8000, 8100, 34816, 8300, "/root");
+  // Non-shell ancestors must survive parsing even with spaces and nested parens.
+  writeProcess(8200, "sudo (worker) (x)", 8100, 8300, 34816, 8300);
+  writeProcess(8300, "ash", 8200, 8300, 34816, 8300, "/tmp");
+  writeProcess(8400, "ash", 8300, 8400, 34816, 8300, "/wrong-background");
+  writeProcess(9999, "sh", 8000, 9999, 0, -1);
+
+  for (const allowLoginShellFallback of [false, true]) {
+    const captured = await captureCwdProbeScript({ allowHomeFallback: false, allowLoginShellFallback });
+    for (const discovery of ["known", "sibling", "connection"]) {
+      // No siblings in connection mode: exercise the ps -p tty fallback too.
+      const parent = discovery === "connection" ? 8001 : 8000;
+      for (const pid of [8050, 8100]) {
+        const file = path.join(fixtureRoot, String(pid), "stat");
+        fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace(/ S \d+ /, ` S ${parent} `));
+      }
+      const script = captured.replace("SELF=$$", "SELF=9999")
+        .replace(/TARGET_LOGIN=\d+/, discovery === "known" ? "TARGET_LOGIN=8100" : "TARGET_LOGIN=")
+        .replaceAll("/proc/", `${fixtureRoot}/`);
+      const run = () => spawnSync("sh", ["-c", `
+        NC_SSHD_PPID=8000
+        ps() { printf '%s\\n' "ps: unrecognized option: $1" >&2; return 1; }
+        readlink() {
+          [ "$#" -eq 1 ] || { printf 'BusyBox readlink requires one argument\\n' >&2; return 1; }
+          command readlink "$1"
+        }
+        lsof() { return 1; }
+        ${script}
+      `], { encoding: "utf8" });
+      const label = `${discovery}, login fallback=${allowLoginShellFallback}`;
+      const idle = run();
+      assert.equal(idle.status, 0, `${label}: ${idle.stderr}`);
+      assert.equal(idle.stdout, "/tmp\n", label);
+      assert.match(idle.stderr, /NETCATTY_LOGIN_PID=8100/);
+
+      // A foreground command takes the tty away from every shell. Strict
+      // Follow and Locate must fail rather than silently returning /root.
+      const activeStat = path.join(fixtureRoot, "8300/stat");
+      const idleStat = fs.readFileSync(activeStat, "utf8");
+      fs.writeFileSync(activeStat, idleStat.replace("34816 8300", "34816 8500"));
+      const busy = run();
+      assert.equal(busy.status, allowLoginShellFallback ? 0 : 1, `${label}: ${busy.stderr}`);
+      assert.equal(busy.stdout, allowLoginShellFallback ? "/root\n" : "", label);
+      // With no nested foreground shell, the login ash itself can be active.
+      const loginStat = path.join(fixtureRoot, "8100/stat");
+      const outerStat = fs.readFileSync(loginStat, "utf8");
+      fs.writeFileSync(loginStat, outerStat.replace("34816 8300", "34816 8100"));
+      const loginActive = run();
+      assert.equal(loginActive.status, 0, `${label}: ${loginActive.stderr}`);
+      assert.equal(loginActive.stdout, "/root\n", label);
+      fs.writeFileSync(loginStat, outerStat);
+      fs.writeFileSync(activeStat, idleStat);
+    }
+  }
+});
+
+test("getSessionPwd skips extra exec when singleChannelSsh is set", async () => {
+  let execCalls = 0;
+  const api = makeApi({
+    singleChannelSsh: true, remoteSshVersion: "SSH-2.0-CLOUDBILITY-4.14",
+    stream: {},
+    conn: {
+      exec() { execCalls += 1; },
+    },
+  });
+
+  const result = await api.getSessionPwd(null, { sessionId: "session-1" });
+
+  assert.equal(result.success, false);
+  assert.match(result.error, /extra exec channels/);
+  assert.equal(execCalls, 0);
+});
+
+test("listSessionDir skips extra exec when singleChannelSsh is set", async () => {
+  let execCalls = 0;
+  const api = makeApi({
+    singleChannelSsh: true, remoteSshVersion: "SSH-2.0-CLOUDBILITY-4.14",
+    stream: {},
+    conn: {
+      exec() { execCalls += 1; },
+    },
+  });
+
+  const result = await api.listSessionDir(null, { sessionId: "session-1", path: "." });
+
+  assert.equal(result.success, false);
+  assert.match(result.error, /extra exec channels/);
+  assert.deepEqual(result.entries, []);
+  assert.equal(execCalls, 0);
+});
+
+test("getSessionPwd skips exec after the CloudLinker banner stamps the runtime capability", async () => {
+  let execCalls = 0;
+  const api = makeApi({
+    ...optionsForPeerSingleChannel({}, { _remoteVer: "CloudLinker" }),
+    remoteSshVersion: "CloudLinker",
+    stream: {},
+    conn: { exec() { execCalls += 1; } },
+  });
+
+  const result = await api.getSessionPwd(null, { sessionId: "session-1" });
+
+  assert.equal(result.success, false);
+  assert.match(result.error, /extra exec channels/);
+  assert.equal(execCalls, 0);
+});
+
+for (const shellPid of [undefined, "4242"]) {
+  test(`cwd probe fits Dropbear's limit with shell pid ${shellPid ?? "unknown"} (#3731)`, async (t) => {
+    let command = "";
+    const session = {
+      shellPid,
+      remoteSshVersion: "dropbear",
+      connRef: { count: 1 },
+      stream: {},
+      conn: {
+        exec(nextCommand, callback) {
+          command = nextCommand;
+          callback(null, makePwdStream("/owrt/root", "4242"));
+        },
+      },
+    };
+    const result = await makeApi(session).getSessionPwd(null, { sessionId: "session-1" });
+
+    assert.deepEqual(result, { success: true, cwd: "/owrt/root" });
+    const commandBytes = Buffer.byteLength(command, "utf8");
+    t.diagnostic(`CWD command: ${commandBytes} bytes`);
+    assert.ok(commandBytes <= 9000, `${commandBytes} exceeds Dropbear limit`);
+    assert.ok(command.includes('readlink "/proc/$1/cwd"'));
+    assert.ok(command.includes("-Fnt 2>/dev/null"));
+    assert.ok(command.includes("_rc_test_cwd"), "preserve annotation validation");
+    assert.ok(!command.includes("# Find the user's interactive shell"));
+  });
+}
+
+test("OpenSSH peers keep the annotation-aware lsof cwd fallback (#3493)", async () => {
+  let command = "";
+  const session = {
+    shellPid: "4242",
+    remoteSshVersion: "OpenSSH_9.6",
+    connRef: { count: 1 },
+    stream: {},
+    conn: {
+      exec(nextCommand, callback) {
+        command = nextCommand;
+        callback(null, makePwdStream("/srv/app", "4242"));
+      },
+    },
+  };
+  const api = makeApi(session);
+
+  const result = await api.getSessionPwd(null, { sessionId: "session-1" });
+
+  assert.deepEqual(result, { success: true, cwd: "/srv/app" });
+  assert.ok(command.includes("_rc_test_cwd"), "keep the #3493 annotation decode");
+  assert.ok(command.includes("-Fnt 2>/dev/null"));
 });

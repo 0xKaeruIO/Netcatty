@@ -4,9 +4,11 @@ import {
   SYNC_STORAGE_KEYS,
   isProviderReadyForSync,
 } from '../../../domain/sync';
-import packageJson from '../../../package.json';
+import { version as appVersion } from '../../../package.json';
 import { EncryptionService } from '../EncryptionService';
-import { mergeSyncPayloads } from '../../../domain/syncMerge';
+import { decryptProviderSecrets } from '../../persistence/secureFieldAdapter';
+import { mergeAiSessionLists, mergeSyncPayloads } from '../../../domain/syncMerge';
+import { cloudSyncPayloadsEqual } from '../../../domain/convergentSync';
 import { stripSyncPayloadEncryptedCredentials, healPoisonedSecretsForMerge } from '../../../domain/credentials';
 import {
   SYNC_SNAPSHOT_LIMIT,
@@ -14,7 +16,7 @@ import {
   withSyncReliabilityMeta,
 } from '../../../domain/syncReliability';
 import { detectSuspiciousShrink, type ShrinkFinding } from '../../../domain/syncGuards';
-import { resolveCloudSyncConflictAction, type CloudSyncConflictAction, type CloudSyncStrategy } from '../../../domain/syncStrategy';
+import { isPreserveDeletionsStrategy, resolveCloudSyncConflictAction, type CloudSyncConflictAction, type CloudSyncStrategy } from '../../../domain/syncStrategy';
 import { assertConvergentSyncWriteCompatible } from '../../../domain/convergentSync';
 import { getConvergentSyncLocalConfig } from '../convergentSyncConfig';
 import { syncAllProvidersConvergentlyImpl } from './convergentSyncRuntimeMethods';
@@ -39,6 +41,16 @@ import {
   decryptLocalStorageValue,
   encryptLocalStorageValue,
 } from './encryptedLocalStorage';
+import {
+  commitSyncBaseline,
+  type SyncBlobReplacement,
+  deleteSyncBlobsFromIdb,
+  idbGetSyncBlob,
+  idbPutSyncBlob,
+  idbPutSyncBlobIfAbsent,
+  isSyncBlobIdbAvailable,
+} from './syncBlobIdbStorage';
+import { convergentProviderBaselineIdentityKey, pruneUnreferencedConvergentBaselineContents } from './convergentSyncStorageMethods';
 
 function getSyncSecurityGeneration(manager: any): number | undefined {
   return typeof manager.getSyncSecurityGeneration === 'function'
@@ -50,6 +62,15 @@ function assertSyncSecurityGeneration(manager: any, generation?: number): void {
   if (typeof manager.assertSyncSecurityGeneration === 'function') {
     manager.assertSyncSecurityGeneration(generation);
   }
+}
+
+function remoteCoversSyncDeletions(outgoing: SyncPayload, remote: SyncPayload): boolean {
+  const remoteDeletions = new Set(
+    (remote.syncMeta?.deletions ?? []).map(({ entityType, id }) => JSON.stringify([entityType, id])),
+  );
+  return (outgoing.syncMeta?.deletions ?? []).every(({ entityType, id }) =>
+    remoteDeletions.has(JSON.stringify([entityType, id])),
+  );
 }
 
 async function downloadRemoteForSyncAllImpl(this: any,
@@ -79,26 +100,342 @@ async function downloadRemoteForSyncAllImpl(this: any,
 const SYNC_HISTORY_STORAGE_KEY = 'netcatty_sync_history_v1';
 const SYNC_SNAPSHOTS_STORAGE_KEY = 'netcatty_sync_snapshots_v1';
 
-async function loadRawSyncBase(this: any, provider?: CloudProvider): Promise<SyncPayload | null> {
-  const key = this.state.unlockedKey?.derivedKey;
-  if (!key || typeof this.loadFromStorage !== 'function') return null;
-  const encoded = this.loadFromStorage(this.syncBaseKey(provider));
-  if (!encoded || typeof encoded !== 'string') return null;
-  return decryptLocalStorageValue<SyncPayload>(encoded, key);
+class ProviderConnectionChangedDuringSyncError extends Error {}
+
+export function providerConnectionIdentity(connection: ProviderConnection | undefined): string {
+  return JSON.stringify({
+    account: connection?.account,
+    config: connection?.config,
+    credential: connection?.credential,
+    resourceId: connection?.resourceId,
+  });
 }
 
-async function rememberCurrentSyncBaseSnapshot(this: any, provider?: CloudProvider): Promise<void> {
-  if (typeof this.syncSnapshotsKey !== 'function') return;
-  const previous = await loadRawSyncBase.call(this, provider);
-  if (!previous) return;
-  const snapshots = await loadSyncSnapshotsImpl.call(this, provider);
-  const entry: SyncSnapshotEntry = {
-    id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
-    timestamp: Date.now(),
-    ...(provider ? { provider } : {}),
-    payload: previous,
+function persistedProviderIdentity(provider: CloudProvider, connection: ProviderConnection): string {
+  const config = connection.config;
+  let configIdentity: unknown = config;
+  if (provider === 'webdav' && config && typeof config === 'object' && 'authType' in config) {
+    configIdentity = {
+      endpoint: config.endpoint,
+      authType: config.authType,
+      username: config.username,
+      allowInsecure: config.allowInsecure,
+    };
+  } else if (provider === 's3' && config && typeof config === 'object' && 'bucket' in config) {
+    configIdentity = {
+      endpoint: config.endpoint,
+      region: config.region,
+      bucket: config.bucket,
+      accessKeyId: config.accessKeyId,
+      prefix: config.prefix,
+      forcePathStyle: config.forcePathStyle,
+      allowInsecure: config.allowInsecure,
+    };
+  }
+  return JSON.stringify({
+    accountId: connection.account?.id,
+    resourceId: connection.resourceId,
+    config: configIdentity,
+    credential: connection.credential,
+    hasConnectionData: connection.tokens != null
+      || Object.prototype.hasOwnProperty.call(connection, 'config')
+      || connection.credential != null,
+  });
+}
+
+async function readSyncBlobForSave(manager: any, storageKey: string) {
+  // An unreadable database is not an empty database. A write based on a
+  // localStorage fallback could replace histories that exist only in IDB.
+  let idb: string | null;
+  try {
+    idb = await idbGetSyncBlob(storageKey);
+  } catch (error) {
+    throw new Error(`Unable to persist local sync baseline in IndexedDB: ${error instanceof Error ? error.message : error}`, { cause: error });
+  }
+  const legacy: unknown = manager.loadFromStorage?.(storageKey) ?? null;
+  const encoded = idb ?? legacy;
+  if (encoded !== null && typeof encoded !== 'string') throw new Error(`Invalid encrypted sync record: ${storageKey}`);
+  return { storageKey, idb, legacy, encoded: typeof encoded === 'string' ? encoded : null };
+}
+
+async function loadEncryptedSyncBlobWithMigration<T>(
+  manager: any,
+  storageKey: string,
+  key: CryptoKey,
+  isValid?: (value: T) => boolean,
+): Promise<T | null> {
+  let idbEncoded: string | null = null;
+  let idbReadable = false;
+  if (isSyncBlobIdbAvailable()) {
+    try {
+      idbEncoded = await idbGetSyncBlob(storageKey);
+      idbReadable = true;
+    } catch (error) {
+      console.warn(
+        `[CloudSyncManager] Failed to read ${storageKey} from IndexedDB; falling back to legacy localStorage`,
+        error,
+      );
+    }
+  }
+  if (idbEncoded !== null) {
+    const value = await decryptLocalStorageValue<T>(idbEncoded, key);
+    if (isValid && !isValid(value)) return null;
+    return value;
+  }
+
+  const legacyEncoded = typeof manager.loadFromStorage === 'function'
+    ? (manager.loadFromStorage(storageKey) as unknown)
+    : null;
+  if (!legacyEncoded || typeof legacyEncoded !== 'string') return null;
+
+  const decrypted = await decryptLocalStorageValue<T>(legacyEncoded, key);
+  if (isValid && !isValid(decrypted)) return null;
+
+  if (idbReadable) {
+    const sourceIsCurrent = () => manager.loadFromStorage(storageKey) === legacyEncoded;
+    let inserted: boolean;
+    try {
+      inserted = await idbPutSyncBlobIfAbsent(storageKey, legacyEncoded, sourceIsCurrent);
+    } catch (migrateError) {
+      console.warn(
+        `[CloudSyncManager] Failed to migrate ${storageKey} to IndexedDB; keeping legacy localStorage copy`,
+        migrateError,
+      );
+      return decrypted;
+    }
+    if (!inserted) {
+      // Another window saved, cleared, or replaced the source during decryption.
+      // Use its current value without attempting another migration on this read.
+      const winner = (await idbGetSyncBlob(storageKey)) ?? manager.loadFromStorage(storageKey);
+      if (typeof winner !== 'string') return null;
+      const value = await decryptLocalStorageValue<T>(winner, key);
+      return isValid && !isValid(value) ? null : value;
+    }
+    try {
+      if (sourceIsCurrent()) manager.removeFromStorage?.(storageKey);
+    } catch (removeError) {
+      console.warn(
+        `[CloudSyncManager] Failed to remove migrated legacy sync key ${storageKey}`,
+        removeError,
+      );
+    }
+  }
+  return decrypted;
+}
+
+/** Accept an already-current provider file without minting a new revision. */
+export async function tryAcceptIdenticalRemoteImpl(this: any,
+  provider: CloudProvider,
+  adapter: CloudAdapter,
+  payload: SyncPayload,
+  checkedRemoteFile: SyncedFile | undefined,
+  syncSecurityGeneration: number | undefined,
+  expectedProviderIdentity: string,
+): Promise<SyncResult | null> {
+  // A first-party OAuth refresh starts an asynchronous connection save
+  // during the remote check. Let that write settle before snapshotting
+  // the sequence, so it is not mistaken for a competing account switch.
+  const pendingProviderWrite = this.providerWritePending?.[provider];
+  if (pendingProviderWrite) await pendingProviderWrite;
+  const originalProviderWriteSeq = this.providerWriteSeq?.[provider] as number | undefined;
+  let storedProviderFingerprint: string | null = null;
+  const assertProviderConnectionUnchanged = (expectedWriteSeq = originalProviderWriteSeq) => {
+    if (
+      providerConnectionIdentity(this.state.providers[provider])
+      !== expectedProviderIdentity
+    ) {
+      throw new ProviderConnectionChangedDuringSyncError(
+        'Provider connection changed during sync; retry with its latest credentials',
+      );
+    }
+    if (
+      expectedWriteSeq != null
+      && this.providerWriteSeq?.[provider] !== expectedWriteSeq
+    ) {
+      throw new ProviderConnectionChangedDuringSyncError(
+        'Provider connection changed during sync; retry with its latest credentials',
+      );
+    }
+    // Storage events arrive asynchronously in this window. Re-read the
+    // persisted connection so a peer-window write is visible even before
+    // its event has advanced providerWriteSeq here.
+    if (
+      storedProviderFingerprint !== null
+      && persistedProviderIdentity(provider, this.loadProviderConnection(provider))
+        !== storedProviderFingerprint
+    ) {
+      throw new ProviderConnectionChangedDuringSyncError(
+        'Provider connection changed during sync; retry with its latest credentials',
+      );
+    }
   };
-  await saveSyncSnapshotsImpl.call(this, [entry, ...snapshots].slice(0, SYNC_SNAPSHOT_LIMIT), provider);
+  // No-op guard (#3519): when the outgoing payload is already identical
+  // to the provider's current remote payload, uploading would only mint
+  // a fresh cloud revision for unchanged data. This is exactly what the
+  // periodic remote check's download-remote round-trip and a smart-merge
+  // without a real diff produce, so the cloud version inflated every
+  // cycle while the app sat idle. Providers may hold the same payload at
+  // different versions; requiring this remote version to match the global
+  // local version would make them upload in turns forever.
+  if (checkedRemoteFile) {
+    let checkedRemotePayload: SyncPayload | null = null;
+    try {
+      assertSyncSecurityGeneration(this, syncSecurityGeneration);
+      checkedRemotePayload = await EncryptionService.decryptPayload(
+        checkedRemoteFile,
+        this.masterPassword,
+      );
+      assertSyncSecurityGeneration(this, syncSecurityGeneration);
+    } catch {
+      assertSyncSecurityGeneration(this, syncSecurityGeneration);
+      // A decrypt failure cannot prove equality. The normal upload path
+      // still handles a real local edit, but persistence failures below
+      // must stop instead of replacing a newer remote revision.
+    }
+    if (checkedRemotePayload) {
+      const payloadMatches = cloudSyncPayloadsEqual(payload, checkedRemotePayload);
+      const providerBase = payloadMatches ? await this.loadSyncBase(provider) : null;
+      const deletionsCovered = payloadMatches && remoteCoversSyncDeletions(
+        withSyncReliabilityMeta(payload, providerBase ?? checkedRemotePayload, {
+          deviceId: this.state.deviceId,
+          now: Date.now(),
+        }),
+        checkedRemotePayload,
+      );
+      // Materialized data can match while one provider still lacks a
+      // deletion record needed to reject a stale copy on a later merge.
+      if (payloadMatches && deletionsCovered) {
+        assertSyncSecurityGeneration(this, syncSecurityGeneration);
+        assertProviderConnectionUnchanged();
+        // A cross-window storage event may already be decrypting when
+        // this sync starts, so the write sequence alone can look stable
+        // while in-memory credentials still lag the stored connection.
+        if (typeof this.loadProviderConnection === 'function') {
+          const rawStoredConnection = this.loadProviderConnection(provider);
+          storedProviderFingerprint = persistedProviderIdentity(provider, rawStoredConnection);
+          const storedConnection = await decryptProviderSecrets(rawStoredConnection);
+          assertSyncSecurityGeneration(this, syncSecurityGeneration);
+          assertProviderConnectionUnchanged();
+          const identityFields = (connection: ProviderConnection) => JSON.stringify({
+            account: connection.account,
+            tokens: connection.tokens,
+            config: connection.config,
+            credential: connection.credential,
+            resourceId: connection.resourceId,
+          });
+          if (identityFields(storedConnection) !== identityFields(this.state.providers[provider])) {
+            throw new ProviderConnectionChangedDuringSyncError(
+              'Provider connection changed during sync; retry with its latest credentials',
+            );
+          }
+        }
+        if (
+          !providerBase
+          || !cloudSyncPayloadsEqual(providerBase, checkedRemotePayload)
+          || !remoteCoversSyncDeletions(checkedRemotePayload, providerBase)
+        ) {
+          const assertCanPersist = () => {
+            assertSyncSecurityGeneration(this, syncSecurityGeneration);
+            assertProviderConnectionUnchanged();
+          };
+          await this.saveSyncBase(checkedRemotePayload, provider, assertCanPersist);
+          assertSyncSecurityGeneration(this, syncSecurityGeneration);
+          assertProviderConnectionUnchanged();
+        }
+        // Mirror commitRemoteInspection/uploadToProvider: the preflight
+        // download may have lazily discovered an existing gist/file and
+        // exposed its ID via adapter.resourceId — persist it so a
+        // restart does not lose the identity (GitHub then searches only
+        // the first 100 matching gists and may miss the original
+        // resource or create a duplicate).
+        const resolvedResourceId = adapter.resourceId
+          || this.state.providers[provider]?.resourceId
+          || null;
+        const assertCanPersistAnchor = () => {
+          assertSyncSecurityGeneration(this, syncSecurityGeneration);
+          assertProviderConnectionUnchanged();
+        };
+        await this.saveSyncAnchor(provider, checkedRemoteFile, resolvedResourceId, assertCanPersistAnchor);
+        assertSyncSecurityGeneration(this, syncSecurityGeneration);
+        assertProviderConnectionUnchanged();
+        // Invalidate pending decrypts before taking the state snapshot.
+        // A newer provider write is checked both before and after the
+        // awaited save, so its credentials cannot be overwritten here.
+        ++this.providerDecryptSeq[provider];
+        const connection = {
+          ...this.state.providers[provider],
+          status: 'connected' as const,
+          error: undefined,
+          ...(resolvedResourceId ? { resourceId: resolvedResourceId } : {}),
+          lastSync: Date.now(),
+          lastSyncVersion: checkedRemoteFile.meta.version,
+        };
+        const assertCanPersistConnection = () => {
+          assertSyncSecurityGeneration(this, syncSecurityGeneration);
+          assertProviderConnectionUnchanged(
+            originalProviderWriteSeq == null ? undefined : originalProviderWriteSeq + 1,
+          );
+        };
+        await this.saveProviderConnection(
+          provider, connection, undefined, assertCanPersistConnection, true,
+        );
+        assertSyncSecurityGeneration(this, syncSecurityGeneration);
+        if (
+          originalProviderWriteSeq != null
+          && this.providerWriteSeq?.[provider] !== originalProviderWriteSeq + 1
+        ) {
+          throw new ProviderConnectionChangedDuringSyncError(
+            'Provider connection changed during sync; retry with its latest credentials',
+          );
+        }
+        // Accepting an identical remote that is ahead of the local
+        // version must advance the local version/timestamp too (as
+        // commitRemoteInspection does). Otherwise the next local edit
+        // derives baseVersion from the stale local version and mints a
+        // lower revision than the accepted remote, regressing the cloud
+        // file via the adapters' replacement uploads.
+        this.state.localVersion = Math.max(
+          this.state.localVersion ?? 0,
+          checkedRemoteFile.meta.version,
+        );
+        this.state.localUpdatedAt = Math.max(
+          this.state.localUpdatedAt ?? 0,
+          checkedRemoteFile.meta.updatedAt,
+        );
+        this.state.remoteVersion = Math.max(
+          this.state.remoteVersion ?? 0,
+          checkedRemoteFile.meta.version,
+        );
+        this.state.remoteUpdatedAt = Math.max(
+          this.state.remoteUpdatedAt ?? 0,
+          checkedRemoteFile.meta.updatedAt,
+        );
+        // Discard any earlier provider-secret decrypt that could write
+        // back a connection without the resource ID or sync version.
+        // Mirror uploadToProvider's success path: clear the 'syncing'
+        // status set during the preflight so the provider (and its
+        // manual Sync button) does not stay stuck after a no-op sync.
+        this.updateProviderStatus(provider, 'connected');
+        this.state.providers[provider] = {
+          ...this.state.providers[provider],
+          ...(resolvedResourceId ? { resourceId: resolvedResourceId } : {}),
+          lastSync: connection.lastSync,
+          lastSyncVersion: checkedRemoteFile.meta.version,
+        };
+        this.saveSyncConfig();
+        this.notifyStateChange();
+        const noOpResult: SyncResult = {
+          success: true,
+          provider,
+          action: 'none',
+          version: checkedRemoteFile.meta.version,
+        };
+        this.emit({ type: 'SYNC_COMPLETED', provider, result: noOpResult });
+        return noOpResult;
+      }
+    }
+  }
+  return null;
 }
 
 export async function syncAllProvidersImpl(this: any,
@@ -174,6 +511,8 @@ export async function syncAllProvidersImpl(this: any,
       return results;
     }
 
+    // A token refresh may change credentials during the remote check without
+    // changing the provider identity. Keep the identity seen by that check.
     this.state.lastError = null;
     this.state.syncState = 'SYNCING';
 
@@ -182,19 +521,41 @@ export async function syncAllProvidersImpl(this: any,
       try {
         // We handle connection error here to prevent one provider blocking others
         const adapter = await this.getConnectedAdapter(provider);
+        const providerIdentity = providerConnectionIdentity(this.state.providers[provider]);
         this.updateProviderStatus(provider, 'syncing');
         this.emit({ type: 'SYNC_STARTED', provider });
 
         assertSyncSecurityGeneration(this, syncSecurityGeneration);
         const check = await this.checkProviderConflict(provider, adapter);
         assertSyncSecurityGeneration(this, syncSecurityGeneration);
-        return { provider, adapter, check };
+        return { provider, adapter, check, providerIdentity };
       } catch (error) {
         return { provider, error: String(error) };
       }
     });
 
     const checkResults = await Promise.all(checkTasks);
+
+    if (payload.aiSessions === undefined) {
+      let remoteSessions: SyncPayload['aiSessions'];
+      for (const entry of checkResults) {
+        if (entry.error || !entry.check?.remoteFile) continue;
+        try {
+          assertConvergentSyncWriteCompatible(entry.check.remoteFile.meta, payload);
+          const remote = await EncryptionService.decryptPayload(entry.check.remoteFile, this.masterPassword);
+          assertSyncSecurityGeneration(this, syncSecurityGeneration);
+          if (remote.aiSessions !== undefined) {
+            remoteSessions = mergeAiSessionLists(remoteSessions, remote.aiSessions);
+          }
+        } catch (error) {
+          assertSyncSecurityGeneration(this, syncSecurityGeneration);
+          // Leave conflicting/decrypt-failed files to the existing conflict
+          // flow, including an explicit password-change overwrite choice.
+          if (!entry.check.conflict) entry.error = String(error);
+        }
+      }
+      if (remoteSessions !== undefined) payload = { ...payload, aiSessions: remoteSessions };
+    }
 
     // 2. Analyze Results & Handle Conflicts — merge ALL conflicting providers
     //
@@ -207,7 +568,9 @@ export async function syncAllProvidersImpl(this: any,
     // see I-1 and `docs/`). Until then, we log a diagnostic warning when
     // we detect cross-provider base divergence so the issue is visible in
     // support logs.
-    const conflicts = checkResults.filter((r) => !r.error && r.check?.conflict && r.check?.remoteFile);
+    const conflicts = checkResults.filter((r) => !r.error && r.check?.remoteFile && (
+      r.check.conflict || isPreserveDeletionsStrategy(this.state.syncStrategy)
+    ));
 
     // Instrumentation only — detect divergent provider bases (an
     // unsupported configuration). Cheap: bases are already persisted
@@ -321,7 +684,9 @@ export async function syncAllProvidersImpl(this: any,
               providerBase,
             );
             assertSyncSecurityGeneration(this, syncSecurityGeneration);
-            const result = mergeSyncPayloads(providerBase, localHealed, remotePayload);
+            const result = mergeSyncPayloads(providerBase, localHealed, remotePayload, {
+              preserveDeletions: isPreserveDeletionsStrategy(this.state.syncStrategy),
+            });
             merged = result.payload;
           }
           const mergeResult = {
@@ -554,6 +919,17 @@ export async function syncAllProvidersImpl(this: any,
         if (rv > baseVersion) baseVersion = rv;
       }
     }
+    // Multi-provider guard: one provider can take the identical-payload no-op
+    // path below and advance the global version to a higher remote (e.g. v10)
+    // while another provider still uploads from a stale shared base (v7 → v8).
+    // Mint above the highest remote version observed during the check phase so
+    // a replacement upload can never regress any provider's cloud file, and
+    // so uploadToProvider cannot later lower the global version with a stale
+    // revision (its state update is monotonic).
+    for (const entry of checkResults) {
+      const rv = entry.check?.remoteFile?.meta?.version ?? 0;
+      if (rv > baseVersion) baseVersion = rv;
+    }
 
     // 4. Parallel Uploads — each provider gets metadata derived from its own
     // base, then that exact payload is persisted as the provider base
@@ -564,6 +940,15 @@ export async function syncAllProvidersImpl(this: any,
     const uploadTasks = validUploads.map(async ({ provider, adapter }) => {
       try {
         const entry = checkResults.find((result) => result.provider === provider);
+        const checkedRemoteFile = entry?.check?.remoteFile;
+        const noOpResult = await tryAcceptIdenticalRemoteImpl.call(
+          this, provider, adapter, payload, checkedRemoteFile,
+          syncSecurityGeneration, entry?.providerIdentity ?? '',
+        );
+        if (noOpResult) {
+          results.set(provider, noOpResult);
+          return;
+        }
         assertConvergentSyncWriteCompatible(entry?.check?.remoteFile?.meta, payload);
         const providerBase = await this.loadSyncBase(provider);
         let providerRemoteRef: SyncPayload | null = null;
@@ -591,16 +976,29 @@ export async function syncAllProvidersImpl(this: any,
           this.masterPassword,
           this.state.deviceId,
           this.state.deviceName,
-          packageJson.version,
+          appVersion,
           baseVersion
         );
         assertSyncSecurityGeneration(this, syncSecurityGeneration);
         const result = await this.uploadToProvider(provider, adapter, syncedFile, providerPayload, syncSecurityGeneration);
         results.set(provider, result);
       } catch (error) {
+        assertSyncSecurityGeneration(this, syncSecurityGeneration);
         const msg = String(error);
         this.state.lastError = msg;
-        this.updateProviderStatus(provider, 'error', msg);
+        if (error instanceof ProviderConnectionChangedDuringSyncError) {
+          // A storage-event decrypt may still be pending. Preserve its
+          // sequence so it can apply the newer credentials when it finishes.
+          this.state.providers[provider] = {
+            ...this.state.providers[provider],
+            provider,
+            status: 'error',
+            error: msg,
+          };
+          this.notifyStateChange();
+        } else {
+          this.updateProviderStatus(provider, 'error', msg);
+        }
         this.emit({ type: 'SYNC_ERROR', provider, error: msg });
         results.set(provider, {
           success: false,
@@ -694,26 +1092,18 @@ export function setAutoSyncImpl(this: any,enabled: boolean, intervalMinutes?: nu
     }
   }
 
-export function startAutoSyncImpl(this: any): void {
-    if (this.autoSyncTimer) {
-      return;
-    }
+/**
+ * No-op retained for compatibility with callers and test mocks.
+ * Real periodic auto-sync is driven by `useAutoSync` (`application/state/useAutoSync.ts`);
+ * `CloudSyncManager` only stores `autoSyncEnabled` / `autoSyncInterval` preferences.
+ */
+export function startAutoSyncImpl(): void {
+    // Intentionally empty: avoid scheduling a dead interval that emits unconsumed SYNC_STARTED events.
+}
 
-    this.autoSyncTimer = setInterval(
-      () => {
-        // Auto-sync callback - caller should provide payload
-        this.emit({ type: 'SYNC_STARTED', provider: 'github' }); // Trigger UI to initiate sync
-      },
-      this.state.autoSyncInterval * 60 * 1000
-    );
-  }
-
-export function stopAutoSyncImpl(this: any): void {
-    if (this.autoSyncTimer) {
-      clearInterval(this.autoSyncTimer);
-      this.autoSyncTimer = null;
-    }
-  }
+export function stopAutoSyncImpl(): void {
+    // Intentionally empty: no manager-owned auto-sync interval exists.
+}
 
 export function saveSyncConfigImpl(
     this: any,
@@ -860,28 +1250,62 @@ export function saveProviderAccountIdImpl(this: any,provider: CloudProvider, id:
     this.saveToStorage(this.providerAccountIdKey(provider), id);
   }
 
-export async function saveSyncBaseImpl(this: any,payload: SyncPayload, provider?: CloudProvider): Promise<void> {
+export async function saveSyncBaseImpl(this: any,
+  payload: SyncPayload,
+  provider?: CloudProvider,
+  assertCanPersist?: () => void,
+): Promise<void> {
     const key = this.state.unlockedKey?.derivedKey;
     if (!key) {
       throw new Error('Sync base encryption key is unavailable');
     }
-    try {
+    const base = await readSyncBlobForSave(this, this.syncBaseKey(provider));
+    const sources = [base];
+    const replacements: SyncBlobReplacement[] = [{
+      key: base.storageKey,
+      expected: base.idb,
+      value: await encryptLocalStorageValue(payload, key),
+    }];
+    if (base.encoded !== null && typeof this.syncSnapshotsKey === 'function') {
+      const history = await readSyncBlobForSave(this, this.syncSnapshotsKey(provider));
+      const previous = await decryptLocalStorageValue<SyncPayload>(base.encoded, key);
+      const snapshots = history.encoded === null
+        ? []
+        : await decryptLocalStorageValue<SyncSnapshotEntry[]>(history.encoded, key);
+      if (!Array.isArray(snapshots)) throw new Error('Invalid sync snapshot history');
+      const entry: SyncSnapshotEntry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+        timestamp: Date.now(),
+        ...(provider ? { provider } : {}),
+        payload: previous,
+      };
+      sources.push(history);
+      replacements.push({
+        key: history.storageKey,
+        expected: history.idb,
+        value: await encryptLocalStorageValue([entry, ...snapshots].slice(0, SYNC_SNAPSHOT_LIMIT), key),
+      });
+    }
+
+    await commitSyncBaseline(replacements, () => {
+      assertCanPersist?.();
+      if (this.state.unlockedKey?.derivedKey !== key) throw new Error('Sync base encryption key changed during save');
+      for (const source of sources) {
+        if ((this.loadFromStorage?.(source.storageKey) ?? null) !== source.legacy) {
+          throw new Error('Legacy sync data changed during save. Retry sync.');
+        }
+      }
+    });
+    for (const source of sources) {
+      // Only reclaim the exact legacy copy incorporated into this commit.
+      if (source.legacy === null || source.legacy !== source.encoded) continue;
       try {
-        await rememberCurrentSyncBaseSnapshot.call(this, provider);
-      } catch (snapshotError) {
-        console.warn('[CloudSyncManager] Failed to save previous sync snapshot', snapshotError);
+        if (this.loadFromStorage?.(source.storageKey) === source.legacy) {
+          this.removeFromStorage?.(source.storageKey);
+        }
+      } catch (error) {
+        console.warn(`[CloudSyncManager] Failed to remove legacy sync key ${source.storageKey}`, error);
       }
-      if (
-        this.saveToStorage(
-          this.syncBaseKey(provider),
-          await encryptLocalStorageValue(payload, key),
-        ) === false
-      ) {
-        throw new Error('Unable to persist sync base');
-      }
-    } catch (error) {
-      console.warn('[CloudSyncManager] Failed to save sync base', error);
-      throw error;
     }
   }
 
@@ -889,9 +1313,11 @@ export async function loadSyncBaseImpl(this: any,provider?: CloudProvider): Prom
     const key = this.state.unlockedKey?.derivedKey;
     if (!key) return null;
     try {
-      const encoded = this.loadFromStorage(this.syncBaseKey(provider)) as unknown;
-      if (!encoded || typeof encoded !== 'string') return null;
-      return decryptLocalStorageValue<SyncPayload>(encoded, key);
+      return await loadEncryptedSyncBlobWithMigration<SyncPayload>(
+        this,
+        this.syncBaseKey(provider),
+        key,
+      );
     } catch {
       return null;
     }
@@ -906,30 +1332,63 @@ export async function loadSyncSnapshotsImpl(this: any,provider?: CloudProvider):
     const key = this.state.unlockedKey?.derivedKey;
     if (!key) return [];
     try {
-      const encoded = this.loadFromStorage(this.syncSnapshotsKey(provider)) as unknown;
-      if (!encoded || typeof encoded !== 'string') return [];
-      const snapshots = await decryptLocalStorageValue<SyncSnapshotEntry[]>(encoded, key);
-      return Array.isArray(snapshots) ? snapshots : [];
+      const snapshots = await loadEncryptedSyncBlobWithMigration<SyncSnapshotEntry[]>(
+        this,
+        this.syncSnapshotsKey(provider),
+        key,
+        (value) => Array.isArray(value),
+      );
+      return snapshots ?? [];
     } catch {
       return [];
     }
   }
 
-export async function saveSyncSnapshotsImpl(this: any,snapshots: SyncSnapshotEntry[], provider?: CloudProvider): Promise<void> {
+export async function saveSyncSnapshotsImpl(this: any,
+  snapshots: SyncSnapshotEntry[],
+  provider?: CloudProvider,
+  assertCanPersist?: () => void,
+): Promise<void> {
     const key = this.state.unlockedKey?.derivedKey;
     if (!key) {
       throw new Error('Sync snapshot encryption key is unavailable');
     }
-    if (this.saveToStorage(
-      this.syncSnapshotsKey(provider),
-      await encryptLocalStorageValue(snapshots.slice(0, SYNC_SNAPSHOT_LIMIT), key),
-    ) === false) throw new Error('Unable to persist sync snapshots');
+    const encrypted = await encryptLocalStorageValue(snapshots.slice(0, SYNC_SNAPSHOT_LIMIT), key);
+    assertCanPersist?.();
+    const storageKey = this.syncSnapshotsKey(provider);
+    await idbPutSyncBlob(storageKey, encrypted, {
+      assertCanWrite: assertCanPersist,
+      errorLabel: 'sync snapshots',
+    });
+    try {
+      this.removeFromStorage?.(storageKey);
+    } catch (removeError) {
+      console.warn(
+        `[CloudSyncManager] Failed to remove legacy sync snapshots key ${storageKey}`,
+        removeError,
+      );
+    }
   }
 
-export function clearSyncBaseImpl(this: any): void {
+export function clearSyncBaseImpl(this: any): Promise<void> {
+    const idbKeys = new Set<string>([
+      SYNC_STORAGE_KEYS.SYNC_BASE_PAYLOAD,
+      SYNC_SNAPSHOTS_STORAGE_KEY,
+    ]);
     this.removeFromStorage(SYNC_STORAGE_KEYS.SYNC_BASE_PAYLOAD);
+    if (typeof this.syncBaseKey === 'function') {
+      const defaultBaseKey = this.syncBaseKey();
+      if (defaultBaseKey) {
+        idbKeys.add(defaultBaseKey);
+        if (defaultBaseKey !== SYNC_STORAGE_KEYS.SYNC_BASE_PAYLOAD) {
+          this.removeFromStorage(defaultBaseKey);
+        }
+      }
+    }
     if (typeof this.syncSnapshotsKey === 'function') {
-      this.removeFromStorage(this.syncSnapshotsKey());
+      const defaultSnapshotsKey = this.syncSnapshotsKey();
+      idbKeys.add(defaultSnapshotsKey);
+      this.removeFromStorage(defaultSnapshotsKey);
     }
     const providers = new Set<CloudProvider>([
       'github', 'google', 'onedrive', 'webdav', 's3',
@@ -943,13 +1402,23 @@ export function clearSyncBaseImpl(this: any): void {
       }
     }
     for (const p of providers) {
-      this.removeFromStorage(this.syncBaseKey(p));
-      this.removeFromStorage(this.convergentProviderBaselineKey(p));
+      const baseKey = this.syncBaseKey(p);
+      idbKeys.add(baseKey);
+      this.removeFromStorage(baseKey);
+      const baselineKey = this.convergentProviderBaselineKey(p);
+      idbKeys.add(baselineKey);
+      this.removeFromStorage(baselineKey);
+      idbKeys.add(convergentProviderBaselineIdentityKey(p));
       if (typeof this.syncSnapshotsKey === 'function') {
-        this.removeFromStorage(this.syncSnapshotsKey(p));
+        const snapshotsKey = this.syncSnapshotsKey(p);
+        idbKeys.add(snapshotsKey);
+        this.removeFromStorage(snapshotsKey);
       }
     }
     this.clearSyncAnchor();
+    return deleteSyncBlobsFromIdb([...idbKeys]).then(async () => {
+      await pruneUnreferencedConvergentBaselineContents();
+    });
   }
 
 export function addSyncHistoryEntryImpl(this: any,entry: Omit<SyncHistoryEntry, 'id'>): void {
@@ -970,7 +1439,7 @@ export function resetLocalVersionImpl(this: any): void {
     this.state.syncHistory = [];
     this.saveSyncConfig();
     this.saveToStorage(SYNC_HISTORY_STORAGE_KEY, []);
-    this.clearSyncBase();
+    void this.clearSyncBase();
     this.clearSyncAnchor();
     this.notifyStateChange();
   }

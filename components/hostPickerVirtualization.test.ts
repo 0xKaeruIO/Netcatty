@@ -34,13 +34,9 @@ test('SelectHostPanelContent virtualizes with listbox keyboard model', () => {
   assert.match(source, /navigableIndexByKey/);
   assert.match(source, /navigableIndexByKey\.get\(row\.key\)/);
   assert.doesNotMatch(source, /navigable\.findIndex/);
-  // Selected hosts must still show the keyboard active ring.
-  assert.match(source, /isSelected \? 'bg-muted' : isActive \? 'bg-primary\/10' : 'hover:bg-muted\/70'/);
-  assert.match(source, /isActive && 'ring-1 ring-primary\/40'/);
-  assert.doesNotMatch(
-    source,
-    /isSelected \? 'bg-muted' : isActive \? 'bg-primary\/10 ring-1 ring-primary\/40'/,
-  );
+  // The keyboard cursor stays visible on selected hosts through background alone.
+  assert.match(source, /isActive \? 'bg-primary\/10' : isSelected \? 'bg-muted' : 'hover:bg-muted\/70'/);
+  assert.doesNotMatch(source, /ring-1 ring-primary\/40/);
   assert.doesNotMatch(source, /filteredHosts\.map\(\(host\) =>/);
   // One listbox tab stop — not per-host tabIndex under virtualization.
   assert.match(source, /role="listbox"[\s\S]*tabIndex=\{0\}/);
@@ -68,7 +64,8 @@ test('QuickSwitcher virtualizes categorized rows and clamps empty-list keyboard'
   assert.match(source, /QS_PLUGIN_ROW_HEIGHT/);
   // Fixed-height slots must clip/truncate so long titles never overlap the next row.
   assert.match(source, /overflow-hidden/);
-  assert.match(source, /max-w-\[12rem\] shrink-0 truncate/);
+  assert.match(source, /ml-3 flex shrink-0 items-center gap-2/);
+  assert.match(source, /max-w-\[12rem\] truncate text-\[11px\] text-muted-foreground/);
   // List scroller needs a definite max height under max-h-only popup chrome.
   assert.match(source, /max-h-\[min\(360px,calc\(100vh-14rem\)\)\]/);
   assert.doesNotMatch(source, /results\.map\(\(host\) =>/);
@@ -83,6 +80,7 @@ test('AddToWorkspaceDialog virtualizes and clamps selection on shrink', () => {
   const source = read('workspace/AddToWorkspaceDialog.tsx');
   assert.match(source, /VariableSizeVirtualList/);
   assert.match(source, /data-host-picker-virtual="add-workspace"/);
+  assert.match(source, /matchesWorkspaceHostPickerQuery/);
   assert.match(source, /clampListIndex\(prev, items\.length\)/);
   assert.match(source, /onClick=\{\(\) => handleTargetClick\(idx, LOCAL_ITEM_ID\)\}/);
   assert.match(source, /onClick=\{\(\) => handleTargetClick\(idx, host\.id\)\}/);
@@ -96,6 +94,7 @@ test('CreateWorkspaceDialog virtualizes selectable hosts', () => {
   const source = read('CreateWorkspaceDialog.tsx');
   assert.match(source, /FixedSizeVirtualList/);
   assert.match(source, /data-host-picker-virtual="create-workspace"/);
+  assert.match(source, /matchesWorkspaceHostPickerQuery/);
   assert.doesNotMatch(source, /filteredHosts\.map\(host =>/);
 });
 

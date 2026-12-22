@@ -3,8 +3,18 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
+const emptyEnvKeys = process.env.NETCATTY_WORKER_EMPTY_ENV_KEYS;
+if (emptyEnvKeys) {
+  for (const key of JSON.parse(emptyEnvKeys)) process.env[key] ??= "";
+  delete process.env.NETCATTY_WORKER_EMPTY_ENV_KEYS;
+}
+
 const { createTerminalWorkerRuntime } = require("./runtime.cjs");
 const tempDirBridge = require("../bridges/tempDirBridge.cjs");
+const { handleZmodemDragDropUpload } = require("../bridges/zmodemDragDropHandler.cjs");
+if (process.env.NETCATTY_CUSTOM_TEMP_DIR) {
+  tempDirBridge.applyCustomTempDir(process.env.NETCATTY_CUSTOM_TEMP_DIR);
+}
 
 // The worker owns SSH sessions in the default runtime path. Install the same
 // DH compatibility shim as the main process before loading ssh2-backed bridges.
@@ -223,6 +233,11 @@ function registerPortForwardingWorkerBridge(ipcMain) {
   portForwardingBridge.registerHandlers(ipcMain);
 }
 
+function registerRemoteDesktopWorkerBridge(ipcMain) {
+  const remoteDesktopBridge = require("../bridges/remoteDesktopBridge.cjs");
+  remoteDesktopBridge.registerHandlers(ipcMain);
+}
+
 function main() {
   const parentPort = process.parentPort;
   if (!parentPort) {
@@ -301,11 +316,20 @@ function main() {
     selectZmodemUploadFiles,
     selectZmodemDownloadDirectory,
     terminalDataPipeline,
+    reportSuppressedError: reportWorkerError,
   };
 
   runtime = createTerminalWorkerRuntime({
     parentPort,
     terminalDataPipeline,
+    beforeOutputDrain(sessionId) {
+      const session = sessions.get(sessionId);
+      if (!session) return;
+      if (session.flowState?.outputPaused || session.flowState?.rendererPaused) return;
+      if ((session.flowState?.bufferedBytes || 0) > 0) {
+        session.flushPendingData?.();
+      }
+    },
     reportSuppressedError(origin, err, reason) {
       reportWorkerError(origin, err, reason);
     },
@@ -323,9 +347,18 @@ function main() {
         transferBridge,
       });
       sshBridge.registerHandlers(ipcMain);
-      terminalBridge.registerHandlers(ipcMain);
+      terminalBridge.registerHandlers(ipcMain, { workerRuntime: true });
       sftpBridge.registerHandlers(ipcMain);
+      const sshChannelBridge = require("../bridges/sshChannelBridge.cjs");
+      const workerUserDataDir = process.env.NETCATTY_USER_DATA_DIR || undefined;
+      sshChannelBridge.init({
+        sessions,
+        sftpClients,
+        ...(workerUserDataDir ? { userDataDir: workerUserDataDir } : {}),
+      });
+      sshChannelBridge.registerHandlers(ipcMain);
       registerPortForwardingWorkerBridge(ipcMain);
+      registerRemoteDesktopWorkerBridge(ipcMain);
       transferBridge.registerHandlers(ipcMain);
       fileWatcherBridge.registerHandlers(ipcMain);
       compressUploadBridge.registerHandlers(ipcMain);
@@ -338,6 +371,7 @@ function main() {
       // Expose worker-owned active log paths so main-process clear-all can
       // skip live auto-save streams (separate module instance from main).
       require("../bridges/sessionLogsBridge.cjs").registerWorkerHandlers(ipcMain);
+      require("../bridges/ptyProcessTree.cjs").registerWorkerHandlers(ipcMain);
       const { createSystemManagerBridge } = require("../bridges/systemManagerBridge.cjs");
       createSystemManagerBridge({
         getSessions: () => sessions,
@@ -346,63 +380,16 @@ function main() {
         getServerStats: (...args) => sshBridge.getServerStats(...args),
         process,
       }).registerHandlers(ipcMain);
+      ipcMain.on("netcatty:sftp:clearEncodingStateByPrefix", (_event, payload) => {
+        if (typeof payload?.prefix === "string" && payload.prefix) {
+          sftpBridge.clearSftpEncodingStateByPrefix?.(payload.prefix);
+        }
+      });
       ipcMain.on("netcatty:zmodem:cancel", (_event, payload) => {
         sessions.get(payload?.sessionId)?.zmodemSentry?.cancel(payload?.options);
       });
-      ipcMain.handle("netcatty:zmodem:drag-drop-upload", async (_event, payload) => {
-        const { sessionId, files, uploadCommand } = payload || {};
-        const session = sessions.get(sessionId);
-        if (!session?.zmodemSentry?.queueDragDropUpload) {
-          return { success: false, error: "ZMODEM upload is not available for this session" };
-        }
-        if (session.zmodemSentry.isActive?.()) {
-          return { success: false, error: "ZMODEM transfer already in progress" };
-        }
-
-        const filePaths = [];
-        const remoteNames = [];
-        const tempPaths = [];
-
-        for (const file of files || []) {
-          if (!file?.name) continue;
-          let localPath = file.path;
-          if (!localPath && file.data) {
-            localPath = tempDirBridge.getTempFilePath(file.name);
-            await fs.promises.writeFile(localPath, Buffer.from(file.data));
-            tempPaths.push(localPath);
-          }
-          if (!localPath) continue;
-          try {
-            await fs.promises.access(localPath);
-          } catch {
-            continue;
-          }
-          filePaths.push(localPath);
-          remoteNames.push(file.remoteName || path.basename(localPath));
-        }
-
-        if (!filePaths.length) {
-          for (const tempPath of tempPaths) {
-            try { await fs.promises.unlink(tempPath); } catch { /* ignore */ }
-          }
-          return { success: false, error: "No readable files to upload" };
-        }
-
-        try {
-          session.zmodemSentry.queueDragDropUpload({
-            filePaths,
-            remoteNames,
-            uploadCommand: uploadCommand || "rz -y\r",
-            tempPaths,
-          });
-          return { success: true };
-        } catch (err) {
-          for (const tempPath of tempPaths) {
-            try { await fs.promises.unlink(tempPath); } catch { /* ignore */ }
-          }
-          return { success: false, error: err?.message || String(err) };
-        }
-      });
+      ipcMain.handle("netcatty:zmodem:drag-drop-upload", async (_event, payload) =>
+        handleZmodemDragDropUpload({ sessions, tempDirBridge, fs, path }, payload));
     },
   });
   runtime.start();
@@ -422,5 +409,6 @@ module.exports = {
   normalizeParentPortMessage,
   registerExternalSessionHandlers,
   registerPortForwardingWorkerBridge,
+  registerRemoteDesktopWorkerBridge,
   main,
 };

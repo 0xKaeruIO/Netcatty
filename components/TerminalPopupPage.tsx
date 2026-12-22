@@ -1,6 +1,8 @@
+import { setupVaultAgentBridge } from "../infrastructure/ai/vaultAgentBridgeClient";
 import { Copy, Minus, Square, Unplug, X } from 'lucide-react';
 import React, { lazy, Suspense, useCallback, useEffect, useMemo, useState } from 'react';
 import { I18nProvider, useI18n } from '../application/i18n/I18nProvider';
+import { MultilinePasteConfirmHost } from './terminal/MultilinePasteConfirmDialog';
 import { useTerminalPopupWindow } from '../application/state/useTerminalPopupWindow';
 import { useVaultState } from '../application/state/useVaultState';
 import { useWindowControls } from '../application/state/useWindowControls';
@@ -10,17 +12,35 @@ import {
 } from '../application/state/resolveTerminalSessionExitIntent';
 import { upsertKnownHost } from '../domain/knownHosts';
 import { isPluginHostProtocol, sanitizePluginConnection } from '../domain/pluginConnection';
-import { resolveTerminalChainHosts, resolveTerminalSessionHost } from '../domain/terminalHostResolution';
+import {
+  isRemoteDesktopProtocol,
+  resolveRemoteDesktopConnectionSpec,
+  sanitizeRdpConfig,
+  sanitizeVncConfig,
+  type RemoteDesktopProtocol,
+} from '../domain/remoteDesktop';
+import { selectConnectionLogForTerminalDataCapture } from '../domain/connectionLog';
+import { getConnectionLogsSnapshot } from '../application/state/connectionLogsStore';
+import { getSystemUserHostInfo } from '../application/state/remoteDesktopLogActions';
+import { captureClosingTerminalSessions } from '../application/state/terminalSessionCloseCapture';
+import type { ResolveDefaultLocalShellContext } from '../domain/localShellHost';
+import {
+  resolveEffectiveTerminalHost,
+  resolveTerminalChainHosts,
+  resolveTerminalSessionHost,
+} from '../domain/terminalHostResolution';
 import type { TerminalPopupPayload } from '../domain/systemManager/types';
 import type { GroupConfig, Host, ProxyProfile, TerminalTheme } from '../domain/models';
 import type { KnownHost } from '../types';
 import { getEffectiveKnownHosts } from '../infrastructure/syncHelpers';
 import { detectLocalOs } from '../lib/localShell';
+import { useDefaultLocalShellContext } from '../lib/useDiscoveredShells';
 import { cn } from '../lib/utils';
 import type { AppLockGateRenderContext } from './AppLockGate';
 import { PluginAuthenticationHost } from './plugins/PluginAuthenticationHost';
 
 const Terminal = lazy(() => import('./Terminal'));
+const LazyRemoteDesktopPane = lazy(() => import('./remoteDesktop/RemoteDesktopPane'));
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 const POPUP_STARTUP_REVEAL_EXTRA_DELAY_MS = 900;
@@ -189,6 +209,7 @@ function resolveHostProtocolFromSourceSession(
   if (
     source.protocol === 'local' ||
     source.protocol === 'telnet' ||
+    isRemoteDesktopProtocol(source.protocol) ||
     isPluginHostProtocol(source.protocol) ||
     (attachExistingSession && source.protocol === 'serial')
   ) {
@@ -202,26 +223,75 @@ function applySourceSessionConnectionOverrides(
   source: TerminalPopupPayload['sourceSession'],
   attachExistingSession: boolean,
 ): Host {
+  // Companion RDP/VNC sessions tunnel over the underlying SSH host; preserve
+  // the host's primary protocol, SSH port, and SSH credentials while merging
+  // sanitized companion desktop config from the source session.
+  if (source.remoteDesktopCompanion === true && isRemoteDesktopProtocol(source.protocol)) {
+    const companionProtocol = source.protocol;
+    const mergedRdp = companionProtocol === 'rdp'
+      ? sanitizeRdpConfig({
+          ...(host.rdpConfig ?? {}),
+          ...(source.rdpConfig ?? {}),
+          ...(source.port ? { port: source.port } : {}),
+        })
+      : undefined;
+    const mergedVnc = companionProtocol === 'vnc'
+      ? sanitizeVncConfig({
+          ...(host.vncConfig ?? {}),
+          ...(source.vncConfig ?? {}),
+          ...(source.port ? { port: source.port } : {}),
+        })
+      : undefined;
+    const baseProtocol = isRemoteDesktopProtocol(host.protocol) ? 'ssh' : (host.protocol ?? 'ssh');
+    return {
+      ...host,
+      protocol: baseProtocol,
+      ...(mergedRdp ? { rdpConfig: mergedRdp } : {}),
+      ...(mergedVnc ? { vncConfig: mergedVnc } : {}),
+    };
+  }
+
   const protocol = resolveHostProtocolFromSourceSession(source, attachExistingSession);
   const pluginConnection = isPluginHostProtocol(protocol)
     ? sanitizePluginConnection(source.pluginConnection, protocol)
       ?? sanitizePluginConnection(host.pluginConnection, protocol)
     : undefined;
+  const rdpConfig = protocol === 'rdp'
+    ? (sanitizeRdpConfig(source.rdpConfig) ?? sanitizeRdpConfig(host.rdpConfig))
+    : undefined;
+  const vncConfig = protocol === 'vnc'
+    ? (sanitizeVncConfig(source.vncConfig) ?? sanitizeVncConfig(host.vncConfig))
+    : undefined;
   const { pluginConnection: _pluginConnection, ...baseHost } = host;
   return {
     ...baseHost,
     hostname: source.hostname || host.hostname,
-    username: source.username || host.username,
+    username: source.username ?? host.username,
     port: source.port ?? (protocol === 'local' ? undefined : host.port),
     protocol,
     moshEnabled: source.moshEnabled === true,
     etEnabled: source.etEnabled === true,
     charset: source.charset ?? host.charset,
     ...(pluginConnection ? { pluginConnection } : {}),
+    ...(rdpConfig ? { rdpConfig } : {}),
+    ...(vncConfig ? { vncConfig } : {}),
     ...(protocol === 'serial' && source.serialConfig
       ? { serialConfig: source.serialConfig }
       : {}),
   };
+}
+
+export function resolveTerminalPopupRemoteDesktopProtocol(
+  config: Pick<TerminalPopupPayload, 'sourceSession'> | null | undefined,
+  host: Pick<Host, 'protocol'> | null | undefined,
+): RemoteDesktopProtocol | null {
+  if (isRemoteDesktopProtocol(config?.sourceSession?.protocol)) {
+    return config.sourceSession.protocol;
+  }
+  if (isRemoteDesktopProtocol(host?.protocol)) {
+    return host.protocol;
+  }
+  return null;
 }
 
 export function resolveTerminalPopupHost(
@@ -231,18 +301,37 @@ export function resolveTerminalPopupHost(
     groupConfigs?: GroupConfig[];
     proxyProfiles?: ProxyProfile[];
     localOs?: Host['os'];
+    defaultLocalShell?: ResolveDefaultLocalShellContext;
   } = {},
 ): Host {
+  const source = config.sourceSession;
+  if (source.remoteDesktopCompanion === true && isRemoteDesktopProtocol(source.protocol)) {
+    const vaultHost = hosts.find((candidate) => candidate.id === source.hostId);
+    if (vaultHost) {
+      const effectiveVaultHost = resolveEffectiveTerminalHost({
+        host: vaultHost,
+        groupConfigs: options.groupConfigs ?? [],
+        proxyProfiles: options.proxyProfiles ?? [],
+        defaultLocalShell: options.defaultLocalShell,
+      });
+      return applySourceSessionConnectionOverrides(
+        effectiveVaultHost,
+        source,
+        Boolean(config.attachSessionId),
+      );
+    }
+  }
   const resolvedHost = resolveTerminalSessionHost({
-    session: config.sourceSession,
+    session: source,
     hosts,
     groupConfigs: options.groupConfigs ?? [],
     proxyProfiles: options.proxyProfiles ?? [],
     localOs: options.localOs ?? 'linux',
+    defaultLocalShell: options.defaultLocalShell,
   });
   return applySourceSessionConnectionOverrides(
     resolvedHost,
-    config.sourceSession,
+    source,
     Boolean(config.attachSessionId),
   );
 }
@@ -278,9 +367,11 @@ function TerminalPopupPageInner({
     snippets,
     snippetPackages,
     groupConfigs,
+    addConnectionLog,
+    updateConnectionLog,
     updateKnownHosts,
     deleteSelectedSnippets,
-  } = useVaultState();
+  } = useVaultState({ syncConnectionLogTerminalData: false });
   const [config, setConfig] = useState<TerminalPopupPayload | null>(null);
   const [terminalReady, setTerminalReady] = useState(false);
   const [startupError, setStartupError] = useState<string | null>(null);
@@ -313,6 +404,8 @@ function TerminalPopupPageInner({
           }
           await markAttachClosePrepared(attachSessionId, attachAuthorization);
         } catch { /* The main-process close handshake owns the final fallback. */ }
+      } else {
+        captureClosingTerminalSessions([sessionId]);
       }
       await close();
     })();
@@ -322,7 +415,7 @@ function TerminalPopupPageInner({
     };
     void closePromise.then(clearClosePromise, clearClosePromise);
     return closePromise;
-  }, [attachAuthorization, attachSessionId, close, isAttachMode, markAttachClosePrepared]);
+  }, [attachAuthorization, attachSessionId, close, isAttachMode, markAttachClosePrepared, sessionId]);
   const effectiveKnownHosts = useMemo(
     () => getEffectiveKnownHosts(knownHosts) ?? [],
     [knownHosts],
@@ -364,14 +457,17 @@ function TerminalPopupPageInner({
     });
   }, [attachAuthorization, attachSessionId, handleClose, onPrepareClose]);
 
+  const defaultLocalShell = useDefaultLocalShellContext(settings.terminalSettings);
+
   const host = useMemo(() => {
     if (!config) return null;
     return resolveTerminalPopupHost(config, hosts, {
       groupConfigs,
       proxyProfiles,
       localOs: detectLocalOs(navigator.userAgent || navigator.platform),
+      defaultLocalShell,
     });
-  }, [config, groupConfigs, hosts, proxyProfiles]);
+  }, [config, groupConfigs, hosts, proxyProfiles, defaultLocalShell]);
 
   const chainHosts = useMemo(() => resolveTerminalChainHosts({
     host,
@@ -385,6 +481,11 @@ function TerminalPopupPageInner({
     return resolveTerminalPopupReuseId(config);
   }, [config]);
 
+  const remoteDesktopProtocol = useMemo(
+    () => resolveTerminalPopupRemoteDesktopProtocol(config, host),
+    [config, host],
+  );
+
   // Defer *first* backend start while app-locked so startup commands/credentials
   // do not run behind the overlay. Once a session has started, keep it mounted
   // across re-locks so the popup is not torn down mid-session (Codex P2).
@@ -394,6 +495,63 @@ function TerminalPopupPageInner({
     if (readyToStart) setSessionStarted(true);
   }, [readyToStart]);
   const ready = sessionStarted || readyToStart;
+  const popupRemoteDesktopLogCreatedRef = React.useRef<string | null>(null);
+  useEffect(() => {
+    if (!ready || !host || !remoteDesktopProtocol) return;
+    if (popupRemoteDesktopLogCreatedRef.current === sessionId) return;
+    popupRemoteDesktopLogCreatedRef.current = sessionId;
+    const existingLog = selectConnectionLogForTerminalDataCapture(
+      [...getConnectionLogsSnapshot().connectionLogs],
+      { sessionId },
+    );
+    if (existingLog) return;
+    const spec = resolveRemoteDesktopConnectionSpec(host, remoteDesktopProtocol, identities);
+    // Create the ConnectionLog synchronously before RemoteDesktopPane connects
+    // so early connected/error events are never dropped, then enrich local user/host.
+    addConnectionLog({
+      sessionId,
+      hostId: host.id,
+      hostLabel: spec.isCompanion ? `${spec.label} (${remoteDesktopProtocol.toUpperCase()})` : spec.label,
+      hostname: spec.hostHostname,
+      username: spec.username,
+      protocol: remoteDesktopProtocol,
+      startTime: Date.now(),
+      localUsername: 'user',
+      localHostname: 'localhost',
+      saved: false,
+    });
+    let cancelled = false;
+    void getSystemUserHostInfo().then((info) => {
+      if (cancelled) return;
+      const log = selectConnectionLogForTerminalDataCapture(
+        [...getConnectionLogsSnapshot().connectionLogs],
+        { sessionId },
+      );
+      if (log && (info.username !== 'user' || info.hostname !== 'localhost')) {
+        void updateConnectionLog(log.id, {
+          localUsername: info.username,
+          localHostname: info.hostname,
+        });
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [addConnectionLog, host, identities, ready, remoteDesktopProtocol, sessionId, updateConnectionLog]);
+
+  const handlePopupRemoteDesktopCloseCapture = useCallback(
+    async (closingSessionId: string) => {
+      const { connectionLogs } = getConnectionLogsSnapshot();
+      const matchingLog = selectConnectionLogForTerminalDataCapture([...connectionLogs], {
+        sessionId: closingSessionId,
+      });
+      if (matchingLog) {
+        await updateConnectionLog(matchingLog.id, { endTime: Date.now() });
+      }
+    },
+    [updateConnectionLog],
+  );
+
   const startupRevealDelayMs = useMemo(() => {
     // Attach mode shows the live session immediately (no startup command).
     if (isAttachMode) return 0;
@@ -457,6 +615,26 @@ function TerminalPopupPageInner({
           closeLabel={t('common.close')}
           onClose={() => void handleClose()}
         />
+      ) : remoteDesktopProtocol ? (
+        <div className="relative flex-1 min-h-0 flex flex-col bg-black">
+          <Suspense fallback={<TerminalPopupBlank />}>
+            <LazyRemoteDesktopPane
+              sessionId={sessionId}
+              protocol={remoteDesktopProtocol}
+              host={host}
+              chainHosts={chainHosts}
+              keys={keys}
+              identities={identities}
+              knownHosts={effectiveKnownHosts}
+              isVisible
+              isFocused
+              onTerminalDataCapture={handlePopupRemoteDesktopCloseCapture}
+              onCloseSession={() => {
+                void handleClose();
+              }}
+            />
+          </Suspense>
+        </div>
       ) : (
         <div className="relative flex-1 min-h-0 flex flex-col bg-[color:var(--terminal-popup-bg)]">
           <Suspense fallback={<TerminalPopupBlank />}>
@@ -481,6 +659,8 @@ function TerminalPopupPageInner({
               accentMode={settings.accentMode}
               customAccent={settings.customAccent}
               terminalSettings={settings.terminalSettings}
+              sshDebugLogEnabled={settings.sshDebugLogsEnabled}
+              shellType={config.sourceSession.shellType}
               vaultInitializedOverride={vaultInitialized}
               disableTerminalFontZoom={settings.disableTerminalFontZoom}
               sessionId={sessionId}
@@ -537,6 +717,8 @@ export default function TerminalPopupPage({
   settings: SettingsState;
   allowTerminalStart?: boolean;
 }) {
+  useEffect(() => setupVaultAgentBridge(), []);
+
   return (
     <I18nProvider locale={settings.uiLanguage}>
       <TerminalPopupPageInner
@@ -544,6 +726,7 @@ export default function TerminalPopupPage({
         allowTerminalStart={allowTerminalStart}
       />
       <PluginAuthenticationHost />
+      <MultilinePasteConfirmHost />
     </I18nProvider>
   );
 }

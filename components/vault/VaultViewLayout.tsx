@@ -1,7 +1,10 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import React, { useCallback } from "react";
+import { Combobox } from "../ui/combobox";
+import React, { useCallback, useRef } from "react";
 import { deleteVaultKey } from "../../application/defaultKeyPassphrases";
+import { VaultGroupDeletionConfirmationChangedError } from "../../application/state/useVaultGroupDeletion";
 import { usePluginImporterCommit } from "../../application/state/usePluginImporterCommit";
+import { usePluginViewBadges } from "../../application/state/usePluginViewBadges";
 import { preserveConcurrentHostLineTimestampUpdate } from "../../domain/host";
 import {
   collectVaultGroupPathsForSelectAll,
@@ -13,11 +16,17 @@ import { STORAGE_KEY_VAULT_HOST_PANEL_WIDTH } from "@/infrastructure/config/stor
 import { VaultHostListSection } from "./VaultHostListSection";
 import { VaultOrgCenterSyncMenu } from "./VaultOrgCenterSyncMenu";
 import { VaultJoinShareMenu } from "./VaultJoinShareMenu";
-import { VaultImportProgressPanel } from "./ImportVaultDialog";
 import { canCreateHostInGroup } from "../../domain/orgCenter";
 import type { Host } from "../../domain/models";
 import { useOrgCenterState } from "../../application/state/useOrgCenterState";
 import { useOrgCenterConnections } from "../../application/state/useOrgCenterConnections";
+import { VAULT_HOST_GRID_MIN_CARD_WIDTH } from "./vaultHostGridLayout";
+const LocalShellHostDetailsPanel = React.lazy(() =>
+  import("../LocalShellHostDetailsPanel").then((mod) => ({ default: mod.LocalShellHostDetailsPanel })),
+);
+const VaultImportProgressPanel = React.lazy(() =>
+  import("./ImportVaultDialog").then((mod) => ({ default: mod.VaultImportProgressPanel })),
+);
 import {
   VaultHeaderSearch,
   VaultPageHeader,
@@ -29,6 +38,19 @@ import { useNotesStore } from "../../application/state/notesStore";
 import { LazyLoadBoundary } from "../ui/lazy-load-boundary";
 import { toast } from "../ui/toast";
 import { AppWordmark } from "../AppWordmark";
+import { openHostBrowser } from "../../application/hostBrowser";
+import { PluginContributionIcon } from '../plugins/PluginContributionIcon';
+import { PluginVaultPage } from '../plugins/PluginVaultPages';
+import { isLockedVaultNavId, type VaultNavItemId } from '../../domain/vaultNavConfig';
+import {
+  VaultNavCustomizePopover,
+  type VaultNavCustomizeItem,
+} from './VaultNavCustomizePopover';
+import {
+  VaultNavSidebarList,
+  type VaultNavItemDescriptor,
+} from './VaultNavSidebar';
+import { RdpProtocolIcon, VncProtocolIcon } from "../icons/RemoteDesktopIcons";
 
 type VaultViewLayoutContext = Record<string, any>;
 
@@ -128,6 +150,106 @@ function VaultConnectionLogsSection({
   );
 }
 
+export function useVaultSidebarResize({
+  effectiveSidebarWidth,
+  minWidth,
+  maxWidth,
+  setSidebarWidth,
+  handleSidebarWidthCommit,
+  setIsSidebarResizing,
+}: {
+  effectiveSidebarWidth: number;
+  minWidth: number;
+  maxWidth: number;
+  setSidebarWidth: (width: number) => void;
+  handleSidebarWidthCommit: (width: number) => void;
+  setIsSidebarResizing: (resizing: boolean) => void;
+}) {
+  const resizeCleanupRef = React.useRef<(() => void) | null>(null);
+
+  React.useEffect(() => () => resizeCleanupRef.current?.(), []);
+
+  return React.useCallback(
+    (event: React.PointerEvent<HTMLDivElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      resizeCleanupRef.current?.();
+
+      const startX = event.clientX;
+      const startWidth = effectiveSidebarWidth;
+      const previousCursor = document.body.style.cursor;
+      const previousUserSelect = document.body.style.userSelect;
+
+      setIsSidebarResizing(true);
+      document.body.style.cursor = "col-resize";
+      document.body.style.userSelect = "none";
+
+      const clampWidth = (value: number) =>
+        Math.max(minWidth, Math.min(maxWidth, value));
+
+      let rafId: number | null = null;
+      let pendingWidth: number | null = null;
+
+      const cancelPendingFrame = () => {
+        if (rafId !== null) {
+          window.cancelAnimationFrame?.(rafId);
+          rafId = null;
+        }
+        pendingWidth = null;
+      };
+
+      const handlePointerMove = (moveEvent: PointerEvent) => {
+        const nextWidth = clampWidth(startWidth + moveEvent.clientX - startX);
+        if (typeof window.requestAnimationFrame !== "function") {
+          setSidebarWidth(nextWidth);
+          return;
+        }
+        pendingWidth = nextWidth;
+        if (rafId !== null) return;
+        rafId = window.requestAnimationFrame(() => {
+          rafId = null;
+          if (pendingWidth !== null) {
+            const committedWidth = pendingWidth;
+            pendingWidth = null;
+            setSidebarWidth(committedWidth);
+          }
+        });
+      };
+
+      const cleanup = () => {
+        resizeCleanupRef.current = null;
+        cancelPendingFrame();
+        setIsSidebarResizing(false);
+        document.body.style.cursor = previousCursor;
+        document.body.style.userSelect = previousUserSelect;
+        window.removeEventListener("pointermove", handlePointerMove);
+        window.removeEventListener("pointerup", handlePointerUp);
+        window.removeEventListener("pointercancel", handlePointerUp);
+      };
+
+      const handlePointerUp = (upEvent: PointerEvent) => {
+        cleanup();
+        const nextWidth = clampWidth(startWidth + upEvent.clientX - startX);
+        setSidebarWidth(nextWidth);
+        handleSidebarWidthCommit(nextWidth);
+      };
+
+      resizeCleanupRef.current = cleanup;
+      window.addEventListener("pointermove", handlePointerMove);
+      window.addEventListener("pointerup", handlePointerUp);
+      window.addEventListener("pointercancel", handlePointerUp);
+    },
+    [
+      effectiveSidebarWidth,
+      handleSidebarWidthCommit,
+      maxWidth,
+      minWidth,
+      setIsSidebarResizing,
+      setSidebarWidth,
+    ],
+  );
+}
+
 export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
   const orgCenterConnections = useOrgCenterConnections();
   const {
@@ -157,6 +279,11 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     ContextMenuTrigger,
     Copy,
     currentSection,
+    pluginVault,
+    vaultNavConfig,
+    handleSelectVaultNavItem,
+    handleHideVaultNavItem,
+    handleToggleVaultNavItemVisible,
     customGroups,
     deleteGroupPaths,
     deleteGroupWithHosts,
@@ -178,6 +305,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     Edit2,
     editingGroupPath,
     editingHost,
+    editingLocalShellHost,
     editingHostGroupDefaults,
     FileCode,
     FileJson,
@@ -200,9 +328,15 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     handleEditTag,
     handleExportHosts,
     handleExportHostsJson,
+    handleExportSshConfig,
     handleHostConnect,
     handleImportFileSelected,
     handleNewHost,
+    handleNewRdpHost,
+    handleNewVncHost,
+    handleNewLocalShellHost,
+    handleCancelLocalShellHost,
+    handleSaveLocalShellHost,
     handleProtocolSelect,
     handleQuickConnect,
     handleQuickConnectSaveHost,
@@ -222,6 +356,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     isDeleteGroupOpen,
     isGroupPanelOpen,
     isHostPanelOpen,
+    isLocalShellHostPanelOpen,
     isHostsSectionActive,
     isImportOpen,
     isMultiSelectMode,
@@ -245,9 +380,12 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     managedSources,
     moveGroup,
     moveHostToGroup,
+    moveHostsToGroup,
     Network,
     newFolderName,
     newHostGroupPath,
+    newHostProtocol,
+    onConnectRemoteDesktop,
     onConnectSerial,
     onCreateLocalTerminal,
     onDeleteHost,
@@ -255,6 +393,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     onJoinOrgCenterShare,
     onOpenLogView,
     onOpenSettings,
+    onOpenSystemRemoteDesktop,
     onRunSnippet,
     onUpdateCustomGroups,
     onUpdateGroupConfigs,
@@ -282,7 +421,6 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     renameTargetPath,
     reorderGroup,
     reorderHost,
-    RippleButton,
     rootRef,
     sanitizeHost,
     search,
@@ -295,7 +433,6 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     sessionCount,
     Set,
     setBulkDeleteGroupPaths,
-    setCurrentSection,
     setDeleteGroupWithHosts,
     setDeleteTargetPath,
     setDragOverDropTarget,
@@ -380,6 +517,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     knownHosts,
     NotebookText,
     NotesManager,
+    onAddKnownHost,
     onOpenHostFromNote,
     onOpenNoteIdHandled,
     onOpenSnippetIdHandled,
@@ -415,6 +553,19 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     },
     [handleNewHost, orgCenterConnections, t],
   );
+  const latestIdentitiesRef = useRef(identities);
+  latestIdentitiesRef.current = identities;
+  const handleCreateIdentity = useCallback(
+    (identity: any) => {
+      const next = [...latestIdentitiesRef.current, identity];
+      latestIdentitiesRef.current = next;
+      onUpdateIdentities(next);
+    },
+    [onUpdateIdentities],
+  );
+  // Host aside panel (SSH/new host) or the local-shell host panel occupies the
+  // aside area — both collapse the header action buttons the same way.
+  const isHostAsideOpen = isHostPanelOpen || isLocalShellHostPanelOpen;
   const pendingDeleteGroupPaths =
     bulkDeleteGroupPaths.length > 0
       ? bulkDeleteGroupPaths
@@ -427,6 +578,19 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
         source.groupName === path || source.groupName.startsWith(path + "/"),
     ),
   );
+  const pendingDeleteManagedFiles: string[] = [];
+  for (const source of managedSources) {
+    if (
+      source.filePath
+      && !pendingDeleteManagedFiles.includes(source.filePath)
+      && pendingDeleteGroupPaths.some(
+        (path) =>
+          source.groupName === path || source.groupName.startsWith(path + "/"),
+      )
+    ) {
+      pendingDeleteManagedFiles.push(source.filePath);
+    }
+  }
   const handleNotesOpenHost = useCallback((host: any, source?: { noteId?: string }) => {
     if (source?.noteId && onOpenHostFromNote) {
       onOpenHostFromNote(host, source);
@@ -458,9 +622,161 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     persistWidthStorageKey: STORAGE_KEY_VAULT_HOST_PANEL_WIDTH,
     resizeAriaLabel: t("vault.panel.resizeWidth"),
   };
+  const [isMoveHostsOpen, setIsMoveHostsOpen] = React.useState(false);
+  const [moveTargetGroup, setMoveTargetGroup] = React.useState("");
   const [isSidebarResizing, setIsSidebarResizing] = React.useState(false);
+  const [isNavCustomizeOpen, setIsNavCustomizeOpen] = React.useState(false);
+  const pluginViewBadges = usePluginViewBadges((pluginVault?.pages?.length ?? 0) > 0);
+  const navDescriptorById = React.useMemo(() => {
+    const map = new Map<VaultNavItemId, VaultNavItemDescriptor>([
+      [
+        "hosts",
+        {
+          id: "hosts",
+          label: t("vault.nav.hosts"),
+          icon: <LayoutGrid size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("hosts"),
+          isPluginFallback: true,
+        },
+      ],
+      [
+        "keys",
+        {
+          id: "keys",
+          label: t("vault.nav.keychain"),
+          icon: <Key size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("keys"),
+        },
+      ],
+      [
+        "proxies",
+        {
+          id: "proxies",
+          label: t("vault.nav.proxies"),
+          icon: <Globe size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("proxies"),
+        },
+      ],
+      [
+        "port",
+        {
+          id: "port",
+          label: t("vault.nav.portForwarding"),
+          icon: <Plug size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("port"),
+        },
+      ],
+      [
+        "snippets",
+        {
+          id: "snippets",
+          label: t("vault.nav.scripts"),
+          icon: <FileCode size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("snippets"),
+        },
+      ],
+      [
+        "notes",
+        {
+          id: "notes",
+          label: t("vault.nav.notes"),
+          icon: <NotebookText size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("notes"),
+        },
+      ],
+      [
+        "knownhosts",
+        {
+          id: "knownhosts",
+          label: t("vault.nav.knownHosts"),
+          icon: <BookMarked size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("knownhosts"),
+        },
+      ],
+      [
+        "logs",
+        {
+          id: "logs",
+          label: t("vault.nav.logs"),
+          icon: <Activity size={16} className="flex-shrink-0" />,
+          locked: isLockedVaultNavId("logs"),
+        },
+      ],
+    ]);
+    for (const page of pluginVault?.pages ?? []) {
+      const fullLabel = `${page.title} — ${page.pluginName}`;
+      map.set(page.key, {
+        id: page.key,
+        label: page.title,
+        ariaLabel: fullLabel,
+        tooltip: fullLabel,
+        icon: (
+          <PluginContributionIcon
+            pluginId={page.pluginId}
+            icon={page.icon}
+            size={16}
+            className="shrink-0"
+          />
+        ),
+        locked: false,
+        pluginViewId: page.viewId,
+        pluginName: page.pluginName,
+        badge: pluginViewBadges.get(page.viewId) ?? null,
+      });
+    }
+    return map;
+  }, [
+    Activity,
+    BookMarked,
+    FileCode,
+    Globe,
+    Key,
+    LayoutGrid,
+    NotebookText,
+    Plug,
+    pluginVault?.pages,
+    pluginViewBadges,
+    t,
+  ]);
+  const visibleNavItems = React.useMemo<VaultNavItemDescriptor[]>(
+    () =>
+      (vaultNavConfig?.visibleIds ?? [])
+        .map((id: VaultNavItemId) => navDescriptorById.get(id))
+        .filter((item: VaultNavItemDescriptor | undefined): item is VaultNavItemDescriptor =>
+          item !== undefined,
+        ),
+    [navDescriptorById, vaultNavConfig?.visibleIds],
+  );
+  const customizeNavItems = React.useMemo<VaultNavCustomizeItem[]>(
+    () =>
+      (vaultNavConfig?.manageableIds ?? [])
+        .map((id: VaultNavItemId): VaultNavCustomizeItem | null => {
+          const item = navDescriptorById.get(id);
+          if (!item) return null;
+          return {
+            id: item.id,
+            label: item.label,
+            icon: item.icon,
+            pluginName: item.pluginName,
+            visible: !vaultNavConfig.isHidden(id),
+            locked: item.locked,
+            canHide: vaultNavConfig.canHide(id),
+          };
+        })
+        .filter((item: VaultNavCustomizeItem | null): item is VaultNavCustomizeItem =>
+          item !== null,
+        ),
+    [navDescriptorById, vaultNavConfig],
+  );
+  const [hasMountedKnownHosts, setHasMountedKnownHosts] = React.useState(
+    currentSection === "knownhosts",
+  );
+  if (currentSection === "knownhosts" && !hasMountedKnownHosts) {
+    setHasMountedKnownHosts(true);
+  }
   const keyListRef = React.useRef(keys);
   keyListRef.current = keys;
+  const hostSearchInputRef = React.useRef<HTMLInputElement>(null);
   const newHostActionsRef = React.useRef<HTMLDivElement>(null);
   const sessionActionsRef = React.useRef<HTMLDivElement>(null);
   const { handlePluginPreviewCommit, getPluginPreviewAnalysis } =
@@ -503,47 +819,17 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     },
     [onUpdateKeys],
   );
-  const handleSidebarResizeStart = React.useCallback(
-    (event: React.PointerEvent<HTMLDivElement>) => {
-      event.preventDefault();
-      event.stopPropagation();
-
-      const startX = event.clientX;
-      const startWidth = effectiveSidebarWidth;
-      const previousCursor = document.body.style.cursor;
-      const previousUserSelect = document.body.style.userSelect;
-
-      setIsSidebarResizing(true);
-      document.body.style.cursor = "col-resize";
-      document.body.style.userSelect = "none";
-
-      const clampWidth = (value: number) =>
-        Math.max(sidebarMinWidth, Math.min(sidebarMaxWidth, value));
-
-      const handlePointerMove = (moveEvent: PointerEvent) => {
-        setSidebarWidth(clampWidth(startWidth + moveEvent.clientX - startX));
-      };
-      const handlePointerUp = (upEvent: PointerEvent) => {
-        const nextWidth = clampWidth(startWidth + upEvent.clientX - startX);
-        setSidebarWidth(nextWidth);
-        handleSidebarWidthCommit(nextWidth);
-        setIsSidebarResizing(false);
-        document.body.style.cursor = previousCursor;
-        document.body.style.userSelect = previousUserSelect;
-        window.removeEventListener("pointermove", handlePointerMove);
-        window.removeEventListener("pointerup", handlePointerUp);
-        window.removeEventListener("pointercancel", handlePointerUp);
-      };
-
-      window.addEventListener("pointermove", handlePointerMove);
-      window.addEventListener("pointerup", handlePointerUp);
-      window.addEventListener("pointercancel", handlePointerUp);
-    },
-    [effectiveSidebarWidth, handleSidebarWidthCommit, setSidebarWidth],
-  );
+  const handleSidebarResizeStart = useVaultSidebarResize({
+    effectiveSidebarWidth,
+    minWidth: sidebarMinWidth,
+    maxWidth: sidebarMaxWidth,
+    setSidebarWidth,
+    handleSidebarWidthCommit,
+    setIsSidebarResizing,
+  });
 
   React.useEffect(() => {
-    if (!isHostPanelOpen) return;
+    if (!isHostAsideOpen) return;
     const activeElement = document.activeElement;
     if (!(activeElement instanceof HTMLElement)) return;
     if (
@@ -552,7 +838,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
     ) {
       activeElement.blur();
     }
-  }, [isHostPanelOpen]);
+  }, [isHostAsideOpen]);
 
   return (
     <div
@@ -599,224 +885,46 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             </Tooltip>
           </div>
 
-          <div
-            className={cn("space-y-1", sidebarCollapsed ? "px-1.5" : "px-2.5")}
-          >
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={currentSection === "hosts" ? "secondary" : "ghost"}
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "hosts" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => {
-                    setCurrentSection("hosts");
-                    setSelectedGroupPath(null);
-                  }}
-                >
-                  <LayoutGrid size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.hosts")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.hosts")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={currentSection === "keys" ? "secondary" : "ghost"}
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "keys" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => {
-                    setCurrentSection("keys");
-                  }}
-                >
-                  <Key size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.keychain")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.keychain")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={currentSection === "proxies" ? "secondary" : "ghost"}
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "proxies" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => {
-                    setCurrentSection("proxies");
-                  }}
-                >
-                  <Globe size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.proxies")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.proxies")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={currentSection === "port" ? "secondary" : "ghost"}
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "port" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => setCurrentSection("port")}
-                >
-                  <Plug size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.portForwarding")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.portForwarding")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={
-                    currentSection === "snippets" ? "secondary" : "ghost"
-                  }
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "snippets" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => {
-                    setCurrentSection("snippets");
-                  }}
-                >
-                  <FileCode size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.scripts")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.scripts")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={currentSection === "notes" ? "secondary" : "ghost"}
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "notes" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => {
-                    setCurrentSection("notes");
-                  }}
-                >
-                  <NotebookText size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.notes")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.notes")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={
-                    currentSection === "knownhosts" ? "secondary" : "ghost"
-                  }
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "knownhosts" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => setCurrentSection("knownhosts")}
-                >
-                  <BookMarked size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.knownHosts")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.knownHosts")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-            <Tooltip>
-              <TooltipTrigger asChild>
-                <RippleButton
-                  variant={currentSection === "logs" ? "secondary" : "ghost"}
-                  className={cn(
-                    "w-full h-10",
-                    sidebarCollapsed
-                      ? "justify-center p-0"
-                      : "justify-start gap-3",
-                    currentSection === "logs" &&
-                      "bg-foreground/10 text-foreground hover:bg-foreground/15 border-border/40",
-                  )}
-                  onClick={() => setCurrentSection("logs")}
-                >
-                  <Activity size={16} className="flex-shrink-0" />
-                  {!sidebarCollapsed && t("vault.nav.logs")}
-                </RippleButton>
-              </TooltipTrigger>
-              {sidebarCollapsed && (
-                <TooltipContent side="right">
-                  {t("vault.nav.logs")}
-                </TooltipContent>
-              )}
-            </Tooltip>
-          </div>
+          <VaultNavSidebarList
+            items={visibleNavItems}
+            activeSection={currentSection}
+            collapsed={sidebarCollapsed}
+            isCustomized={Boolean(vaultNavConfig?.isCustomized)}
+            canHide={(id) => Boolean(vaultNavConfig?.canHide(id))}
+            onSelect={handleSelectVaultNavItem}
+            onHide={handleHideVaultNavItem}
+            onReorder={(draggedId, targetId, position) =>
+              vaultNavConfig?.reorder(draggedId, targetId, position)
+            }
+            onMove={(id, direction) =>
+              vaultNavConfig?.move(id, direction, vaultNavConfig.visibleIds)
+            }
+            onOpenCustomize={() => setIsNavCustomizeOpen(true)}
+            onReset={() => vaultNavConfig?.reset()}
+            t={t}
+          />
 
           <div
             className={cn(
-              "mt-auto pb-4 space-y-2",
+              "mt-auto shrink-0 pb-4",
               sidebarCollapsed ? "px-1.5" : "px-2.5",
             )}
           >
+            <VaultNavCustomizePopover
+              open={isNavCustomizeOpen}
+              onOpenChange={setIsNavCustomizeOpen}
+              items={customizeNavItems}
+              isCustomized={Boolean(vaultNavConfig?.isCustomized)}
+              onToggleVisible={handleToggleVaultNavItemVisible}
+              onReorder={(draggedId, targetId, position) =>
+                vaultNavConfig?.reorder(draggedId, targetId, position)
+              }
+              onMove={(id, direction) =>
+                vaultNavConfig?.move(id, direction, vaultNavConfig.manageableIds)
+              }
+              onReset={() => vaultNavConfig?.reset()}
+              t={t}
+            />
             <Tooltip>
               <TooltipTrigger asChild>
                 <Button
@@ -860,7 +968,13 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
         data-section="vault-stage"
       >
         <div
-          className="relative flex min-h-0 flex-1 overflow-hidden rounded-xl border border-border/60 bg-background shadow-sm"
+          className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-xl border border-border/60 bg-background shadow-sm"
+          // Keep one host card and its existing px-4 padding beside an editor.
+          // CSS resolves this against the current surface, including when the
+          // retained vault is shown again; remembered widths remain untouched.
+          style={{
+            ["--aside-inline-max-width" as string]: `max(0px, calc(100% - ${VAULT_HOST_GRID_MIN_CARD_WIDTH + 32}px))`,
+          }}
           data-section="vault-surface"
         >
           {/* Main Area */}
@@ -868,24 +982,40 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
             className="flex-1 min-w-0 flex flex-col min-h-0 relative"
             data-section="vault-main"
           >
+            {pluginVault?.selected && <PluginVaultPage key={pluginVault.selected.key} model={pluginVault} />}
             <VaultPageHeader
               className={cn(!isHostsSectionActive && "hidden")}
               dataSection="vault-hosts-header"
             >
               <VaultHeaderSearch
+                ref={hostSearchInputRef}
                 placeholder={t("vault.hosts.search.placeholder")}
                 className="flex-1"
                 inputClassName={cn(
+                  search && "pr-12",
                   isSearchQuickConnect &&
-                    "border-primary/50 ring-1 ring-primary/20",
+                    "pr-16 border-primary/50 ring-1 ring-primary/20",
                 )}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 onKeyDown={handleSearchKeyDown}
                 rightAdornment={
-                  isSearchQuickConnect ? (
-                    <Zap size={14} className="text-primary" />
-                  ) : null
+                  search && (
+                    <div className="flex items-center gap-1">
+                      {isSearchQuickConnect && <Zap size={14} className="text-primary" />}
+                      <button
+                        type="button"
+                        aria-label={t("common.clear")}
+                        className="grid size-6 cursor-pointer place-items-center rounded text-muted-foreground hover:bg-foreground/10 hover:text-foreground"
+                        onClick={() => {
+                          setSearch("");
+                          hostSearchInputRef.current?.focus();
+                        }}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                  )
                 }
               />
               <Button
@@ -983,12 +1113,12 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 ref={newHostActionsRef}
                 className={cn(
                   "flex items-center gap-2 app-no-drag overflow-hidden transition-[max-width,opacity,margin] duration-200 ease-in-out",
-                  isHostPanelOpen
+                  isHostAsideOpen
                     ? "max-w-0 opacity-0 -ml-2 pointer-events-none"
                     : "max-w-[420px] opacity-100",
                 )}
-                aria-hidden={isHostPanelOpen ? true : undefined}
-                inert={isHostPanelOpen ? true : undefined}
+                aria-hidden={isHostAsideOpen ? true : undefined}
+                inert={isHostAsideOpen ? true : undefined}
               >
                 <Dropdown>
                   <div className="flex items-center rounded-md bg-primary text-primary-foreground">
@@ -996,7 +1126,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                       size="sm"
                       className="h-10 px-3 rounded-r-none bg-transparent hover:bg-white/10 shadow-none"
                       onClick={handleNewHost}
-                      tabIndex={isHostPanelOpen ? -1 : 0}
+                      tabIndex={isHostAsideOpen ? -1 : 0}
                     >
                       <Plus size={14} className="mr-2" />{" "}
                       {t("vault.hosts.newHost")}
@@ -1005,41 +1135,91 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                       <Button
                         size="sm"
                         className="h-10 px-2 rounded-l-none bg-transparent hover:bg-white/10 border-l border-primary-foreground/20 shadow-none"
-                        tabIndex={isHostPanelOpen ? -1 : 0}
+                        tabIndex={isHostAsideOpen ? -1 : 0}
                       >
                         <ChevronDown size={14} />
                       </Button>
                     </DropdownTrigger>
                   </div>
-                  <DropdownContent className="w-52" align="end" alignToParent>
+                  {/* Fixed w-44 flex-shrinks the shell icon when the label is longer than the siblings. */}
+                  <DropdownContent className="flex w-max min-w-52 flex-col" align="end" alignToParent>
                     <Button
                       variant="ghost"
-                      className="w-full justify-start gap-2"
+                      className="group justify-start gap-2.5"
+                      onClick={handleNewRdpHost}
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-blue-500/12 text-blue-500 group-hover:bg-current/15 group-hover:text-current">
+                        <RdpProtocolIcon size={13} />
+                      </span>
+                      {t("vault.hosts.newRdpHost")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className="group justify-start gap-2.5"
+                      onClick={handleNewVncHost}
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-teal-500/12 text-teal-500 group-hover:bg-current/15 group-hover:text-current">
+                        <VncProtocolIcon size={13} />
+                      </span>
+                      {t("vault.hosts.newVncHost")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className="group justify-start gap-2.5"
+                      onClick={handleNewLocalShellHost}
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-emerald-500/12 text-emerald-500 group-hover:bg-current/15 group-hover:text-current">
+                        <TerminalSquare size={13} />
+                      </span>
+                      {t("vault.hosts.newLocalShell")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className="group justify-start gap-2.5"
                       onClick={() => {
                         setTargetParentPath(selectedGroupPath);
                         setNewFolderName("");
                         setIsNewFolderOpen(true);
                       }}
                     >
-                      <FolderTree size={14} /> {t("vault.hosts.newGroup")}
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-amber-500/12 text-amber-500 group-hover:bg-current/15 group-hover:text-current">
+                        <FolderTree size={13} />
+                      </span>
+                      {t("vault.hosts.newGroup")}
                     </Button>
                     <Button
                       variant="ghost"
-                      className="w-full justify-start gap-2"
+                      className="group justify-start gap-2.5"
                       disabled={importProgress?.status === "running"}
                       onClick={() => {
                         if (importProgress?.status === "running") return;
                         setIsImportOpen(true);
                       }}
                     >
-                      <Upload size={14} /> {t("vault.hosts.import")}
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-violet-500/12 text-violet-500 group-hover:bg-current/15 group-hover:text-current">
+                        <Upload size={13} />
+                      </span>
+                      {t("vault.hosts.import")}
                     </Button>
                     <Button
                       variant="ghost"
-                      className="w-full justify-start gap-2"
+                      className="group justify-start gap-2.5"
                       onClick={handleExportHosts}
                     >
-                      <Download size={14} /> {t("vault.hosts.export")}
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-500 group-hover:bg-current/15 group-hover:text-current">
+                        <Download size={13} />
+                      </span>
+                      {t("vault.hosts.export")}
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      className="group justify-start gap-2.5"
+                      onClick={handleExportSshConfig}
+                    >
+                      <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-sky-500/12 text-sky-500 group-hover:bg-current/15 group-hover:text-current">
+                        <Download size={13} />
+                      </span>
+                      {t("vault.hosts.export.sshConfig")}
                     </Button>
                     <Button
                       variant="ghost"
@@ -1071,19 +1251,19 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 ref={sessionActionsRef}
                 className={cn(
                   "flex items-center gap-3 overflow-hidden transition-[max-width,opacity,margin] duration-200 ease-in-out",
-                  isHostPanelOpen
+                  isHostAsideOpen
                     ? "max-w-0 opacity-0 -ml-3 pointer-events-none"
                     : "max-w-[320px] opacity-100",
                 )}
-                aria-hidden={isHostPanelOpen ? true : undefined}
-                inert={isHostPanelOpen ? true : undefined}
+                aria-hidden={isHostAsideOpen ? true : undefined}
+                inert={isHostAsideOpen ? true : undefined}
               >
                 <Button
                   size="sm"
                   variant="secondary"
                   className={vaultHeaderSecondaryButtonClass}
-                  onClick={onCreateLocalTerminal}
-                  tabIndex={isHostPanelOpen ? -1 : 0}
+                  onClick={() => onCreateLocalTerminal()}
+                  tabIndex={isHostAsideOpen ? -1 : 0}
                 >
                   <TerminalSquare size={14} className="mr-2" />{" "}
                   {t("common.terminal")}
@@ -1093,7 +1273,7 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                   variant="secondary"
                   className={vaultHeaderSecondaryButtonClass}
                   onClick={() => setIsSerialModalOpen(true)}
-                  tabIndex={isHostPanelOpen ? -1 : 0}
+                  tabIndex={isHostAsideOpen ? -1 : 0}
                 >
                   <Usb size={14} className="mr-2" /> {t("serial.button")}
                 </Button>
@@ -1155,6 +1335,19 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                   {t("vault.hosts.connectSelected", {
                     count: selectedHostIds.size,
                   })}
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  className="h-7 px-2 text-xs"
+                  disabled={selectedHostIds.size === 0}
+                  onClick={() => {
+                    setMoveTargetGroup("");
+                    setIsMoveHostsOpen(true);
+                  }}
+                >
+                  <FolderTree size={12} className="mr-1" />
+                  {t("vault.hosts.moveSelected", { count: selectedHostIds.size })}
                 </Button>
                 <Button
                   variant="destructive"
@@ -1224,6 +1417,11 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 handleEditGroupConfig,
                 handleEditHost,
                 handleHostConnect,
+                handleOpenHostBrowser: (host: any) => {
+                  if (host.protocol && !['ssh', 'mosh', 'local'].includes(host.protocol)) return;
+                  void openHostBrowser({ host, hosts, keys, identities, knownHosts, terminalSettings })
+                    .catch((error) => toast.error(error instanceof Error ? error.message : 'Could not open the host browser'));
+                },
                 handleUnmanageGroup,
                 hasHostsSidePanel,
                 hostListScrollRef,
@@ -1235,8 +1433,11 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 managedGroupPaths,
                 moveGroup,
                 moveHostToGroup,
+                moveHostsToGroup,
+                onConnectRemoteDesktop,
                 onDeleteHost,
                 onNewHost: handleNewHostInOrgCenterGroup,
+                onOpenSystemRemoteDesktop,
                 Pin,
                 pinnedHosts,
                 pinnedRecentIds,
@@ -1255,10 +1456,12 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 setDragOverDropTarget,
                 setGroupDragOverDropTarget,
                 setIsDeleteGroupOpen,
+                setIsMultiSelectMode,
                 setIsNewFolderOpen,
                 setLastPinnedId,
                 setNewFolderName,
                 setSelectedGroupPath,
+                setSelectedHostIds,
                 setTargetParentPath,
                 shouldHideEmptyRootHostsSection,
                 showRecentHosts,
@@ -1437,14 +1640,14 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                 </Suspense>
               </LazyLoadBoundary>
             )}
-            {/* Always render KnownHostsManager but hide with CSS to prevent unmounting */}
-            <div
-              style={{
-                display: currentSection === "knownhosts" ? "contents" : "none",
-              }}
-            >
-              {knownHostsManagerElement}
-            </div>
+            {/* Mount KnownHostsManager lazily on first visit, then keep hidden with CSS */}
+            {hasMountedKnownHosts ? (
+              <div style={{ display: currentSection === "knownhosts" ? "contents" : "none" }}>
+                <Suspense fallback={<VaultSectionLoading />}>
+                  {knownHostsManagerElement}
+                </Suspense>
+              </div>
+            ) : null}
             {/* Connection Logs */}
             {currentSection === "logs" && (
               <LazyLoadBoundary
@@ -1466,113 +1669,148 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
           {currentSection === "hosts" &&
             isGroupPanelOpen &&
             editingGroupPath && (
-              <GroupDetailsPanel
-                key={editingGroupPath}
-                groupPath={editingGroupPath}
-                config={groupConfigs.find((c) => c.path === editingGroupPath)}
-                availableKeys={keys}
-                identities={identities}
-                proxyProfiles={proxyProfiles}
-                allHosts={hosts}
-                groups={allGroupPaths}
-                terminalThemeId={terminalThemeId}
-                groupConfigs={groupConfigs}
-                terminalFontSize={terminalFontSize}
-                onSave={handleSaveGroupConfig}
-                onCancel={() => {
-                  setIsGroupPanelOpen(false);
-                  setEditingGroupPath(null);
-                }}
-                layout="inline"
-                {...vaultHostPanelResizeProps}
-              />
+              <Suspense fallback={null}>
+                <GroupDetailsPanel
+                  key={editingGroupPath}
+                  groupPath={editingGroupPath}
+                  config={groupConfigs.find((c) => c.path === editingGroupPath)}
+                  availableKeys={keys}
+                  identities={identities}
+                  onCreateIdentity={handleCreateIdentity}
+                  proxyProfiles={proxyProfiles}
+                  allHosts={hosts}
+                  groups={allGroupPaths}
+                  terminalThemeId={terminalThemeId}
+                  groupConfigs={groupConfigs}
+                  terminalFontSize={terminalFontSize}
+                  onSave={handleSaveGroupConfig}
+                  onCancel={() => {
+                    setIsGroupPanelOpen(false);
+                    setEditingGroupPath(null);
+                  }}
+                  layout="inline"
+                  {...vaultHostPanelResizeProps}
+                />
+              </Suspense>
             )}
 
           {/* Host Details Panel */}
           {currentSection === "hosts" &&
             isHostPanelOpen &&
             editingHost?.protocol !== "serial" && (
-              <HostDetailsPanel
-                initialData={editingHost}
-                availableKeys={keys}
-                identities={identities}
-                proxyProfiles={proxyProfiles}
-                groups={allGroupPaths}
-                managedSources={managedSources}
-                allTags={allTags}
-                allHosts={hosts}
-                defaultGroup={
-                  editingHost
-                    ? undefined
-                    : (() => {
-                        const candidate = newHostGroupPath || selectedGroupPath;
-                        if (!candidate) return undefined;
-                        return canCreateHostInGroup(candidate, orgCenterConnections)
-                          ? candidate
-                          : undefined;
-                      })()
-                }
-                terminalThemeId={terminalThemeId}
-                terminalFontSize={terminalFontSize}
-                groupDefaults={editingHostGroupDefaults}
-                groupConfigs={groupConfigs}
-                snippets={snippets}
-                onSnippetsChange={onUpdateSnippets}
-                onHostsChange={onUpdateHosts}
-                onImportKey={onImportOrReuseKey}
-                onSave={(host) => {
-                  const latestHost = hosts.find(
-                    (entry: { id: string }) => entry.id === host.id,
-                  );
-                  const nextHost = preserveConcurrentHostLineTimestampUpdate({
-                    draft: host,
-                    openedHost: editingHost,
-                    latestHost,
-                  });
-                  onUpdateHosts((prevHosts) => upsertHostById(prevHosts, nextHost));
-                  setIsHostPanelOpen(false);
-                  setEditingHost(null);
-                  setNewHostGroupPath(null);
-                }}
-                onPushToOrgCenter={handlePushHostToOrgCenter}
-                onCancel={() => {
-                  setIsHostPanelOpen(false);
-                  setEditingHost(null);
-                  setNewHostGroupPath(null);
-                }}
-                onCreateGroup={(groupPath) => {
-                  onUpdateCustomGroups(
-                    Array.from(new Set([...customGroups, groupPath])),
-                  );
-                }}
-                layout="inline"
-                {...vaultHostPanelResizeProps}
-              />
+              <Suspense fallback={null}>
+                <HostDetailsPanel
+                  key={editingHost?.id ?? `new-${newHostProtocol || "ssh"}`}
+                  initialData={editingHost}
+                  initialProtocol={editingHost ? undefined : newHostProtocol}
+                  availableKeys={keys}
+                  identities={identities}
+                  onCreateIdentity={handleCreateIdentity}
+                  proxyProfiles={proxyProfiles}
+                  groups={allGroupPaths}
+                  managedSources={managedSources}
+                  allTags={allTags}
+                  allHosts={hosts}
+                  defaultGroup={
+                    editingHost
+                      ? undefined
+                      : (() => {
+                          const candidate = newHostGroupPath || selectedGroupPath;
+                          if (!candidate) return undefined;
+                          return canCreateHostInGroup(candidate, orgCenterConnections)
+                            ? candidate
+                            : undefined;
+                        })()
+                  }
+                  terminalThemeId={terminalThemeId}
+                  terminalFontSize={terminalFontSize}
+                  groupDefaults={editingHostGroupDefaults}
+                  groupConfigs={groupConfigs}
+                  snippets={snippets}
+                  onSnippetsChange={onUpdateSnippets}
+                  onHostsChange={onUpdateHosts}
+                  onImportKey={onImportOrReuseKey}
+                  knownHosts={knownHosts}
+                  onAddKnownHost={onAddKnownHost}
+                  terminalSettings={terminalSettings}
+                  onSave={(host) => {
+                    const latestHost = hosts.find(
+                      (entry: { id: string }) => entry.id === host.id,
+                    );
+                    const nextHost = preserveConcurrentHostLineTimestampUpdate({
+                      draft: host,
+                      openedHost: editingHost,
+                      latestHost,
+                    });
+                    onUpdateHosts((prevHosts) => upsertHostById(prevHosts, nextHost));
+                    setIsHostPanelOpen(false);
+                    setEditingHost(null);
+                    setNewHostGroupPath(null);
+                  }}
+                  onPushToOrgCenter={handlePushHostToOrgCenter}
+                  onCancel={() => {
+                    setIsHostPanelOpen(false);
+                    setEditingHost(null);
+                    setNewHostGroupPath(null);
+                  }}
+                  onCreateGroup={(groupPath) => {
+                    onUpdateCustomGroups(
+                      Array.from(new Set([...customGroups, groupPath])),
+                    );
+                  }}
+                  layout="inline"
+                  {...vaultHostPanelResizeProps}
+                />
+              </Suspense>
             )}
 
           {/* Serial Host Details Panel - for editing serial port hosts */}
           {currentSection === "hosts" &&
             isHostPanelOpen &&
             editingHost?.protocol === "serial" && (
-              <SerialHostDetailsPanel
-                initialData={editingHost}
-                allTags={allTags}
-                groups={allGroupPaths}
-                groupDefaults={editingHostGroupDefaults}
-                onSave={(host) => {
-                  onUpdateHosts(upsertHostById(hosts, host));
-                  setIsHostPanelOpen(false);
-                  setEditingHost(null);
-                  setNewHostGroupPath(null);
-                }}
-                onCancel={() => {
-                  setIsHostPanelOpen(false);
-                  setEditingHost(null);
-                  setNewHostGroupPath(null);
-                }}
-                layout="inline"
-                {...vaultHostPanelResizeProps}
-              />
+              <Suspense fallback={null}>
+                <SerialHostDetailsPanel
+                  initialData={editingHost}
+                  allTags={allTags}
+                  groups={allGroupPaths}
+                  groupDefaults={editingHostGroupDefaults}
+                  onSave={(host) => {
+                    onUpdateHosts(upsertHostById(hosts, host));
+                    setIsHostPanelOpen(false);
+                    setEditingHost(null);
+                    setNewHostGroupPath(null);
+                  }}
+                  onCancel={() => {
+                    setIsHostPanelOpen(false);
+                    setEditingHost(null);
+                    setNewHostGroupPath(null);
+                  }}
+                  layout="inline"
+                  {...vaultHostPanelResizeProps}
+                />
+              </Suspense>
+            )}
+
+          {/* Local Shell Host Details Panel - for editing/saving local shell (CMD) hosts */}
+          {currentSection === "hosts" &&
+            isLocalShellHostPanelOpen && (
+              <Suspense fallback={null}>
+                <LocalShellHostDetailsPanel
+                  key={editingLocalShellHost?.id ?? "local-shell-new"}
+                  initialData={editingLocalShellHost}
+                  groups={allGroupPaths}
+                  defaultGroup={
+                    editingLocalShellHost
+                      ? undefined
+                      : newHostGroupPath || selectedGroupPath
+                  }
+                  onSave={(host) => handleSaveLocalShellHost(host)}
+                  onSaveAndConnect={(host) => handleSaveLocalShellHost(host, true)}
+                  onCancel={handleCancelLocalShellHost}
+                  layout="inline"
+                  {...vaultHostPanelResizeProps}
+                />
+              </Suspense>
             )}
         </div>
       </div>
@@ -1719,6 +1957,27 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                     })
                   )}
                 </p>
+                {pendingDeleteHasManagedGroups && (
+                  <div className="space-y-1 rounded-md border border-destructive/40 bg-destructive/10 p-3">
+                    <p className="text-sm text-destructive">
+                      {t("vault.groups.deleteDialog.managedWarning")}
+                    </p>
+                    {pendingDeleteManagedFiles.length > 0 && (
+                      <div className="max-h-40 space-y-1 overflow-y-auto">
+                        {pendingDeleteManagedFiles.map((filePath) => (
+                          <p
+                            key={filePath}
+                            className="break-all font-mono text-xs text-muted-foreground"
+                          >
+                            {t("vault.groups.deleteDialog.managedFile", {
+                              file: filePath,
+                            })}
+                          </p>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
                 {!pendingDeleteHasManagedGroups && (
                   <label className="flex items-center gap-2 text-sm cursor-pointer">
                     <input
@@ -1757,7 +2016,9 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
                       isBulkDelete ? selectedHostIds : new Set<string>(),
                     );
                   } catch (error) {
-                    toast.error(error instanceof Error ? error.message : t("common.error"));
+                    toast.error(error instanceof VaultGroupDeletionConfirmationChangedError
+                      ? t("vault.groups.deleteDialog.sourcesChanged")
+                      : error instanceof Error ? error.message : t("common.error"));
                     return;
                   }
                   if (isBulkDelete) {
@@ -1782,39 +2043,84 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
         </DialogContent>
       </Dialog>
 
-      <ImportVaultDialog
-        open={isImportOpen}
-        onOpenChange={setIsImportOpen}
-        onFileSelected={handleImportFileSelected}
-        onPluginPreviewCommit={handlePluginPreviewCommit}
-        getPluginPreviewAnalysis={getPluginPreviewAnalysis}
-        groups={allGroupPaths}
-      />
+      <Dialog open={isMoveHostsOpen} onOpenChange={setIsMoveHostsOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("vault.hosts.moveSelected", { count: selectedHostIds.size })}</DialogTitle>
+            <DialogDescription>{t("vault.hosts.moveSelected.description")}</DialogDescription>
+          </DialogHeader>
+          <Combobox
+            options={[
+              { value: "", label: t("vault.hosts.allHosts") },
+              ...allGroupPaths
+                .filter((path: string) => path !== "General"
+                  || customGroups.includes("General")
+                  || allGroupPaths.some((group: string) => group.startsWith("General/")))
+                .map((path: string) => ({ value: path, label: path })),
+            ]}
+            value={moveTargetGroup}
+            onValueChange={setMoveTargetGroup}
+            ariaLabel={t("hostDetails.group.placeholder")}
+            placeholder={t("vault.hosts.allHosts")}
+            clearable={false}
+          />
+          <DialogFooter>
+            <Button variant="ghost" onClick={() => setIsMoveHostsOpen(false)}>{t("common.cancel")}</Button>
+            <Button
+              disabled={selectedHostIds.size === 0}
+              onClick={() => {
+                moveHostsToGroup(selectedHostIds, moveTargetGroup || null);
+                setIsMoveHostsOpen(false);
+                clearHostSelection();
+              }}
+            >
+              {t("vault.hosts.moveSelected", { count: selectedHostIds.size })}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {isImportOpen && (
+        <Suspense fallback={null}>
+          <ImportVaultDialog
+            open={isImportOpen}
+            onOpenChange={setIsImportOpen}
+            onFileSelected={handleImportFileSelected}
+            onPluginPreviewCommit={handlePluginPreviewCommit}
+            getPluginPreviewAnalysis={getPluginPreviewAnalysis}
+            groups={allGroupPaths}
+          />
+        </Suspense>
+      )}
       {importProgress && (
-        <VaultImportProgressPanel
-          progress={importProgress}
-          onCancel={cancelImport}
-          onClose={resetImportProgress}
-          t={t}
-        />
+        <Suspense fallback={null}>
+          <VaultImportProgressPanel
+            progress={importProgress}
+            onCancel={cancelImport}
+            onClose={resetImportProgress}
+            t={t}
+          />
+        </Suspense>
       )}
 
       {/* Quick Connect Wizard */}
       {isQuickConnectOpen && quickConnectTarget && (
-        <QuickConnectWizard
-          open={isQuickConnectOpen}
-          target={quickConnectTarget}
-          keys={keys}
-          identities={identities}
-          onConnect={handleQuickConnect}
-          onSaveHost={handleQuickConnectSaveHost}
-          onClose={() => {
-            setIsQuickConnectOpen(false);
-            setQuickConnectTarget(null);
-            setQuickConnectWarnings([]);
-          }}
-          warnings={quickConnectWarnings}
-        />
+        <Suspense fallback={null}>
+          <QuickConnectWizard
+            open={isQuickConnectOpen}
+            target={quickConnectTarget}
+            keys={keys}
+            identities={identities}
+            onConnect={handleQuickConnect}
+            onSaveHost={handleQuickConnectSaveHost}
+            onClose={() => {
+              setIsQuickConnectOpen(false);
+              setQuickConnectTarget(null);
+              setQuickConnectWarnings([]);
+            }}
+            warnings={quickConnectWarnings}
+          />
+        </Suspense>
       )}
 
       {/* Protocol Select Dialog */}
@@ -1834,18 +2140,22 @@ export function VaultViewLayout({ ctx }: { ctx: VaultViewLayoutContext }) {
       )}
 
       {/* Serial Connect Modal */}
-      <SerialConnectModal
-        open={isSerialModalOpen}
-        onClose={() => setIsSerialModalOpen(false)}
-        onConnect={(config, options) => {
-          if (onConnectSerial) {
-            onConnectSerial(config, options);
-          }
-        }}
-        onSaveHost={(host) => {
-          onUpdateHosts([...hosts, host]);
-        }}
-      />
+      {isSerialModalOpen && (
+        <Suspense fallback={null}>
+          <SerialConnectModal
+            open={isSerialModalOpen}
+            onClose={() => setIsSerialModalOpen(false)}
+            onConnect={(config, options) => {
+              if (onConnectSerial) {
+                onConnectSerial(config, options);
+              }
+            }}
+            onSaveHost={(host) => {
+              onUpdateHosts([...hosts, host]);
+            }}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

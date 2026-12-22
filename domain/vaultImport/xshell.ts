@@ -1,4 +1,3 @@
-import type { HostProtocol } from "../models";
 import { usableStartupCommandRules } from "../startupCommandRules";
 
 type XshellImportIssue = {
@@ -6,7 +5,7 @@ type XshellImportIssue = {
   message: string;
 };
 
-type XshellProtocol = Exclude<HostProtocol, "mosh" | "et">;
+type XshellProtocol = "ssh" | "telnet";
 
 export interface ParsedXshellSession {
   label: string;

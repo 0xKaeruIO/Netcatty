@@ -1,6 +1,6 @@
 const crypto = require("node:crypto");
 const { randomUUID } = require("node:crypto");
-const { utils: sshUtils } = require("ssh2");
+const { extractCertificatePublicKey } = require("../../domain/sshPublicKey.shared.cjs");
 
 const REQUEST_TTL_MS = 2 * 60 * 1000;
 const hostKeyRequests = new Map();
@@ -65,8 +65,9 @@ const fingerprintFromPublicKey = (publicKey) => {
   const parts = trimmed.split(/\s+/);
   if (parts.length >= 2 && /^ssh-|^ecdsa-|^sk-/.test(parts[0])) {
     try {
+      const blob = Buffer.from(parts[1], "base64");
       return crypto.createHash("sha256")
-        .update(Buffer.from(parts[1], "base64"))
+        .update(extractCertificatePublicKey(blob) || blob)
         .digest("base64")
         .replace(/=+$/g, "");
     } catch {
@@ -77,7 +78,16 @@ const fingerprintFromPublicKey = (publicKey) => {
 };
 
 const getKnownHostFingerprint = (knownHost) => {
-  return normalizeFingerprint(knownHost?.fingerprint)
+  const stored = normalizeFingerprint(knownHost?.fingerprint);
+  const parts = knownHost?.publicKey?.trim().split(/\s+/) || [];
+  if (parts.length >= 2 && /-cert-v0[01]@openssh\.com$/.test(parts[0])) {
+    const blob = Buffer.from(parts[1], "base64");
+    // Only replace an explicit fingerprint if it is the legacy full-cert hash.
+    // Fingerprint-only records cannot be migrated without the certificate body.
+    const legacy = crypto.createHash("sha256").update(blob).digest("base64").replace(/=+$/g, "");
+    if (!stored || stored === legacy) return fingerprintFromPublicKey(knownHost.publicKey);
+  }
+  return stored
     || fingerprintFromPublicKey(knownHost?.publicKey);
 };
 
@@ -134,7 +144,7 @@ const classifyHostKey = ({ knownHosts = [], hostname, port = 22, keyType, finger
 const describeHostKey = (rawKey) => {
   const key = Buffer.isBuffer(rawKey) ? rawKey : Buffer.from(rawKey || "");
   const fingerprint = crypto.createHash("sha256")
-    .update(key)
+    .update(extractCertificatePublicKey(key) || key)
     .digest("base64")
     .replace(/=+$/g, "");
   let keyType = "unknown";
@@ -147,9 +157,12 @@ const describeHostKey = (rawKey) => {
   }
 
   try {
+    const { utils: sshUtils } = require("ssh2");
     const parsed = sshUtils.parseKey(key);
     const parsedKey = Array.isArray(parsed) ? parsed[0] : parsed;
-    if (parsedKey && !(parsedKey instanceof Error)) {
+    // Keep the presented certificate identity, even if a parser returns its
+    // base algorithm or underlying public key as metadata.
+    if (parsedKey && !(parsedKey instanceof Error) && !/-cert-v0[01]@openssh\.com$/.test(keyType)) {
       keyType = parsedKey.type || keyType;
       const publicSsh = parsedKey.getPublicSSH?.();
       if (publicSsh) publicKey = publicSsh.toString("utf8");
@@ -201,6 +214,8 @@ const requestHostKeyVerification = (sender, info) => new Promise((resolve) => {
   }
 });
 
+const toKeyBuffer = (rawKey) => (Buffer.isBuffer(rawKey) ? rawKey : Buffer.from(rawKey || ""));
+
 const createHostVerifier = ({
   sender,
   sessionId,
@@ -209,42 +224,83 @@ const createHostVerifier = ({
   knownHosts = [],
   verifyHostKeys = true,
   bootEpoch,
-}) => (rawKey, callback) => {
-  if (verifyHostKeys === false) {
-    callback(true);
-    return;
-  }
+  // Transfer dials have no SFTP-page prompt owner. Waiting out the request
+  // TTL leaves the upload on "Waiting..." with no dialog and no error.
+  unattended = false,
+  onAccepted,
+}) => {
+  // ssh2 calls the verifier again on every rekey. A prompt there is async,
+  // and while it waits ssh2 keeps sending channel data ahead of its NEWKEYS,
+  // so the server drops the connection mid-transfer ("Bad packet length").
+  // Like OpenSSH, a rekey only has to present the key already accepted for
+  // this connection: answer it synchronously and never prompt again.
+  let acceptedKey = null;
 
-  const keyInfo = describeHostKey(rawKey);
-  const decision = classifyHostKey({
-    knownHosts,
-    hostname,
-    port,
-    keyType: keyInfo.keyType,
-    fingerprint: keyInfo.fingerprint,
-  });
+  return (rawKey, callback) => {
+    if (verifyHostKeys !== false && acceptedKey) {
+      callback(acceptedKey.equals(toKeyBuffer(rawKey)));
+      return;
+    }
 
-  if (decision.status === "trusted") {
-    callback(true);
-    return;
-  }
+    const keyInfo = describeHostKey(rawKey);
+    const noteAccepted = () => {
+      acceptedKey = Buffer.from(toKeyBuffer(rawKey));
+      try {
+        onAccepted?.({
+          hostname,
+          port,
+          keyType: keyInfo.keyType,
+          fingerprint: keyInfo.fingerprint,
+          publicKey: keyInfo.publicKey,
+        });
+      } catch {
+        // Recording the accepted key must not change the verifier result.
+      }
+    };
 
-  void requestHostKeyVerification(sender, {
-    sessionId,
-    hostname,
-    port,
-    status: decision.status,
-    keyType: keyInfo.keyType,
-    fingerprint: keyInfo.fingerprint,
-    publicKey: keyInfo.publicKey,
-    knownHostId: decision.knownHost?.id,
-    knownFingerprint: decision.expectedFingerprint,
-    ...(Number.isFinite(bootEpoch) ? { bootEpoch: Number(bootEpoch) } : {}),
-  }).then((response) => {
-    callback(Boolean(response?.accept));
-  }).catch(() => {
-    callback(false);
-  });
+    if (verifyHostKeys === false) {
+      noteAccepted();
+      callback(true);
+      return;
+    }
+
+    const decision = classifyHostKey({
+      knownHosts,
+      hostname,
+      port,
+      keyType: keyInfo.keyType,
+      fingerprint: keyInfo.fingerprint,
+    });
+
+    if (decision.status === "trusted") {
+      noteAccepted();
+      callback(true);
+      return;
+    }
+
+    if (unattended) {
+      callback(false);
+      return;
+    }
+
+    void requestHostKeyVerification(sender, {
+      sessionId,
+      hostname,
+      port,
+      status: decision.status,
+      keyType: keyInfo.keyType,
+      fingerprint: keyInfo.fingerprint,
+      publicKey: keyInfo.publicKey,
+      knownHostId: decision.knownHost?.id,
+      knownFingerprint: decision.expectedFingerprint,
+      ...(Number.isFinite(bootEpoch) ? { bootEpoch: Number(bootEpoch) } : {}),
+    }).then((response) => {
+      if (response?.accept) noteAccepted();
+      callback(Boolean(response?.accept));
+    }).catch(() => {
+      callback(false);
+    });
+  };
 };
 
 const handleResponse = (_event, payload) => {
@@ -265,6 +321,11 @@ const registerHandler = (ipcMain) => {
 };
 
 const getRequests = () => hostKeyRequests;
+const cancelRequestsForSession = (sessionId) => {
+  for (const [id, pending] of hostKeyRequests) {
+    if (pending.sessionId === sessionId) settleRequest(id, { accept: false, cancelled: true });
+  }
+};
 
 module.exports = {
   classifyHostKey,
@@ -276,4 +337,5 @@ module.exports = {
   registerHandler,
   requestHostKeyVerification,
   getRequests,
+  cancelRequestsForSession,
 };

@@ -15,6 +15,13 @@
 const { mcpEnvPairsToObject } = require("./injectMcp.cjs");
 const { isLikelyNetcattyCliShellCommand } = require("./copilotDriver.cjs");
 const { randomUUID } = require("node:crypto");
+const {
+  buildMultimodalUserPrompt,
+  createIdleAbortableInput,
+  forwardAnthropicStreamEvent,
+  forwardAnthropicToolResultBlocks,
+  querySupportedModelsWithIdleSession,
+} = require("./sdkDriverUtils.cjs");
 
 // Built-in tools that need interactive UI netcatty doesn't provide — they would
 // hang the turn waiting for a response, so they are blocked in BOTH modes.
@@ -23,16 +30,6 @@ const UI_DISALLOWED_TOOLS = ["AskUserQuestion"];
 // Whitelist CodeBuddy built-in tools per tool-integration mode.
 const MCP_MODE_TOOLS = [];
 const SKILLS_MODE_TOOLS = ["Bash"];
-
-const CODEBUDDY_IMAGE_MEDIA_TYPES = new Set(["image/jpeg", "image/png", "image/gif", "image/webp"]);
-
-function isCodebuddyImageAttachment(attachment) {
-  return Boolean(
-    attachment &&
-    CODEBUDDY_IMAGE_MEDIA_TYPES.has(String(attachment.mediaType || "").toLowerCase()) &&
-    attachment.base64Data,
-  );
-}
 
 // ---------------------------------------------------------------------------
 // Thinking config
@@ -76,7 +73,7 @@ function buildCodebuddyThinkingEnv(thinking) {
 // ---------------------------------------------------------------------------
 
 /** Convert neutral injectMcp configs into the SDK's keyed mcpServers map.
- *  Supports stdio (default), sse, http, and sdk (in-process) transport types (SDK 0.3.230). */
+ *  Supports stdio (default), sse, http, and sdk (in-process) transport types (SDK 0.3.258). */
 function toSdkMcpServers(injectedMcpServers) {
   const map = {};
   for (const cfg of injectedMcpServers || []) {
@@ -145,8 +142,25 @@ async function createCodebuddySdkMcpServer(toolDefs) {
  * @param {Function} [args.requestApproval]  (toolName, args, chatSessionId) => Promise<boolean>
  * @returns {Function} SDK CanUseTool handler: (toolName, input, options) => Promise<PermissionResult>
  */
-function buildCodebuddyCanUseTool({ permissionMode, chatSessionId, requestApproval }) {
-  return async (toolName, input, _options) => {
+function buildCodebuddyCanUseTool({ permissionMode, chatSessionId, requestApproval, requestUserForm, signal }) {
+  return async (toolName, input, options) => {
+    if (toolName === "AskUserQuestion") {
+      if (typeof requestUserForm === "function") {
+        try {
+          const toolSignal = options?.signal;
+          const answerSignal = signal && toolSignal ? AbortSignal.any([signal, toolSignal]) : signal || toolSignal;
+          const { requestStructuredQuestion } = require("./structuredQuestion.cjs");
+          const result = await requestStructuredQuestion(input?.questions,
+            (form, validateContent) => requestUserForm(form, answerSignal, validateContent), "codebuddy-native");
+          if (!answerSignal?.aborted && result.outcome === "accepted") {
+            const answers = Object.fromEntries(Object.entries(result.answers).map(([question, labels]) =>
+              [question, result.annotations?.[question]?.notes ?? labels.join(", ")]));
+            return { behavior: "allow", updatedInput: { ...input, answers } };
+          }
+        } catch { /* Missing or failed UI is not an answer. */ }
+      }
+      return { behavior: "deny", message: "No answer was provided to AskUserQuestion." };
+    }
     // Auto mode: confirm execution immediately without user interruption.
     if (permissionMode === "auto") {
       return { behavior: "allow" };
@@ -193,7 +207,7 @@ function codebuddyBuiltinTools(toolIntegrationMode) {
     : [...MCP_MODE_TOOLS];
 }
 
-const CODEBUDDY_REASONING_LEVELS = ["low", "medium", "high", "xhigh"];
+const CODEBUDDY_REASONING_LEVELS = ["minimal", "low", "medium", "high", "xhigh", "max"];
 const CODEBUDDY_REASONING_LEVEL_SET = new Set(CODEBUDDY_REASONING_LEVELS);
 
 function splitCodebuddyModelSelection(model) {
@@ -207,12 +221,39 @@ function splitCodebuddyModelSelection(model) {
   return { model: model.slice(0, slash), effort };
 }
 
-function attachCodebuddyThinkingLevels(preset) {
+/**
+ * Narrow a model-declared effort list to the SDK's canonical Effort union.
+ * Accepts whatever the CLI/runtime reports (SDK 0.3.258 `RawLanguageModel
+ * .reasoning.supportedEfforts`), keeps only known values, preserves canonical
+ * order, and returns null when nothing usable was declared so callers can fall
+ * back to the full union.
+ */
+function normalizeCodebuddyThinkingLevels(supported) {
+  if (!Array.isArray(supported) || supported.length === 0) return null;
+  const ordered = CODEBUDDY_REASONING_LEVELS.filter((level) => supported.includes(level));
+  return ordered.length > 0 ? ordered : null;
+}
+
+function attachCodebuddyThinkingLevels(preset, capability) {
   if (!preset) return preset;
+  // Prefer the levels the model actually declares (SDK 0.3.258). Without a
+  // usable declaration the full Effort union is offered, matching prior
+  // behaviour exactly.
+  const levels = normalizeCodebuddyThinkingLevels(capability?.supportedEfforts)
+    || [...CODEBUDDY_REASONING_LEVELS];
+  const declaredDefault = capability?.defaultEffort;
+  let defaultThinkingLevel;
+  if (declaredDefault && levels.includes(declaredDefault)) {
+    defaultThinkingLevel = declaredDefault;
+  } else if (levels.includes("medium")) {
+    defaultThinkingLevel = "medium";
+  } else {
+    defaultThinkingLevel = levels[0];
+  }
   return {
     ...preset,
-    thinkingLevels: [...CODEBUDDY_REASONING_LEVELS],
-    defaultThinkingLevel: "medium",
+    thinkingLevels: levels,
+    defaultThinkingLevel,
     encodeDefaultThinking: false,
   };
 }
@@ -220,27 +261,33 @@ function attachCodebuddyThinkingLevels(preset) {
 function buildCodebuddyQueryOptions({
   cwd, model, env, injectedMcpServers, abortController,
   resume, pathToCodebuddyCode, toolIntegrationMode, thinking,
-  // Phase 1: SDK 0.3.230 options
+  // Phase 1: SDK 0.3.258 options
   systemPrompt, effort, maxTurns, maxBudgetUsd, fallbackModel,
   sandbox, agents, outputFormat, enableFileCheckpointing,
   traceId, parentSpanId, persistSession, sessionId, hooks,
-  elicitation, canUseTool,
+  elicitation, canUseTool, allowNativeUserQuestions = false,
 }) {
   const builtinTools = codebuddyBuiltinTools(toolIntegrationMode);
+  const mcpMode = builtinTools.length === 0;
+  const mcpServers = toSdkMcpServers(injectedMcpServers);
+  if (mcpMode) {
+    // These are only the app-managed servers. Show their tools directly without
+    // enabling the CLI’s general-purpose discovery tools.
+    for (const server of Object.values(mcpServers)) {
+      if (server.type !== "sdk") server.defer_loading = false;
+    }
+  }
   const options = {
     cwd,
     includePartialMessages: true,
     permissionMode: "bypassPermissions",
     allowDangerouslySkipPermissions: true,
     extraArgs: { "dangerously-skip-permissions": null },
-    mcpServers: toSdkMcpServers(injectedMcpServers),
-    tools: builtinTools,
-    // `tools` is the built-in tool whitelist. In mcp mode it is [], so CodeBuddy
-    // built-ins stay disabled while injected Netcatty MCP tools remain visible.
-    // Do not mirror that empty list into allowedTools: the SDK treats
-    // allowedTools as an auto-approval list, and allowedTools: [] prevents MCP
-    // tool calls from running under bypassPermissions.
-    disallowedTools: [...UI_DISALLOWED_TOOLS],
+    mcpServers,
+    ...(mcpMode ? { strictMcpConfig: true } : {}),
+    // Keep unrelated CLI built-ins disabled by default, including future tools.
+    tools: allowNativeUserQuestions ? [...builtinTools, "AskUserQuestion"] : builtinTools,
+    disallowedTools: allowNativeUserQuestions ? [] : [...UI_DISALLOWED_TOOLS],
     // Keep the SDK isolated from user/project settings so local hooks, plugins,
     // or extra MCP servers cannot expand Netcatty's controlled tool boundary.
     settingSources: [],
@@ -258,7 +305,7 @@ function buildCodebuddyQueryOptions({
   if (thinkingConfig) {
     options.thinking = thinkingConfig;
   }
-  // --- SDK 0.3.230 options ---
+  // --- SDK 0.3.258 options ---
   // System prompt: string is treated as append to default.
   if (systemPrompt) {
     options.systemPrompt = typeof systemPrompt === "string"
@@ -304,7 +351,7 @@ function buildCodebuddyQueryOptions({
   if (sessionId) options.sessionId = sessionId;
   // Lifecycle hooks.
   if (hooks && typeof hooks === "object") options.hooks = hooks;
-  // Supported by @tencent-ai/agent-sdk 0.3.230 Options.elicitation.
+  // Supported by @tencent-ai/agent-sdk 0.3.258 Options.elicitation.
   // QueryController advertises capabilities.elicitation.form during
   // initialization and routes elicitation_create control requests here.
   if (elicitation && typeof elicitation === "object") options.elicitation = elicitation;
@@ -342,14 +389,7 @@ function translateCodebuddyMessage(message, emitter, opts = {}) {
 
   // Streaming deltas (when includePartialMessages is enabled).
   if (type === "stream_event" && message.event) {
-    const ev = message.event;
-    if (ev.type === "content_block_delta" && ev.delta) {
-      if (ev.delta.type === "text_delta" && ev.delta.text) {
-        emitter.text(ev.delta.text);
-      } else if (ev.delta.type === "thinking_delta" && ev.delta.thinking) {
-        emitter.reasoning(ev.delta.thinking);
-      }
-    }
+    forwardAnthropicStreamEvent(message.event, emitter);
     return;
   }
 
@@ -381,14 +421,7 @@ function translateCodebuddyMessage(message, emitter, opts = {}) {
   }
 
   if (type === "user" && message.message && Array.isArray(message.message.content)) {
-    for (const block of message.message.content) {
-      if (block?.type === "tool_result") {
-        const out = typeof block.content === "string"
-          ? block.content
-          : JSON.stringify(block.content);
-        emitter.toolResult(block.tool_use_id, out, undefined);
-      }
-    }
+    forwardAnthropicToolResultBlocks(message.message.content, emitter);
     return;
   }
 
@@ -491,30 +524,7 @@ function classifyCodebuddySpawnError(error) {
 // ---------------------------------------------------------------------------
 
 function buildCodebuddyPromptInput(prompt, attachments) {
-  const imageAttachments = Array.isArray(attachments)
-    ? attachments.filter(isCodebuddyImageAttachment)
-    : [];
-  if (imageAttachments.length === 0) return String(prompt || "");
-
-  const content = [{ type: "text", text: String(prompt || "") }];
-  for (const attachment of imageAttachments) {
-    content.push({
-      type: "image",
-      source: {
-        type: "base64",
-        media_type: String(attachment.mediaType).toLowerCase(),
-        data: attachment.base64Data,
-      },
-    });
-  }
-
-  return (async function* codebuddyPromptInput() {
-    yield {
-      type: "user",
-      message: { role: "user", content },
-      parent_tool_use_id: null,
-    };
-  }());
+  return buildMultimodalUserPrompt(prompt, attachments);
 }
 
 // ---------------------------------------------------------------------------
@@ -530,7 +540,7 @@ function buildCodebuddyPromptInput(prompt, attachments) {
  * @param {object} args.emitter  createStreamEmitter(...)
  * @param {Function} [args.queryFn] inject @tencent-ai/agent-sdk query (for tests)
  */
-async function runCodebuddyTurn({ prompt, attachments, options, emitter, queryFn }) {
+async function runCodebuddyTurn({ prompt, attachments, options, emitter, queryFn, assertSessionValid }) {
   if (options.abortController?.signal?.aborted) {
     emitter.emitDone();
     return { sessionId: null };
@@ -558,6 +568,7 @@ async function runCodebuddyTurn({ prompt, attachments, options, emitter, queryFn
   let queryRef = null;
   let removeAbortListener = null;
   try {
+    assertSessionValid?.();
     queryRef = query({ prompt: promptInput, options });
     const signal = options.abortController?.signal;
     const interruptQuery = () => {
@@ -660,93 +671,137 @@ function mapCodebuddyModels(models) {
       if (!m) return null;
       const id = m.id || m.modelId || m.value;
       if (!id) return null;
-      return attachCodebuddyThinkingLevels({
-        id,
-        name: m.name || m.displayName || id,
-        description: m.description,
-      });
+      // SDK 0.3.258: raw model records carry reasoning capability metadata
+      // (RawLanguageModel.reasoning.supportedEfforts / defaultEffort). Simple
+      // ModelInfo responses omit it — then the full Effort union is offered,
+      // exactly as before.
+      const reasoning = m.reasoning && typeof m.reasoning === "object" ? m.reasoning : null;
+      return attachCodebuddyThinkingLevels(
+        {
+          id,
+          name: m.name || m.displayName || id,
+          description: m.description,
+        },
+        reasoning,
+      );
     })
     .filter(Boolean);
 }
 
 /**
- * Fetch available CodeBuddy models via the SDK control channel. Opens a
- * streaming (idle) session so no turn is billed, asks supportedModels(), then
- * tears down. Returns [] on failure (caller falls back to curated presets).
+ * Fetch available CodeBuddy models via the SDK control channel. Prefer the V2
+ * session API because it exposes RawLanguageModel reasoning metadata. Fall
+ * back to the legacy idle query API for older SDK/CLI combinations.
  * @param {object} args
  * @param {string} [args.pathToCodebuddyCode]
  * @param {object} [args.env]
  * @param {Function} [args.queryFn] inject query() for tests
+ * @param {Function} [args.createSessionFn] inject V2 createSession() for tests
  */
+async function raceCodebuddyModelRequest(request, signal) {
+  if (!signal) return { type: "models", models: await request() };
+  let onAbort;
+  const abortPromise = new Promise((resolve) => {
+    onAbort = () => resolve({ type: "aborted" });
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([
+      Promise.resolve().then(request).then((models) => ({ type: "models", models })),
+      abortPromise,
+    ]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+async function listCodebuddyModelsViaSession({ createSessionFn, pathToCodebuddyCode, env, signal }) {
+  if (typeof createSessionFn !== "function") return null;
+  let session;
+  try {
+    session = createSessionFn({ pathToCodebuddyCode, env });
+    if (typeof session?.getAvailableModelsRaw !== "function") return null;
+
+    const rawResult = await raceCodebuddyModelRequest(
+      () => session.getAvailableModelsRaw(),
+      signal,
+    );
+    if (rawResult.type === "aborted") return [];
+    if (Array.isArray(rawResult.models) && rawResult.models.length > 0) {
+      return mapCodebuddyModels(rawResult.models);
+    }
+
+    // Some CLI versions implement the V2 control request but only return the
+    // simplified catalog. Preserve model discovery in that case, without
+    // pretending that reasoning capabilities were declared.
+    if (typeof session.getAvailableModels === "function") {
+      const simpleResult = await raceCodebuddyModelRequest(
+        () => session.getAvailableModels(),
+        signal,
+      );
+      if (simpleResult.type === "aborted") return [];
+      if (Array.isArray(simpleResult.models) && simpleResult.models.length > 0) {
+        return mapCodebuddyModels(simpleResult.models);
+      }
+    }
+    return [];
+  } catch {
+    return signal?.aborted ? [] : null;
+  } finally {
+    try { session?.close?.(); } catch { /* best effort */ }
+  }
+}
+
 async function listCodebuddyModels({
   pathToCodebuddyCode,
   env,
   queryFn,
+  createSessionFn,
   abortController,
   signal,
 }) {
   const externalSignal = signal || abortController?.signal;
   if (externalSignal?.aborted) return [];
+  let sdk;
+  let createSession = createSessionFn;
+  if (!createSession && !queryFn) {
+    try {
+      sdk = await import("@tencent-ai/agent-sdk");
+      createSession = sdk.unstable_v2_createSession;
+    } catch { /* use the legacy path below */ }
+  }
+  const v2Models = await listCodebuddyModelsViaSession({
+    createSessionFn: createSession,
+    pathToCodebuddyCode,
+    env,
+    signal: externalSignal,
+  });
+  if (v2Models !== null) return v2Models;
+
   let query = queryFn;
   if (!query) {
-    let sdk;
-    try { sdk = await import("@tencent-ai/agent-sdk"); } catch { return []; }
+    try {
+      sdk ||= await import("@tencent-ai/agent-sdk");
+    } catch { return []; }
     query = sdk.query;
   }
-  const queryAbortController = new AbortController();
-  const forwardAbort = () => {
-    try { queryAbortController.abort(externalSignal?.reason); } catch {}
-  };
-  if (externalSignal) {
-    externalSignal.addEventListener("abort", forwardAbort, { once: true });
-    if (externalSignal.aborted) forwardAbort();
-  }
-  async function* idleInput() {
-    await new Promise((resolve) => {
-      if (queryAbortController.signal.aborted) return resolve();
-      queryAbortController.signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-  }
-  let q;
-  try {
-    q = query({
-      prompt: idleInput(),
-      options: {
-        pathToCodebuddyCode,
-        env,
-        abortController: queryAbortController,
-        includePartialMessages: false,
-      },
-    });
-    const result = await Promise.race([
-      Promise.resolve(q.supportedModels()).then((models) => ({ type: "models", models })),
-      new Promise((resolve) => {
-        if (queryAbortController.signal.aborted) return resolve({ type: "aborted" });
-        queryAbortController.signal.addEventListener(
-          "abort",
-          () => resolve({ type: "aborted" }),
-          { once: true },
-        );
-      }),
-    ]);
-    return result.type === "models" ? mapCodebuddyModels(result.models) : [];
-  } catch {
-    return [];
-  } finally {
-    if (externalSignal) externalSignal.removeEventListener("abort", forwardAbort);
-    queryAbortController.abort();
-    try { void Promise.resolve(q?.return?.(undefined)).catch(() => {}); } catch { /* best effort */ }
-  }
+  return querySupportedModelsWithIdleSession({
+    queryFn: query,
+    queryOptions: { pathToCodebuddyCode, env },
+    externalSignal,
+    mapModels: mapCodebuddyModels,
+  });
 }
 
 // ---------------------------------------------------------------------------
-// Hooks (SDK 0.3.230 lifecycle callbacks)
+// Hooks (SDK 0.3.258 lifecycle callbacks)
 // ---------------------------------------------------------------------------
 
 /**
  * Build SDK hooks option from an emitter. Registers PreToolUse / PostToolUse /
- * PostToolUseFailure / SessionEnd / Notification hooks that forward events to
- * the renderer via the existing emitter event channel.
+ * PostToolUseFailure / SessionEnd / Notification / PostCompact hooks that
+ * forward events to the renderer via the existing emitter event channel.
  * @param {object} emitter  createStreamEmitter(...)
  * @returns {object} hooks map suitable for Options.hooks
  */
@@ -799,7 +854,8 @@ function buildCodebuddyHooks(
             decision: "block",
             reason:
               "Only Netcatty CLI commands are allowed in Skills mode. " +
-              "Use the netcatty-tool-cli command prefix provided by the host.",
+              "Use the netcatty-tool-cli command prefix provided by the host. " +
+              "Do not pass --chat-session or override NETCATTY_CLI_CHAT_SESSION_ID; the host already bound this process.",
           };
         }
         return { continue: true };
@@ -824,6 +880,12 @@ function buildCodebuddyHooks(
       title: input.title,
       notificationType: input.notification_type,
     })),
+    // SDK 0.3.258 — fires after context compaction, carrying the summary that
+    // was written. Distinct from PreCompact (which the SDK also exposes).
+    PostCompact: makeHook("PostCompact", (input) => ({
+      trigger: input.trigger,
+      compactSummary: input.compact_summary,
+    })),
   };
   for (const [eventName, matchers] of Object.entries(additionalHooks || {})) {
     if (!Array.isArray(matchers) || matchers.length === 0) continue;
@@ -833,7 +895,7 @@ function buildCodebuddyHooks(
 }
 
 // ---------------------------------------------------------------------------
-// Elicitation handler (SDK 0.3.230 — interactive confirmations)
+// Elicitation handler (SDK 0.3.258 — interactive confirmations)
 // ---------------------------------------------------------------------------
 
 /**
@@ -929,7 +991,7 @@ function buildCodebuddyElicitation(emitter, pendingMap, { chatSessionId } = {}) 
 }
 
 // ---------------------------------------------------------------------------
-// MCP server status & account info (SDK 0.3.230)
+// MCP server status & account info (SDK 0.3.258)
 // ---------------------------------------------------------------------------
 
 /**
@@ -944,14 +1006,8 @@ async function getCodebuddyMcpStatus({ pathToCodebuddyCode, env, queryFn }) {
     query = sdk.query;
   }
   const abortController = new AbortController();
-  async function* idleInput() {
-    await new Promise((resolve) => {
-      if (abortController.signal.aborted) return resolve();
-      abortController.signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-  }
   const q = query({
-    prompt: idleInput(),
+    prompt: createIdleAbortableInput(abortController.signal),
     options: { pathToCodebuddyCode, env, abortController, includePartialMessages: false },
   });
   try {
@@ -976,14 +1032,8 @@ async function getCodebuddyAccountInfo({ pathToCodebuddyCode, env, queryFn }) {
     query = sdk.query;
   }
   const abortController = new AbortController();
-  async function* idleInput() {
-    await new Promise((resolve) => {
-      if (abortController.signal.aborted) return resolve();
-      abortController.signal.addEventListener("abort", () => resolve(), { once: true });
-    });
-  }
   const q = query({
-    prompt: idleInput(),
+    prompt: createIdleAbortableInput(abortController.signal),
     options: { pathToCodebuddyCode, env, abortController, includePartialMessages: false },
   });
   try {
@@ -997,7 +1047,7 @@ async function getCodebuddyAccountInfo({ pathToCodebuddyCode, env, queryFn }) {
 }
 
 // ---------------------------------------------------------------------------
-// Plugin management (SDK 0.3.230)
+// Plugin management (SDK 0.3.258)
 // ---------------------------------------------------------------------------
 
 async function codebuddyInstallPlugin(options) {

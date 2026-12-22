@@ -95,13 +95,15 @@ export type TerminalBackendApi = {
     error?: string;
   }>;
   onChainProgress: (
-    cb: (sessionId: string, hop: number, total: number, label: string, status: string, error?: string) => void,
+    cb: (sessionId: string, hop: number, total: number, label: string, status: string, error?: string, address?: string) => void,
   ) => (() => void) | undefined;
   onConnectionReuseFallback?: (
     cb: (sessionId: string, sourceSessionId?: string) => void,
   ) => (() => void) | undefined;
   writeToSession: (sessionId: string, data: string, options?: { automated?: boolean; sensitive?: boolean; lineDelayMs?: number; logRewrite?: ProgrammaticCommandLogRewrite }) => void;
-  interruptSession?: (sessionId: string, trace?: NetcattyTerminalInterruptTrace) => void;
+  /** Signal buffered user input so main-process auto-login cancels. */
+  notifyUserInput?: (sessionId: string) => void;
+  interruptSession?: NetcattyBridge["interruptSession"];
   resizeSession: (sessionId: string, cols: number, rows: number) => void;
   closeSession: (sessionId: string, options?: { bootEpoch?: number }) => void | Promise<void>;
   /** Pause/resume the source stream for output back-pressure (optional). */
@@ -112,11 +114,12 @@ export type TerminalBackendApi = {
 };
 
 export type PendingAuth = {
-  authMethod: "password" | "key" | "certificate";
+  authMethod: "password" | "key" | "certificate" | "auto";
   username: string;
   password?: string;
   keyId?: string;
   passphrase?: string;
+  useSshAgent?: boolean;
   savedToHost?: boolean;
 } | null;
 
@@ -124,6 +127,8 @@ type ChainProgressState = {
   currentHop: number;
   totalHops: number;
   currentHostLabel: string;
+  /** host:port of the hop being connected; absent from older progress events. */
+  currentHostAddress?: string;
   connectionPhase: string;
 } | null;
 
@@ -154,6 +159,13 @@ export type TerminalSessionStartersContext = {
   // SSH attempt must send `reuseTransport: false` so the bridge never borrows
   // the source's live or any other pooled transport.
   requireFreshConnection?: boolean;
+  // Set by the reconnect path (manual retry / auto-reconnect) for the rest of
+  // the pane's lifetime: every SSH attempt must dial a brand-new connection
+  // instead of borrowing a live or idle pooled transport. Reusing an
+  // already-authenticated connection skips the server-side login, so remote
+  // supplementary-group changes (e.g. `usermod -aG`) stay invisible until the
+  // whole app quits (#3293).
+  requireFreshConnectionOnReconnectRef?: MutableRefObject<boolean>;
   // Persists across renderer auth retries after the one-shot source intent is
   // consumed. Cleared only after a backend session starts successfully.
   reuseConnectionSourceAttemptedRef?: MutableRefObject<boolean>;
@@ -169,6 +181,7 @@ export type TerminalSessionStartersContext = {
   isNetworkDevice?: boolean;
   startupCommand?: string;
   noAutoRun?: boolean;
+  recordSerialSnippetInput?: (data: string) => void;
   multiLineRunMode?: TerminalSession["multiLineRunMode"];
   shellType?: TerminalSession["shellType"];
   suppressHostStartupCommandRef?: RefObject<boolean>;
@@ -235,7 +248,7 @@ export type TerminalSessionStartersContext = {
   onSessionAttached?: (sessionId: string) => void;
   onRestoreCwdIntentConsumed?: (cwd: string) => void;
   onSessionExit?: (sessionId: string, evt: TerminalSessionExitEvent) => void;
-  onTerminalDataCapture?: (sessionId: string, data: string) => void;
+  onTerminalDataCapture?: (sessionId: string, data: string) => void | Promise<void>;
   onTerminalLogData?: (data: string) => void;
   onProgrammaticCommandLogRewrite?: (rewrite: ProgrammaticCommandLogRewrite) => void;
   onTerminalOutput?: (chunk: string, meta?: TerminalSessionDataMeta) => void;

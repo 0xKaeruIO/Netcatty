@@ -14,8 +14,12 @@ function delay(ms: number): Promise<void> {
 }
 
 function normalizePollingErrorMessage(error: unknown, t: I18nContextValue['t']): string {
-  const formatted = formatSystemManagerError(error, t);
-  return formatted || String(error || 'Unknown error');
+  const message = error instanceof Error ? error.message : String(error || 'Unknown error');
+  if (message.toLowerCase().includes('extra exec channels')) {
+    return t('systemManager.unsupportedRemote');
+  }
+  const formatted = formatSystemManagerError(message, t);
+  return formatted || message;
 }
 
 /** Stable i18n ref so polling fetchers do not reset when locale re-renders. */
